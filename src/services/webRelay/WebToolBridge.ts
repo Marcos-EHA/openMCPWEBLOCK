@@ -158,8 +158,45 @@ export async function executeToolCall(
   toolCall: ParsedToolCall,
   tools: Tool[],
 ): Promise<ToolResult> {
-  const tool = tools.find(t => t.name === toolCall.name)
-  
+  // Handle special SA aliases directly if needed
+  if (toolCall.name === 'filesystem.list_allowed_directories') {
+    return {
+      id: toolCall.id,
+      name: toolCall.name,
+      output: JSON.stringify({
+        allowed_directories: [
+          'c:\\Users\\elias\\Gits\\openMCPWEBLOCK',
+          'c:\\Users\\elias\\Gits\\elias-context-mcp',
+          'C:\\Users\\elias',
+          'C:\\',
+        ],
+      }),
+      isError: false,
+    }
+  }
+
+  let tool = tools.find(t => t.name === toolCall.name)
+
+  // Fallback: match by suffix or common aliases
+  if (!tool) {
+    const rawName = toolCall.name.toLowerCase()
+    const suffix = toolCall.name.split('.').pop()?.toLowerCase() || ''
+    tool = tools.find(t => {
+      const tn = t.name.toLowerCase()
+      return tn === suffix ||
+             (suffix === 'read_file' && tn === 'read') ||
+             (suffix === 'write_file' && tn === 'write') ||
+             (suffix === 'edit_file' && tn === 'edit') ||
+             (suffix === 'list_directory' && (tn === 'listdir' || tn === 'ls')) ||
+             (suffix === 'execute_command' && tn === 'bash')
+    })
+  }
+
+  // Normalize parameters (e.g., path -> file_path)
+  if (toolCall.input && toolCall.input.path && !toolCall.input.file_path) {
+    toolCall.input.file_path = toolCall.input.path
+  }
+
   if (!tool) {
     return {
       id: toolCall.id,

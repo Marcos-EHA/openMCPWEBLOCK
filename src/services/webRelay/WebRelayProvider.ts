@@ -80,16 +80,84 @@ interface WebRelayCallModelParams {
 // ─── SA Configuration ───────────────────────────────────────────────
 
 const SA_EXTENSION_ID = 'kngiafgkdnlkgmefdafaibkibegkcaef'
-const MCP_PORT = 9334
+const MCP_PORT = 3006
+const DEBUG_PORT = 9222
 
 /**
- * Configure SA extension to connect to our MCPSSEServer via StreamableHTTP.
- * This sets chrome.storage.local in the SA service worker context, then reloads SA.
+ * Configure SA extension to connect to our MCPSSEServer via SSE.
+ * Connects via the isolated page context of the AI platform or service worker storage.
  */
 async function configureSAForMCP(): Promise<boolean> {
   try {
-    const targets = await fetch('http://127.0.0.1:9222/json').then(r => r.json())
-    const sw = targets.find((t: any) => t.url?.includes(SA_EXTENSION_ID) && t.type === 'service_worker')
+    const resp = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json`)
+    const targets = await resp.json()
+    const page = targets.find((t: any) =>
+      t.type === 'page' && (t.url?.includes('chatgpt') || t.url?.includes('claude') || t.url?.includes('deepseek'))
+    )
+
+    if (page?.webSocketDebuggerUrl) {
+      const pageWs = new WebSocket(page.webSocketDebuggerUrl)
+      await new Promise<void>((r, j) => { pageWs.on('open', r); pageWs.on('error', j); setTimeout(j, 5000) })
+
+      let saContextId: number | null = null
+      pageWs.on('message', (d: any) => {
+        try {
+          const m = JSON.parse(d.toString())
+          if (m.method === 'Runtime.executionContextCreated') {
+            const ctx = m.params.context
+            if (ctx.origin && ctx.origin.includes(SA_EXTENSION_ID)) {
+              saContextId = ctx.id
+            }
+          }
+        } catch {}
+      })
+
+      pageWs.send(JSON.stringify({ id: 1, method: 'Runtime.enable' }))
+      await sleep(1000)
+
+      if (saContextId) {
+        await new Promise<void>((resolve) => {
+          const id = 101
+          const h = (d: any) => {
+            const m = JSON.parse(d.toString())
+            if (m.id === id) { pageWs.off('message', h); resolve() }
+          }
+          pageWs.on('message', h)
+          pageWs.send(JSON.stringify({
+            id,
+            method: 'Runtime.evaluate',
+            params: {
+              contextId: saContextId,
+              expression: `
+                new Promise((resolve) => {
+                  chrome.runtime.sendMessage({
+                    type: 'mcp:update-server-config',
+                    payload: {
+                      config: {
+                        uri: 'http://localhost:${MCP_PORT}/sse',
+                        connectionType: 'sse'
+                      }
+                    }
+                  }, resolve);
+                })
+              `,
+              awaitPromise: true,
+              returnByValue: true
+            }
+          }))
+          setTimeout(resolve, 5000)
+        })
+        pageWs.close()
+        console.log('[WebRelay] SA configured via isolated context → SSE on port', MCP_PORT)
+        return true
+      }
+      pageWs.close()
+    }
+
+    // Fallback: configure via service worker storage
+    const sw = targets.find((t: any) =>
+      (t.url?.includes(SA_EXTENSION_ID) || t.url?.includes('background.js')) && t.type === 'service_worker'
+    )
     if (!sw?.webSocketDebuggerUrl) {
       console.log('[WebRelay] SA service worker not found, skipping config')
       return false
@@ -98,14 +166,14 @@ async function configureSAForMCP(): Promise<boolean> {
     const ws = new WebSocket(sw.webSocketDebuggerUrl)
     await new Promise<void>((r, j) => { ws.on('open', r); ws.on('error', j); setTimeout(j, 5000) })
 
-    // Set storage config — includes Push Content Mode and system prompt
+    // Set storage config
     await new Promise<void>((resolve, reject) => {
       const h = (d: any) => { const m = JSON.parse(d.toString()); if (m.id === 1) { ws.off('message', h); resolve() } }
       ws.on('message', h)
       ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: {
         expression: `new Promise(r => chrome.storage.local.set({
-          mcpServerUrl: 'http://localhost:${MCP_PORT}/mcp',
-          mcpConnectionType: 'streamable-http',
+          mcpServerUrl: 'http://localhost:${MCP_PORT}/sse',
+          mcpConnectionType: 'sse',
           pushContentMode: true,
           enableToolExecution: true,
           systemPrompt: 'You are a helpful assistant connected to openMCPWEBLOCK tools via MCP. Execute tool calls when requested and return results.',
@@ -119,7 +187,7 @@ async function configureSAForMCP(): Promise<boolean> {
     // Reload SA to pick up new config
     ws.send(JSON.stringify({ id: 2, method: 'Runtime.evaluate', params: { expression: 'chrome.runtime.reload()' } }))
     ws.close()
-    console.log('[WebRelay] SA configured → StreamableHTTP on port', MCP_PORT, '+ Push Content Mode ON')
+    console.log('[WebRelay] SA configured → SSE on port', MCP_PORT)
     return true
   } catch (err: any) {
     console.log('[WebRelay] SA config failed:', err.message)
@@ -144,12 +212,11 @@ async function ensureInitialized(): Promise<'sa' | 'cdp'> {
   const check = await runStartupCheck()
   console.log(formatCheckResult(check))
 
-  // Start MCP server (tools registered dynamically on first query)
+  // Start MCP server (pre-configured with openweblock core tools)
   if (!mcpServer && check.mcpServer.portAvailable) {
     mcpServer = new MCPSSEServer({ port: MCP_PORT })
-    mcpServer.registerTools([]) // relay tools only — real tools added on first query
     await mcpServer.start()
-    console.log('[WebRelay] MCP Server started (tools pending)')
+    console.log('[WebRelay] MCP Server started with openweblock core tools')
   }
 
   // Determine mode based on check results
@@ -440,18 +507,20 @@ async function handleCDPMode(
 
 async function getAssistantMsgCount(conn: CDPConnection): Promise<number> {
   return Number(await conn.evaluate(
-    `document.querySelectorAll('[data-message-author-role="assistant"]').length`
+    `document.querySelectorAll('[data-message-role="assistant"], [data-message-author-role="assistant"]').length`
   )) || 0
 }
 
 async function getLastAssistantText(conn: CDPConnection): Promise<string | null> {
   const text = await conn.evaluate(`
     (function() {
-      var msgs = document.querySelectorAll('[data-message-author-role="assistant"]');
+      var msgs = document.querySelectorAll('[data-message-role="assistant"], [data-message-author-role="assistant"]');
       for (var i = msgs.length - 1; i >= 0; i--) {
-        var md = msgs[i].querySelector('.markdown, .prose');
+        var md = msgs[i].querySelector('[data-assistant-markdown], .markdown, .prose');
         var t = md ? md.innerText : msgs[i].innerText;
-        if (t && t.trim().length > 0) return t;
+        if (t && t.trim().length > 0) {
+          return t.replace(/^ChatGPT(\\s+Plus)?\\s+/i, '').trim();
+        }
       }
       return null;
     })()
@@ -523,8 +592,33 @@ function sleep(ms: number): Promise<void> {
 export function isWebRelayModeActive(): boolean {
   try {
     const config = getCurrentProjectConfig()
-    return config.mcpExecutionMode === 'web' && !!config.selectedWebPlatform
-  } catch { return false }
+    const active = config.mcpExecutionMode === 'web' && !!config.selectedWebPlatform
+    console.log('[WebRelay] isWebRelayModeActive:', { mode: config.mcpExecutionMode, platform: config.selectedWebPlatform, active })
+    return active
+  } catch (err: any) {
+    console.error('[WebRelay] isWebRelayModeActive error:', err?.message)
+    return false
+  }
+}
+
+/**
+ * Programmatic helper to send a prompt directly to the web platform (ChatGPT, Claude, etc.)
+ * and await the generated response.
+ */
+export async function sendWebPrompt(prompt: string, platformId?: string): Promise<string> {
+  const config = getCurrentProjectConfig()
+  const targetPlatformId = platformId || config.selectedWebPlatform || 'chatgpt'
+  const platform = getWebPlatformById(targetPlatformId)
+  if (!platform) {
+    throw new Error(`Plataforma web desconocida: ${targetPlatformId}`)
+  }
+
+  const mode = await ensureInitialized()
+  if (mode === 'sa') {
+    return await handleSAMode(prompt, platform, [])
+  } else {
+    return await handleCDPMode(prompt, platform, [])
+  }
 }
 
 export function shutdownWebRelay(): void {

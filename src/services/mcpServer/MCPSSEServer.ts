@@ -26,13 +26,15 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
+  isInitializeRequest,
 } from '@modelcontextprotocol/sdk/types.js'
 import { URL } from 'url'
+import { getOpenWeblockCoreTools } from './ToolAdapter.js'
 
 // ─── Types ──────────────────────────────────────────────────────────
 
 export interface MCPSSEServerOptions {
-  port: number
+  port?: number
   hostname?: string
 }
 
@@ -57,8 +59,8 @@ export class MCPSSEServer {
   private hostname: string
   private httpServer: ReturnType<typeof createServer> | null = null
   private sseTransports: Map<string, SSEServerTransport> = new Map()
-  private streamableTransport: StreamableHTTPServerTransport | null = null
-  private streamableServer: Server | null = null
+  private streamableTransports: Map<string, StreamableHTTPServerTransport> = new Map()
+  private lastStreamableSessionId: string | null = null
   private tools: ToolDefinition[] = []
   private isRunning = false
 
@@ -67,19 +69,28 @@ export class MCPSSEServer {
   private pendingResponse: RelayMessage | null = null
   private responseResolvers: Array<(msg: RelayMessage) => void> = []
 
-  constructor(options: MCPSSEServerOptions) {
-    this.port = options.port
-    this.hostname = options.hostname ?? '127.0.0.1'
+  constructor(options?: MCPSSEServerOptions) {
+    this.port = options?.port ?? 3006
+    this.hostname = options?.hostname ?? '127.0.0.1'
+    // Pre-register openweblock core tools so server is immediately operational
+    this.registerTools(getOpenWeblockCoreTools() as unknown as ToolDefinition[])
   }
 
   /**
    * Register tools from openMCPWEBLOCK for MCP clients to use.
+   * Merges with existing tools so core tools are preserved.
    */
   registerTools(tools: ToolDefinition[]): void {
-    this.tools = [
-      ...tools,
-      // Built-in relay tools
-      {
+    const existing = new Map<string, ToolDefinition>()
+    for (const t of this.tools) {
+      existing.set(t.name, t)
+    }
+    for (const t of tools) {
+      existing.set(t.name, t)
+    }
+    // Ensure built-in relay tools are registered
+    if (!existing.has('relay_get_pending_prompt')) {
+      existing.set('relay_get_pending_prompt', {
         name: 'relay_get_pending_prompt',
         description: 'Check if there is a pending prompt from openclaude TUI to send to the AI',
         inputSchema: { type: 'object', properties: {} },
@@ -91,8 +102,10 @@ export class MCPSSEServer {
           }
           return JSON.stringify({ type: 'none' })
         },
-      },
-      {
+      })
+    }
+    if (!existing.has('relay_send_response')) {
+      existing.set('relay_send_response', {
         name: 'relay_send_response',
         description: 'Send the AI response from the browser back to openclaude TUI',
         inputSchema: {
@@ -115,8 +128,9 @@ export class MCPSSEServer {
           this.responseResolvers = []
           return 'Response received by openclaude'
         },
-      },
-    ]
+      })
+    }
+    this.tools = Array.from(existing.values())
   }
 
   // ─── Relay API (called from WebRelayProvider) ───────────────────
@@ -229,9 +243,11 @@ export class MCPSSEServer {
       try { await transport.close() } catch { /* ignore */ }
     }
     this.sseTransports.clear()
-    if (this.streamableTransport) {
-      try { await this.streamableTransport.close() } catch { /* ignore */ }
+    for (const [, transport] of this.streamableTransports) {
+      try { await transport.close() } catch { /* ignore */ }
     }
+    this.streamableTransports.clear()
+    this.lastStreamableSessionId = null
     return new Promise((resolve) => {
       if (this.httpServer) {
         this.httpServer.close(() => { this.isRunning = false; resolve() })
@@ -243,22 +259,62 @@ export class MCPSSEServer {
     return {
       running: this.isRunning,
       port: this.port,
-      connections: this.sseTransports.size + (this.streamableTransport ? 1 : 0),
+      connections: this.sseTransports.size + this.streamableTransports.size,
       tools: this.tools.length,
     }
   }
 
-  // ─── Request Handler ──────────────────────────────────────────
+  // ─── StreamableHTTP Request Handler ───────────────────────────
 
-  // ─── Initialize StreamableHTTP transport ────────────────────────
+  private async handleStreamableRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const chunks: Buffer[] = []
+    for await (const chunk of req) {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+    }
+    const bodyStr = Buffer.concat(chunks).toString('utf-8')
+    let parsedBody: any = undefined
+    try {
+      if (bodyStr) parsedBody = JSON.parse(bodyStr)
+    } catch { /* ignore */ }
 
-  private async initStreamableTransport(): Promise<void> {
-    this.streamableTransport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => randomUUID(),
-    })
-    this.streamableServer = this.createServerForConnection()
-    await this.streamableServer.connect(this.streamableTransport)
-    console.log('[MCP] StreamableHTTP transport initialized')
+    const isInit = parsedBody ? (Array.isArray(parsedBody) ? parsedBody.some(isInitializeRequest) : isInitializeRequest(parsedBody)) : false
+
+    let sessionId = req.headers['mcp-session-id'] as string | undefined
+
+    // Only fallback to lastSessionId if this is NOT an initialize request
+    if (!sessionId && !isInit && this.lastStreamableSessionId) {
+      sessionId = this.lastStreamableSessionId
+      req.headers['mcp-session-id'] = sessionId
+      if (req.rawHeaders) {
+        req.rawHeaders.push('mcp-session-id', sessionId)
+      }
+    }
+
+    let transport = (sessionId && !isInit) ? this.streamableTransports.get(sessionId) : undefined
+
+    if (!transport || isInit) {
+      transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: (sid) => {
+          this.lastStreamableSessionId = sid
+          this.streamableTransports.set(sid, transport!)
+          console.log(`[MCP] StreamableHTTP session initialized: ${sid}`)
+        },
+      })
+      transport.onclose = () => {
+        const sid = transport!.sessionId
+        if (sid) {
+          this.streamableTransports.delete(sid)
+          if (this.lastStreamableSessionId === sid) {
+            this.lastStreamableSessionId = null
+          }
+        }
+      }
+      const srv = this.createServerForConnection()
+      await srv.connect(transport)
+    }
+
+    await transport.handleRequest(req, res, parsedBody)
   }
 
   // ─── Request Handler ──────────────────────────────────────────
@@ -267,8 +323,8 @@ export class MCPSSEServer {
     // CORS headers
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, mcp-session-id')
-    res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id')
+    res.setHeader('Access-Control-Allow-Headers', '*')
+    res.setHeader('Access-Control-Expose-Headers', '*')
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204); res.end(); return
@@ -277,12 +333,16 @@ export class MCPSSEServer {
     const url = new URL(req.url || '/', `http://${req.headers.host}`)
     console.log(`[MCP] ${req.method} ${url.pathname}${url.search}`)
 
+    // Health probe endpoints
+    if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/healthz')) {
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end('ok')
+      return
+    }
+
     // StreamableHTTP endpoint (preferred by SA)
     if (url.pathname === '/mcp' || url.pathname === '/') {
-      if (!this.streamableTransport) {
-        await this.initStreamableTransport()
-      }
-      await this.streamableTransport!.handleRequest(req, res)
+      await this.handleStreamableRequest(req, res)
       return
     }
 

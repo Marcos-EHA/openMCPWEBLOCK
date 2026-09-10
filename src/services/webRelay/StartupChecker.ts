@@ -138,7 +138,8 @@ export async function runStartupCheck(): Promise<StartupCheckResult> {
         })
         const allTargets: any[] = await targetsResp.json()
         const saTarget = allTargets.find((t: any) =>
-          t.url?.includes('kngiafgkdnlkgmefdafaibkibegkcaef')
+          t.url?.includes('kngiafgkdnlkgmefdafaibkibegkcaef') ||
+          (t.type === 'service_worker' && (t.title?.includes('SuperAssistant') || t.url?.includes('background.js')))
         )
         if (saTarget) {
           result.superAssistant.installed = true
@@ -165,12 +166,12 @@ export async function runStartupCheck(): Promise<StartupCheckResult> {
 
       if (urlStr.includes('chatgpt.com')) {
         result.login.platform = 'chatgpt'
-        const loggedIn = await cdp.evaluate(
-          `!!(document.querySelector('[data-testid="profile-button"]') || document.querySelector('nav button img[alt]'))`
+        const readyOrLoggedIn = await cdp.evaluate(
+          `!!(document.querySelector('[data-testid="profile-button"], [data-testid="accounts-profile-button"], nav button img[alt], #prompt-textarea, #mobile-composer-prompt, textarea, [data-message-role="assistant"]'))`
         )
-        result.login.detected = loggedIn === true
+        result.login.detected = readyOrLoggedIn === true
         result.messages.push(
-          loggedIn ? '✓ Logged in to ChatGPT' : '⚠ Not logged in to ChatGPT'
+          readyOrLoggedIn ? '✓ ChatGPT interface ready' : '⚠ ChatGPT not ready'
         )
       } else if (urlStr.includes('gemini.google.com')) {
         result.login.platform = 'gemini'

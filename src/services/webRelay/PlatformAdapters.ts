@@ -79,17 +79,24 @@ export const ADAPTERS: Record<string, PlatformAdapter> = {
   chatgpt: {
     insertText: `
 (function(text) {
-  const editor = document.querySelector('#prompt-textarea, [id="prompt-textarea"]');
+  const ta = document.querySelector('#mobile-composer-prompt, textarea');
+  if (ta) {
+    ta.focus();
+    const nativeSet = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+    if (nativeSet) nativeSet.call(ta, text); else ta.value = text;
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    ta.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+  const editor = document.querySelector('#prompt-textarea, [id="prompt-textarea"], .ProseMirror[contenteditable="true"]');
   if (editor) {
     editor.focus();
-    // ChatGPT uses ProseMirror
     const p = editor.querySelector('p');
     if (p) {
       p.textContent = text;
       editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }));
       return true;
     }
-    // Fallback to contenteditable
     editor.textContent = text;
     editor.dispatchEvent(new InputEvent('input', { bubbles: true }));
     return true;
@@ -99,10 +106,13 @@ export const ADAPTERS: Record<string, PlatformAdapter> = {
 })(__PROMPT__)`,
     submitForm: `
 (function() {
-  const btn = document.querySelector('button[data-testid="send-button"], button[aria-label="Send prompt"]');
+  const btn = document.querySelector('button[data-testid="send-button"], button[aria-label="Send prompt"], button[aria-label*="Enviar"], button[aria-label*="Send"]') ||
+              Array.from(document.querySelectorAll('button')).find(b => {
+                const label = (b.getAttribute('aria-label') || b.innerText || '').toLowerCase();
+                return (label.includes('send') || label.includes('enviar')) && !b.disabled;
+              });
   if (btn && !btn.disabled) { btn.click(); return true; }
-  // Fallback: Ctrl+Enter or Enter
-  const editor = document.querySelector('#prompt-textarea');
+  const editor = document.querySelector('#prompt-textarea, #mobile-composer-prompt, textarea');
   if (editor) {
     editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
     return true;
@@ -111,21 +121,22 @@ export const ADAPTERS: Record<string, PlatformAdapter> = {
 })()`,
     isGenerating: `
 (function() {
-  const stop = document.querySelector('button[aria-label="Stop generating"], button[data-testid="stop-button"]');
+  const stop = document.querySelector('button[aria-label="Stop generating"], button[aria-label*="Detener"], button[data-testid="stop-button"]');
   if (stop) return true;
-  const streaming = document.querySelector('.result-streaming, [data-is-streaming="true"]');
+  const streaming = document.querySelector('.result-streaming, [data-is-streaming="true"], [data-stream-target]');
   return !!streaming;
 })()`,
     extractResponse: `
 (function() {
-  const msgs = document.querySelectorAll('[data-message-author-role="assistant"]');
+  const msgs = document.querySelectorAll('[data-message-role="assistant"], [data-message-author-role="assistant"]');
   if (!msgs.length) return null;
-  // Walk backwards to find last non-empty message (ChatGPT sometimes has empty placeholders)
   for (var i = msgs.length - 1; i >= 0; i--) {
     var m = msgs[i];
-    var md = m.querySelector('.markdown, .prose');
+    var md = m.querySelector('[data-assistant-markdown], .markdown, .prose');
     var text = md ? md.innerText : m.innerText;
-    if (text && text.trim().length > 0) return text;
+    if (text && text.trim().length > 0) {
+      return text.replace(/^ChatGPT(\\s+Plus)?\\s+/i, '').trim();
+    }
   }
   return null;
 })()`,

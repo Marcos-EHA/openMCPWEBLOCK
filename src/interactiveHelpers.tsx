@@ -137,6 +137,12 @@ export async function showSetupScreens(root: Root, permissionMode: PermissionMod
       isWebMode = true;
       // Auto-complete onboarding — no API setup needed
       completeOnboarding();
+    } else if (modeResult.mode === 'local') {
+      saveCurrentProjectConfig(cfg => ({
+        ...cfg,
+        mcpExecutionMode: 'local' as const,
+      }));
+      completeOnboarding();
     }
     // If API was chosen, fall through to normal Anthropic onboarding below
   }

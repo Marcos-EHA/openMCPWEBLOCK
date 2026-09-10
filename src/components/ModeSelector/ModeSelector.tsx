@@ -10,7 +10,7 @@ import { Select } from '../CustomSelect/select.js'
 import { WelcomeV2 } from '../LogoV2/WelcomeV2.js'
 import { getWebPlatformById } from '../../utils/webPlatforms.js'
 
-type ModeChoice = 'web' | 'api'
+type ModeChoice = 'web' | 'api' | 'local'
 type WebPlatform = { id: string; name: string; url: string; models: string[] }
 
 const WEB_PLATFORMS: WebPlatform[] = [
@@ -41,13 +41,19 @@ export function ModeSelector({ onDone }: Props): React.ReactNode {
                 value: 'web',
               },
               {
-                label: '🔑 Modo API — Usa Claude Sonnet via API key (requiere cuenta)',
+                label: '🔑 Modo API — Usa Claude, OpenAI o Gemini via API key',
                 value: 'api',
+              },
+              {
+                label: '💻 Modo Local — Usa Ollama / modelos locales (offline, privacidad)',
+                value: 'local',
               },
             ]}
             onChange={(value) => {
               if (value === 'api') {
                 onDone({ mode: 'api' })
+              } else if (value === 'local') {
+                onDone({ mode: 'local' })
               } else {
                 setSelectedMode('web')
                 setStep('platform')

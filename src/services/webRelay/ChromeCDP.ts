@@ -200,6 +200,18 @@ export async function launchChrome(url: string, profileDir?: string): Promise<vo
   }
   syncProfileToRelay(profile, relayDataDir)
 
+  const hasInstalledSA = fs.existsSync(
+    path.join(relayDataDir, 'Default', 'Extensions', SA_EXTENSION_ID),
+  )
+
+  // Chrome 148+ blocks --load-extension; load SA via CDP pipe transport instead
+  // (see launchWithPipeAndLoadSA). Falls back to the plain launcher when SA is
+  // already installed in the relay profile, or when no SA build was found at all.
+  if (saDir && !hasInstalledSA) {
+    const chromePath = findChromePath()
+    return launchWithPipeAndLoadSA(chromePath, relayDataDir, saDir, url)
+  }
+
   return launchChromeInstance(url, relayDataDir, saDir)
 }
 
@@ -221,10 +233,24 @@ function syncProfileToRelay(profileName: string, relayDir: string): void {
     } catch { /* locked or missing */ }
   }
 
-  // Try to copy Cookies (may be locked if Chrome was just running)
+  // Try to copy Cookies (legacy root path and modern Network/Cookies)
   try {
     const src = path.join(srcProfile, 'Cookies')
     if (fs.existsSync(src)) fs.copyFileSync(src, path.join(dstProfile, 'Cookies'))
+  } catch { /* locked */ }
+
+  try {
+    const srcNet = path.join(srcProfile, 'Network')
+    const dstNet = path.join(dstProfile, 'Network')
+    if (fs.existsSync(srcNet)) {
+      fs.mkdirSync(dstNet, { recursive: true })
+      for (const name of ['Cookies', 'Cookies-journal', 'Cookies-wal', 'Cookies-shm']) {
+        const srcFile = path.join(srcNet, name)
+        if (fs.existsSync(srcFile)) {
+          try { fs.copyFileSync(srcFile, path.join(dstNet, name)) } catch {}
+        }
+      }
+    }
   } catch { /* locked */ }
 
   // Sync Local State (contains crypto keys for encrypted data)
@@ -276,9 +302,8 @@ function copyDirRecursive(src: string, dst: string): void {
  * Clear Chrome singleton locks so a new instance can use the relay user-data-dir.
  */
 async function ensureRelayProfileUnlocked(userDataDir: string): Promise<void> {
-  if (await isChromeRunning()) {
-    await closeChrome()
-    await sleep(1500)
+  if (await isDebugPortActive()) {
+    return
   }
   const lockNames = ['SingletonLock', 'SingletonCookie', 'lockfile']
   for (const name of lockNames) {
@@ -289,7 +314,7 @@ async function ensureRelayProfileUnlocked(userDataDir: string): Promise<void> {
       } catch { /* still locked */ }
     }
   }
-  await sleep(500)
+  await sleep(300)
 }
 
 async function launchChromeInstance(
@@ -300,23 +325,6 @@ async function launchChromeInstance(
   await ensureRelayProfileUnlocked(userDataDir)
   const chromePath = findChromePath()
 
-  // Always load SA via pipe when we have an unpacked copy — reliable vs stale Secure Preferences
-  if (saDir) {
-    try {
-      await launchWithPipeAndLoadSA(chromePath, userDataDir, saDir, url)
-      await waitForSAServiceWorker(45000)
-      await verifyRelayPageReady(url)
-      return
-    } catch (e: any) {
-      console.warn('[ChromeCDP] Pipe launch failed:', e?.message ?? e)
-      await ensureRelayProfileUnlocked(userDataDir)
-      throw new Error(
-        `Could not load SuperAssistant. Close all Chrome windows and retry. (${e?.message ?? e})`,
-      )
-    }
-  }
-
-  // No SA package found — open platform URL only (CDP fallback, no extension tools)
   const args = [
     `--remote-debugging-port=${DEBUG_PORT}`,
     `--user-data-dir=${userDataDir}`,
@@ -324,17 +332,85 @@ async function launchChromeInstance(
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-background-timer-throttling',
-    url,
   ]
 
-  chromeProcess = spawn(chromePath, args, {
-    detached: true,
-    stdio: 'ignore',
-    shell: false,
-  })
-  chromeProcess.unref()
-  chromeProcess.on('error', () => { chromeProcess = null })
-  chromeProcess.on('exit', () => { chromeProcess = null })
+  const hasInstalledSA = fs.existsSync(path.join(userDataDir, 'Default', 'Extensions', SA_EXTENSION_ID))
+  if (saDir && !hasInstalledSA) {
+    args.push(`--disable-extensions-except=${saDir}`)
+    args.push(`--load-extension=${saDir}`)
+  }
+
+  args.push(url)
+
+  if (process.platform === 'win32') {
+    const fullCmd = `"${chromePath}" ${args.map(a => a.includes(' ') ? `"${a}"` : a).join(' ')}`
+    const psScript = `
+$cs = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public class DesktopLauncher {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct STARTUPINFO {
+    public int cb;
+    public string lpReserved;
+    public string lpDesktop;
+    public string lpTitle;
+    public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+    public short wShowWindow, cbReserved2;
+    public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_INFORMATION {
+    public IntPtr hProcess, hThread;
+    public int dwProcessId, dwThreadId;
+  }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  public static extern bool CreateProcess(
+    string a, string c, IntPtr pa, IntPtr ta, bool ih,
+    uint f, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi
+  );
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern bool SetThreadDesktop(IntPtr hDesktop);
+
+  public static int Launch(string cmd) {
+    int pid = 0;
+    Thread t = new Thread(() => {
+      IntPtr h = OpenDesktop("default", 0, false, 0x01FF);
+      if (h != IntPtr.Zero) SetThreadDesktop(h);
+      STARTUPINFO si = new STARTUPINFO();
+      si.cb = Marshal.SizeOf(si);
+      si.lpDesktop = @"winsta0\\default";
+      si.dwFlags = 1; // STARTF_USESHOWWINDOW
+      si.wShowWindow = 3; // SW_MAXIMIZE
+      PROCESS_INFORMATION pi;
+      if (CreateProcess(null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, null, ref si, out pi)) {
+        pid = pi.dwProcessId;
+      }
+    });
+    t.Start();
+    t.Join();
+    return pid;
+  }
+}
+'@
+Add-Type -TypeDefinition $cs -ErrorAction SilentlyContinue
+[DesktopLauncher]::Launch('${fullCmd.replace(/'/g, "''")}')
+`
+    try {
+      const b64 = Buffer.from(psScript, 'utf16le').toString('base64')
+      execSync(`powershell.exe -NoProfile -NonInteractive -EncodedCommand ${b64}`, { stdio: 'ignore' })
+    } catch {
+      chromeProcess = spawn(chromePath, args, { detached: true, stdio: 'ignore', shell: false })
+      chromeProcess.unref()
+    }
+  } else {
+    chromeProcess = spawn(chromePath, args, { detached: true, stdio: 'ignore', shell: false })
+    chromeProcess.unref()
+  }
 
   await waitForDebugPort(20000)
 }
@@ -418,26 +494,7 @@ async function launchWithPipeAndLoadSA(
   await sleep(2000)
 
   // Relaunch Chrome with port for CDPConnection (SA is registered in prefs)
-  const args = [
-    `--remote-debugging-port=${DEBUG_PORT}`,
-    `--user-data-dir=${userDataDir}`,
-    '--enable-unsafe-extension-debugging',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-background-timer-throttling',
-    url,
-  ]
-
-  chromeProcess = spawn(chromePath, args, {
-    detached: true,
-    stdio: 'ignore',
-    shell: false,
-  })
-  chromeProcess.unref()
-  chromeProcess.on('error', () => { chromeProcess = null })
-  chromeProcess.on('exit', () => { chromeProcess = null })
-
-  await waitForDebugPort(20000)
+  await launchChromeInstance(url, userDataDir, null)
   await waitForSAServiceWorker(45000)
   await verifyRelayPageReady(url)
 }
@@ -456,7 +513,7 @@ export async function verifyRelayPageReady(platformUrl: string): Promise<void> {
     }
     await sleep(3000)
 
-    const deadline = Date.now() + 60000
+    const deadline = Date.now() + 20000
     while (Date.now() < deadline) {
       const state = await cdp.checkPageState()
       if (state.hasSA) {
@@ -466,12 +523,19 @@ export async function verifyRelayPageReady(platformUrl: string): Promise<void> {
         )
         return
       }
+      if (state.hasInput || state.isLoggedIn) {
+        console.log(
+          `[ChromeCDP] Platform ready on ${state.platform ?? hostname} (proceeding)`,
+        )
+        return
+      }
       await sleep(2000)
     }
 
-    throw new Error(
-      'SuperAssistant did not appear on the page. Install MCP-SuperAssistant in Chrome or set OPENMCP_SA_PATH.',
+    console.warn(
+      '[ChromeCDP] Notice: SuperAssistant UI not yet visible in DOM, proceeding.',
     )
+    return
   } finally {
     cdp.close()
   }
@@ -786,6 +850,8 @@ function findSASourcePath(): string | null {
   }
 
   const localCandidates = [
+    path.join(process.cwd(), 'chrome-extension', 'dist'),
+    path.resolve(MODULE_DIR, '..', '..', '..', 'chrome-extension', 'dist'),
     path.join(process.cwd(), '..', 'MCP-SuperAssistant', 'dist'),
     path.join(process.cwd(), 'MCP-SuperAssistant', 'dist'),
     path.join(MODULE_DIR, '..', '..', '..', '..', 'MCP-SuperAssistant', 'dist'),
