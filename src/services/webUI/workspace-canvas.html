@@ -656,8 +656,9 @@ async function sendSentinelChatMessage(text,input){
     }
     renderSentinelChat()
     document.querySelectorAll('[data-sentinel-chat-status]').forEach(node=>{
-      node.textContent='Error de conversación: '+errorMessage
+      node.textContent='Error de conversación: '+errorMessage+(input?' · Tu mensaje se conservó en el campo; revisa el historial antes de reenviar.':'')
     })
+    if(input&&!input.value)input.value=prompt
     return false
   }finally{
     clearInterval(timer)

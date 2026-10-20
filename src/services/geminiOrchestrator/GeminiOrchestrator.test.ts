@@ -156,6 +156,27 @@ describe('GeminiOrchestrator configuration', () => {
     expect(JSON.stringify(requestBodies[1]?.contents)).toContain('Started 2 guest instances.')
   })
 
+  test('aborts a Gemini request that never answers and reports an actionable timeout', async () => {
+    delete process.env.GEMINI_API_KEY
+    delete process.env.CENTINELA_API_KEY
+    delete process.env.GEMINI_MODEL
+    const projectDir = createTempProject('GEMINI_API_KEY=local-test-key\nGEMINI_MODEL=gemini-test-model\n')
+    let requests = 0
+    globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) => {
+      requests++
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')))
+      })
+    }) as typeof fetch
+    const assistant = new GeminiOrchestrator({ projectDir, requestTimeoutMs: 50 })
+
+    const error = await assistant.chat('hola').then(() => null, (reason: unknown) => reason as Error)
+
+    expect(error?.message).toContain('Gemini no respondió')
+    expect(error?.message).not.toContain('local-test-key')
+    expect(requests).toBe(1)
+  }, 3000)
+
   test('pauses repeated requests after a 429 instead of calling Gemini again', async () => {
     delete process.env.GEMINI_API_KEY
     delete process.env.CENTINELA_API_KEY

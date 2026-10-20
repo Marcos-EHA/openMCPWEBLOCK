@@ -327,7 +327,18 @@ dialog.workspace-settings::backdrop { background:#050914bb; }
       <div id="canvas-instances">
         <div class="panel" id="canvas-p-sentinel">
           <div class="panel-header"><span class="panel-name">Sentinel</span><span class="panel-status ok">OK</span></div>
-          <div class="panel-body" id="canvas-b-sentinel"></div>
+          <div class="panel-body" id="canvas-b-sentinel">
+          <section class="instance-chat instance-chat-panel sentinel-chat-panel">
+            <div class="instance-chat-title">Conversación Sentinel · Gemini</div>
+            <div class="sentinel-chat-note">Historial local de este proyecto. Puedes conversar, consultar el estado de Relays y pedir propuestas de lanzamiento; los lanzamientos requieren confirmación.</div>
+            <div class="instance-chat-history" data-sentinel-chat-history aria-live="polite"></div>
+            <form class="instance-chat-form" data-sentinel-chat-form>
+              <textarea class="instance-chat-input" data-sentinel-chat-input rows="2" maxlength="4000" placeholder="Escribe a Sentinel..."></textarea>
+              <button class="instance-chat-send" data-sentinel-chat-send type="submit">Enviar</button>
+            </form>
+            <div class="instance-chat-status" data-sentinel-chat-status role="status">Cargando conversación guardada...</div>
+          </section>
+        </div>
           <div class="sentinel-monitor"><button type="button" onclick="scanSentinelWorkspace(this)">Escanear instancias</button><div class="sentinel-monitor-status" id="canvas-sentinel-monitor-status" aria-live="polite">Supervisión técnica de Relay; no lee chats.</div><div class="sentinel-monitor-results" id="canvas-sentinel-monitor-results"></div></div>
         </div>
         <div class="panel" id="canvas-p-coordinator">
@@ -701,8 +712,9 @@ async function sendSentinelChatMessage(text,input){
     }
     renderSentinelChat()
     document.querySelectorAll('[data-sentinel-chat-status]').forEach(node=>{
-      node.textContent='Error de conversación: '+errorMessage
+      node.textContent='Error de conversación: '+errorMessage+(input?' · Tu mensaje se conservó en el campo; revisa el historial antes de reenviar.':'')
     })
+    if(input&&!input.value)input.value=prompt
     return false
   }finally{
     clearInterval(timer)

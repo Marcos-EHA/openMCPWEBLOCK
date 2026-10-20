@@ -101,6 +101,9 @@ beforeAll(async () => {
         }
         const body = await request.json() as { text: string }
         sentinelChats.push(body.text)
+        if (body.text.startsWith('FALLO_SIMULADO')) {
+          return Response.json({ error: 'Fallo simulado del envío' }, { status: 500 })
+        }
         sentinelThread.push(
           { id: 'sentinel-user-'+sentinelThread.length, instanceId: 'sentinel', conversationId: 'main', role: 'user', text: body.text, timestamp: Date.now() },
           { id: 'sentinel-assistant-'+sentinelThread.length, instanceId: 'sentinel', conversationId: 'main', role: 'assistant', text: 'Hola. Puedo conversar y explicar las acciones disponibles de Sentinel.', timestamp: Date.now() },
@@ -149,6 +152,137 @@ afterAll(async () => {
 })
 
 describe('Workspace instance chat experience', () => {
+  for (const canvas of [false, true]) {
+    test(`keeps the draft in the Sentinel card when sending fails (${canvas ? 'Canvas' : 'Clásica'})`, async () => {
+      sentinelChats.length = 0
+      sentinelThread.length = 0
+      const page = await browser.newPage()
+      try {
+        await page.evaluateOnNewDocument(() => {
+          class LocalWebSocket {
+            readyState = 0
+            onopen: (() => void) | null = null
+            onclose: (() => void) | null = null
+            onmessage: ((event: { data: string }) => void) | null = null
+            constructor() {
+              setTimeout(() => {
+                this.readyState = 1
+                this.onopen?.()
+              }, 0)
+            }
+            send() {}
+            close() {}
+          }
+          Object.defineProperty(window, 'WebSocket', { configurable: true, value: LocalWebSocket })
+        })
+        await page.goto(`http://127.0.0.1:${server.port}/${canvas ? '?view=canvas' : ''}`)
+        await page.waitForFunction(() => document.querySelector('#conn')?.textContent === 'Conectado')
+        await page.waitForFunction(() => document.querySelector('[data-sentinel-chat-status]')
+          ?.textContent?.includes('Historial local del proyecto') === true)
+        await page.evaluate(() => {
+          const prompt = document.querySelector<HTMLTextAreaElement>('[data-sentinel-chat-input]')!
+          prompt.value = 'FALLO_SIMULADO borrador importante'
+          prompt.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+        })
+        await page.waitForFunction(() => document.querySelector('[data-sentinel-chat-status]')
+          ?.textContent?.includes('Error de conversación') === true)
+        expect(await page.$eval('[data-sentinel-chat-input]', element => (element as HTMLTextAreaElement).value))
+          .toBe('FALLO_SIMULADO borrador importante')
+        expect(sentinelChats).toEqual(['FALLO_SIMULADO borrador importante'])
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  for (const canvas of [false, true]) {
+    test(`Sentinel status indicator reflects the real chat state (${canvas ? 'Canvas' : 'Clásica'})`, async () => {
+      sentinelChats.length = 0
+      sentinelThread.length = 0
+      const page = await browser.newPage()
+      const allStates = (text: string) => page.evaluate((expected: string) => {
+        const nodes = [...document.querySelectorAll('[data-sentinel-state]')]
+        return nodes.length > 0 && nodes.every(node => node.textContent === expected)
+      }, text)
+      try {
+        await page.evaluateOnNewDocument(() => {
+          class LocalWebSocket {
+            readyState = 0
+            onopen: (() => void) | null = null
+            onclose: (() => void) | null = null
+            onmessage: ((event: { data: string }) => void) | null = null
+            constructor() {
+              setTimeout(() => {
+                this.readyState = 1
+                this.onopen?.()
+              }, 0)
+            }
+            send() {}
+            close() {}
+          }
+          Object.defineProperty(window, 'WebSocket', { configurable: true, value: LocalWebSocket })
+        })
+        await page.goto(`http://127.0.0.1:${server.port}/${canvas ? '?view=canvas' : ''}`)
+        await page.waitForFunction(() => document.querySelector('#conn')?.textContent === 'Conectado')
+        await page.waitForFunction(() => document.querySelector('[data-sentinel-chat-status]')
+          ?.textContent?.includes('Historial local del proyecto') === true)
+        expect(await allStates('Listo')).toBe(true)
+        await page.evaluate(() => {
+          const prompt = document.querySelector<HTMLTextAreaElement>('[data-sentinel-chat-input]')!
+          prompt.value = 'FALLO_SIMULADO estado del indicador'
+          prompt.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+        })
+        await page.waitForFunction(() => document.querySelector('[data-sentinel-chat-status]')
+          ?.textContent?.includes('Error de conversación') === true)
+        expect(await allStates('Error')).toBe(true)
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  test('shows the same Sentinel thread after switching to Canvas with the in-page button', async () => {
+    sentinelChats.length = 0
+    sentinelThread.length = 0
+    sentinelThread.push(
+      { id: 'canvas-switch-user', instanceId: 'sentinel', conversationId: 'main', role: 'user', text: 'Mensaje previo del hilo', timestamp: 1 },
+      { id: 'canvas-switch-assistant', instanceId: 'sentinel', conversationId: 'main', role: 'assistant', text: 'Respuesta previa del hilo', timestamp: 2 },
+    )
+    const page = await browser.newPage()
+    try {
+      await page.evaluateOnNewDocument(() => {
+        class LocalWebSocket {
+          readyState = 0
+          onopen: (() => void) | null = null
+          onclose: (() => void) | null = null
+          onmessage: ((event: { data: string }) => void) | null = null
+          constructor() {
+            setTimeout(() => {
+              this.readyState = 1
+              this.onopen?.()
+            }, 0)
+          }
+          send() {}
+          close() {}
+        }
+        Object.defineProperty(window, 'WebSocket', { configurable: true, value: LocalWebSocket })
+      })
+      await page.goto(`http://127.0.0.1:${server.port}/`)
+      await page.waitForFunction(() => document.querySelector('#conn')?.textContent === 'Conectado')
+      await page.waitForFunction(() => document.querySelector('#classic-b-sentinel [data-sentinel-chat-history]')
+        ?.textContent?.includes('Respuesta previa del hilo') === true)
+      await page.click('#btn-canvas')
+      const canvasThread = await page.evaluate(() =>
+        document.querySelector('#canvas-b-sentinel [data-sentinel-chat-history]')?.textContent ?? null)
+      expect(canvasThread).not.toBeNull()
+      expect(canvasThread).toContain('Mensaje previo del hilo')
+      expect(canvasThread).toContain('Respuesta previa del hilo')
+    } finally {
+      await page.evaluate(() => localStorage.removeItem('workspace-view')).catch(() => undefined)
+      await page.close()
+    }
+  })
+
   for (const canvas of [false, true]) {
     test(`shows and restores the persistent Sentinel conversation (${canvas ? 'Canvas' : 'Clásica'})`, async () => {
       sentinelChats.length = 0

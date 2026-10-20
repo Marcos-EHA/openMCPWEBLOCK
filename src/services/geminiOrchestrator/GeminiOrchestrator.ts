@@ -21,6 +21,7 @@ const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash'
 const MAX_TOOL_ROUNDS_PER_CHAT = 3
 const RATE_LIMIT_COOLDOWN_MS = 60_000
 const SERVICE_UNAVAILABLE_COOLDOWN_MS = 15_000
+const DEFAULT_REQUEST_TIMEOUT_MS = 180_000
 
 function readProjectGeminiSettings(projectDir: string): { apiKey?: string; model?: string } {
   let contents: string
@@ -73,6 +74,7 @@ export interface GeminiOrchestratorConfig {
   model?: string
   projectDir?: string
   systemPrompt?: string
+  requestTimeoutMs?: number
 }
 
 export interface OrchestratorTool {
@@ -115,6 +117,9 @@ export class GeminiOrchestrator {
       model: config.model || process.env.GEMINI_MODEL || projectSettings.model || DEFAULT_GEMINI_MODEL,
       projectDir,
       systemPrompt: config.systemPrompt || this.defaultSystemPrompt(projectDir),
+      requestTimeoutMs: config.requestTimeoutMs && config.requestTimeoutMs > 0
+        ? config.requestTimeoutMs
+        : DEFAULT_REQUEST_TIMEOUT_MS,
     }
   }
 
@@ -243,11 +248,7 @@ export class GeminiOrchestrator {
       generationConfig: { temperature: 0.7, maxOutputTokens: 4096 },
     }
 
-    let resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    })
+    let resp = await this.fetchWithTimeout(url, body)
 
     if (
       !resp.ok &&
@@ -256,11 +257,7 @@ export class GeminiOrchestrator {
       await this.isConfiguredModelUnavailable(resp.clone())
     ) {
       const fallbackUrl = `${GEMINI_API_BASE}/models/gemini-2.5-flash:generateContent?key=${this.config.apiKey}`
-      resp = await fetch(fallbackUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      })
+      resp = await this.fetchWithTimeout(fallbackUrl, body)
     }
 
     if (!resp.ok) {
@@ -304,6 +301,30 @@ export class GeminiOrchestrator {
     }
 
     return resp.json()
+  }
+
+  private async fetchWithTimeout(url: string, body: unknown): Promise<Response> {
+    const timeoutMs = this.config.requestTimeoutMs
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      return await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      })
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new Error(
+          `Gemini no respondió en ${formatRetryDelay(timeoutMs)}. La solicitud se canceló. ` +
+          'Revisa el historial antes de reenviar: tu mensaje pudo quedar guardado.',
+        )
+      }
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   private async isConfiguredModelUnavailable(response: Response): Promise<boolean> {
