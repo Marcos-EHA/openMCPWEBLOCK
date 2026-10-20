@@ -10,6 +10,7 @@ import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import type { WorkspaceInstanceChatMessage } from './WorkspaceInstanceChatStore.js'
 import type { WorkspaceInstanceLaunchEvent } from './WorkspaceInstanceLaunchHistoryStore.js'
+import { getProjectNotesPayload, projectPageHtml } from './projectNotes.js'
 
 const PORT = process.env.OPENMCP_WEBUI_PORT === undefined ? 3007 : Number(process.env.OPENMCP_WEBUI_PORT)
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
@@ -945,6 +946,22 @@ export class WebUIServer {
           res.writeHead(500, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ error: String(error) }))
         })
+      })
+    } else if (pathname === '/project' && method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(projectPageHtml())
+    } else if (pathname === '/api/workspace/project-notes' && method === 'GET') {
+      if (!isSameOriginReadRequest(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Project notes require a same-origin local Web UI request.' }))
+        return
+      }
+      void getProjectNotesPayload().then(payload => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      }).catch(error => {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
       })
     } else if (pathname === '/api/canvas') {
       // Collaboration overwrite space — read by workspace UI
