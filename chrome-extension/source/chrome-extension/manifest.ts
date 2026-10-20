@@ -32,6 +32,8 @@ const manifest = {
     '*://*.perplexity.ai/*',
     '*://*.chat.openai.com/*',
     '*://*.chatgpt.com/*',
+    '*://*.claude.ai/*',
+    '*://arena.ai/*',
     '*://*.grok.com/*',
     '*://*.x.com/*',
     '*://*.twitter.com/*',
@@ -47,6 +49,7 @@ const manifest = {
     '*://*.kimi.com/*',
     '*://*.chat.z.ai/*',
     '*://*.chat.qwen.ai/*',
+    '*://chatx.ai/*',
 
   ],
 
@@ -83,6 +86,18 @@ const manifest = {
     // Specific content script for ChatGPT tool call parsing
     {
       matches: ['*://*.chat.openai.com/*', '*://*.chatgpt.com/*'],
+      js: ['content/index.iife.js'],
+      run_at: 'document_idle',
+    },
+    // Claude web relay support via the generic content-script integration
+    {
+      matches: ['*://*.claude.ai/*'],
+      js: ['content/index.iife.js'],
+      run_at: 'document_idle',
+    },
+    // Arena Direct Chat integration; do not inject into Battle or Side by Side routes.
+    {
+      matches: ['*://arena.ai/text/direct*'],
       js: ['content/index.iife.js'],
       run_at: 'document_idle',
     },
@@ -160,6 +175,12 @@ const manifest = {
     },
     {
       matches: ['*://*.chat.qwen.ai/*'],
+      js: ['content/index.iife.js'],
+      run_at: 'document_idle',
+    },
+    // ChatX GPT composer and response integration.
+    {
+      matches: ['*://chatx.ai/es/gpt*'],
       js: ['content/index.iife.js'],
       run_at: 'document_idle',
     },

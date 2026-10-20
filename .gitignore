@@ -19,3 +19,15 @@ coverage/
 agent.log
 logs/
 *.log
+
+# === AUDITORÍA: perfiles de navegador — contienen cookies, contraseñas y sesiones ===
+chrome-profile-dev/
+chrome-profile-pptr/
+
+# === AUDITORÍA: artefactos de pruebas y temporales ===
+test-mcp-output.txt
+test_output*.txt
+temp-term-test.txt
+Carpeta temporal para claude desktop/
+inbox_output.txt
+puerta*_output*.txt

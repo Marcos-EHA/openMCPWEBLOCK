@@ -86,6 +86,8 @@ export interface AdapterPlugin {
   insertText?(text: string, options?: { targetElement?: HTMLElement }): Promise<boolean>;
   submitForm?(options?: { formElement?: HTMLFormElement }): Promise<boolean>;
   attachFile?(file: File, options?: { inputElement?: HTMLInputElement }): Promise<boolean>;
+  attachFiles?(files: File[], options?: { inputElement?: HTMLInputElement }): Promise<boolean>;
+  supportsFileAttachment?(file: File): boolean;
 
   // Optional capabilities
   captureScreenshot?(): Promise<string>;

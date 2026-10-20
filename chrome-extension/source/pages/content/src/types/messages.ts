@@ -32,16 +32,194 @@ export interface ResponseMessage<T = any> extends BaseMessage {
 // MCP-specific message types and payloads
 
 // Tool execution
+/**
+ * Stable logical identity for one tool call, minted in the content script
+ * BEFORE the message crosses the bridge.
+ *
+ * The bridge retries a lost message up to four times with a fresh `message.id`
+ * each attempt. When the background derived identity from `message.id`, every
+ * retry became a brand-new execution and the tool ran again for real. The
+ * caller now owns identity and it survives all transport retries.
+ */
 export interface CallToolRequest {
   toolName: string;
   args: Record<string, unknown>;
+  /** REQUIRED for dedup. Stable across every transport retry of this call. */
+  callId: string;
+  instanceId?: string;
+  agentId?: string;
+  platformId?: string;
+  contentSignature?: string;
 }
 
 export interface CallToolResponse {
   result: any;
 }
 
-// Connection status
+export type WorkspaceContextCaptureRequest =
+  | { action: 'status' }
+  | {
+      action: 'capture';
+      role: 'user' | 'assistant';
+      text: string;
+      platformId: string;
+      conversationId: string;
+    }
+  | {
+      action: 'sentinel-review';
+      role: 'user' | 'assistant';
+      text: string;
+      platformId: string;
+      conversationId: string;
+    };
+
+export interface WorkspaceContextCaptureResponse {
+  enabled?: boolean;
+  captureEnabled?: boolean;
+  sentinelReviewEnabled?: boolean;
+  stored?: boolean;
+  omitted?: boolean;
+  reason?: string;
+  eventId?: string;
+  content?: Array<{ type: string; text?: string }>;
+  isError?: boolean;
+}
+
+
+// Persistent MCP execution state
+export type ExecutionStatus = 'queued' | 'running' | 'success' | 'error' | 'cancelled';
+
+export interface WebExecution {
+  executionKey: string;
+  callId: string;
+  instanceId?: string;
+  agentId?: string;
+  platformId?: string;
+  tabId?: number;
+  functionName: string;
+  params: Record<string, unknown>;
+  contentSignature?: string;
+  status: ExecutionStatus;
+  result?: unknown;
+  error?: string;
+  createdAt: number;
+  startedAt?: number;
+  completedAt?: number;
+
+  // ─── Identity / lifecycle hardening (added by architecture review) ──────────
+  // `executionKey` is an ADDRESS (scope + model-supplied callId). It is not
+  // identity: the model reuses callIds freely, so an address may be re-pointed
+  // over time. `executionId` is minted by the runtime and is the sole identity.
+  executionId?: string;
+
+  /** Boot epoch that owns this record. Lets us tell "running" from "running in a
+   *  previous life of the service worker", which MV3 kills every ~30s. */
+  bootId?: string;
+
+  /** Physical attempt counter. 1:N with executionId. Never part of identity. */
+  attempt?: number;
+
+  /** Monotonic per-execution revision. settle() only accepts revision > current,
+   *  which is what stops a late reconciliation from clobbering a fresh push. */
+  revision?: number;
+
+  /** Scope + tool + canonical args. Used ONLY for the dedup window, never for
+   *  identity. Two legitimately distinct runs of `git status` must not collide. */
+  idempotencyKey?: string;
+
+  /** Declared side-effect class of the tool. `effectful` is never auto-retried. */
+  effectClass?: 'pure' | 'idempotent-keyed' | 'effectful';
+
+  /** Liveness is an ANNOTATION, not a status. An execution whose heartbeat was
+   *  lost can still return a result, so `orphaned` must not be terminal. */
+  livenessUnknown?: boolean;
+
+  /** An effectful execution that timed out. We do NOT know whether the side
+   *  effect landed. Requires escalation, never an automatic retry. */
+  unknownOutcome?: boolean;
+
+  /** Why the outcome is unknown. Shown to the human making the retry decision. */
+  unknownReason?: string;
+
+  /** Set when a human explicitly accepted the unknown outcome, unblocking the
+   *  address for a new execution. Absence of this field is what makes
+   *  `unknownOutcome` an interlock rather than a label. */
+  unknownAcknowledgedAt?: number;
+
+  /** Large results live outside the record; `result` holds a bounded projection.
+   *  chrome.storage.local has a hard quota and inline results will exhaust it. */
+  resultRef?: string;
+  resultBytes?: number;
+  resultTruncated?: boolean;
+}
+
+export interface StartExecutionRequest {
+  toolName: string;
+  args: Record<string, unknown>;
+  callId: string;
+  instanceId?: string;
+  agentId?: string;
+  platformId?: string;
+  tabId?: number;
+  contentSignature?: string;
+  adapterName?: string;
+}
+
+export interface StartExecutionResponse {
+  /**
+   * IDENTITY. Stable for the life of this execution. Persist THIS, not the
+   * address: an address can be re-pointed at a different execution, so a
+   * content script holding only `executionKey` can be handed someone else's
+   * result after a callId reuse or a service-worker restart.
+   */
+  executionId: string;
+  /** ADDRESS. Kept for discovery and backward compatibility only. */
+  executionKey: string;
+  status: ExecutionStatus;
+  /** True when the request matched an in-flight execution instead of creating one. */
+  coalesced?: boolean;
+  /** Set when the address is interlocked by an unacknowledged unknown outcome. */
+  blockedByUnknownOutcome?: boolean;
+  unknownReason?: string;
+}
+
+export interface GetExecutionRequest {
+  /** Preferred. Resolves unambiguously and survives SW restarts. */
+  executionId?: string;
+  /** Fallback for records created before executionId was persisted. */
+  executionKey?: string;
+}
+
+export interface ResumeExecutionRequest {
+  executionId?: string;
+  executionKey?: string;
+}
+
+export interface ReadFullResultRequest {
+  executionId?: string;
+  executionKey?: string;
+}
+
+export interface ReadFullResultResponse {
+  result: string | null;
+}
+
+export interface AcknowledgeUnknownRequest {
+  executionId: string;
+}
+
+export interface ResumeExecutionResponse {
+  execution: WebExecution | null;
+}
+
+export interface GetExecutionResponse {
+  execution: WebExecution | null;
+}
+
+export interface ExecutionUpdatedBroadcast {
+  execution: WebExecution;
+}
+
 export interface GetConnectionStatusRequest {}
 
 export interface GetConnectionStatusResponse {
@@ -119,6 +297,13 @@ export interface HeartbeatResponseBroadcast {
 // Message type union for better type safety
 export type McpMessageType = 
   | 'mcp:call-tool'
+  | 'mcp:workspace-context'
+  | 'mcp:start-execution'
+  | 'mcp:get-execution'
+  | 'mcp:resume-execution'
+  | 'mcp:read-full-result'
+  | 'mcp:acknowledge-unknown'
+  | 'mcp:execution-updated'
   | 'mcp:get-connection-status'
   | 'mcp:get-tools'
   | 'mcp:force-reconnect'
@@ -132,9 +317,25 @@ export type McpMessageType =
 
 // Utility type for request/response mapping
 export interface McpMessageMap {
+  'mcp:workspace-context': {
+    request: WorkspaceContextCaptureRequest;
+    response: WorkspaceContextCaptureResponse;
+  };
   'mcp:call-tool': {
     request: CallToolRequest;
     response: CallToolResponse;
+  };
+  'mcp:start-execution': {
+    request: StartExecutionRequest;
+    response: StartExecutionResponse;
+  };
+  'mcp:get-execution': {
+    request: GetExecutionRequest;
+    response: GetExecutionResponse;
+  };
+  'mcp:resume-execution': {
+    request: ResumeExecutionRequest;
+    response: ResumeExecutionResponse;
   };
   'mcp:get-connection-status': {
     request: GetConnectionStatusRequest;
@@ -183,7 +384,7 @@ export interface McpError {
 // Message validation helpers
 export function isValidMessageType(type: string): type is McpMessageType {
   const validTypes: McpMessageType[] = [
-    'mcp:call-tool',
+    'mcp:call-tool', 'mcp:start-execution', 'mcp:get-execution', 'mcp:resume-execution', 'mcp:execution-updated',
     'mcp:get-connection-status',
     'mcp:get-tools',
     'mcp:force-reconnect',

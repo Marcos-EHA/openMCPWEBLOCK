@@ -163,7 +163,7 @@ export const updateHistoryPanel = (
 
         // Update the execution record with new timestamp
         // Always use the current URL context when storing execution data
-        const updatedExecutionData = storeExecutedFunction(
+        const updatedExecutionData = await storeExecutedFunction(
           executionData.functionName,
           executionData.callId,
           executionData.params,

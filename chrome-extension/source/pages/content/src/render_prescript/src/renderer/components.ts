@@ -1,10 +1,90 @@
 import type { ParamValueElement } from '../core/types';
 import { StabilizedBlock } from '../core/types';
 import { CONFIG } from '../core/config';
-import { safelySetContent } from '../utils/index';
-import { storeExecutedFunction, generateContentSignature } from '../mcpexecute/storage';
-import { checkAndDisplayFunctionHistory, createHistoryPanel, updateHistoryPanel } from './functionHistory';
+import {
+  storeExecutedFunction,
+  generateContentSignature,
+  storeExecutionKeyMapping,
+  getExecutionKeyMapping,
+  getScopeKey,
+  buildLogicalCallKey,
+  getExecutionClaim,
+  updateExecutionClaim,
+  findDraftClaim,
+  adoptDraftClaim,
+  isTerminalStatus,
+  hasStableConversationScope,
+} from '../mcpexecute/storage';
+import { recordExecutionDiagnostic } from '@extension/shared/lib/execution-diagnostics';
+import { dispatchToolExecutionComplete } from '../../../services/executionResultDelivery';
+import { recoverExecutionId } from './executionIdentity';
+
+/**
+ * Render the interlock for an execution whose outcome we could not observe.
+ *
+ * This is the human decision point required by invariant 13. An ambiguous
+ * outcome must never silently become a "Retry" button: the tool may have
+ * already run. The user explicitly acknowledges, which unblocks the address in
+ * the service worker, and only then can a new execution be started.
+ */
+function renderUnknownOutcomePanel(
+  resultsPanel: HTMLElement,
+  executeButton: HTMLButtonElement,
+  reason: string,
+  mcpClient: any,
+  executionId?: string,
+): void {
+  resultsPanel.style.display = 'block';
+  resultsPanel.innerHTML = '';
+
+  const box = document.createElement('div');
+  box.className = 'openmcp-unknown-outcome-panel';
+  box.style.cssText =
+    'padding:8px 12px;background:rgba(245,158,11,0.15);border:1px solid rgba(245,158,11,0.4);' +
+    'border-radius:4px;color:#f59e0b;font-size:12px;margin-bottom:8px;line-height:1.45;';
+  const title = document.createElement('strong');
+  title.textContent = 'Resultado desconocido. ';
+  box.appendChild(title);
+  box.appendChild(
+    document.createTextNode(
+      `${reason} La herramienta pudo haberse ejecutado. No se reintenta automaticamente.`,
+    ),
+  );
+  resultsPanel.appendChild(box);
+
+  executeButton.textContent = 'Resultado desconocido';
+  executeButton.disabled = true;
+  executeButton.style.backgroundColor = '#d97706';
+
+  if (!executionId || !mcpClient || typeof mcpClient.acknowledgeUnknown !== 'function') return;
+
+  const ack = document.createElement('button');
+  ack.textContent = 'Entendido: permitir una nueva ejecucion';
+  ack.style.cssText =
+    'padding:5px 10px;font-size:11px;font-weight:500;background-color:#d97706;color:#fff;' +
+    'border:none;border-radius:4px;cursor:pointer;';
+  ack.onclick = async () => {
+    ack.disabled = true;
+    try {
+      await mcpClient.acknowledgeUnknown(executionId);
+      box.appendChild(document.createElement('br'));
+      box.appendChild(document.createTextNode('Desbloqueado. Puedes ejecutar de nuevo bajo tu criterio.'));
+      ack.remove();
+      executeButton.disabled = false;
+      executeButton.textContent = 'Ejecutar de nuevo (bajo mi criterio)';
+    } catch (error) {
+      ack.disabled = false;
+      logger.error('[Execute Button] Failed to acknowledge unknown outcome:', error);
+    }
+  };
+  resultsPanel.appendChild(ack);
+}
 import { extractJSONParameters, stripLanguageTags, extractCleanContent } from '../parser/jsonFunctionParser';
+import {
+  createHistoryPanel,
+  updateHistoryPanel,
+  checkAndDisplayFunctionHistory,
+} from './functionHistory';
 import { createLogger } from '@extension/shared/lib/logger';
 
 // Add type declarations for the global adapter and mcpClient access
@@ -752,27 +832,214 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
       resultsPanel.appendChild(loadingIndicator);
 
       // Call tool using the new mcpClient async API
+      const scopeKey = getScopeKey();
+      const logicalCallKey = buildLogicalCallKey(scopeKey, functionName, callId, contentSignature);
+
       try {
-        const result = await mcpClient.callTool(functionName, parameters);
+        recordExecutionDiagnostic('START_EXECUTION_REQUEST', {
+          callId: String(callId),
+          scopeKey,
+          instanceId: scopeKey,
+          toolName: functionName,
+          executionIdPresent: false,
+          executionKeyPresent: false,
+          commandPresent: Object.prototype.hasOwnProperty.call(parameters, 'command'),
+          argumentKeys: Object.keys(parameters),
+        });
+        let execution;
+        try {
+          execution = await mcpClient.startExecution(functionName, parameters, {
+            callId,
+            instanceId: scopeKey,
+            contentSignature,
+          });
+        } catch (error) {
+          recordExecutionDiagnostic('START_EXECUTION_RESPONSE', {
+            callId: String(callId),
+            scopeKey,
+            instanceId: scopeKey,
+            executionIdPresent: false,
+            executionKeyPresent: false,
+            success: false,
+          });
+          throw error;
+        }
+        recordExecutionDiagnostic('START_EXECUTION_RESPONSE', {
+          callId: String(callId),
+          scopeKey,
+          instanceId: scopeKey,
+          responseType: typeof execution,
+          responseKeys: execution && typeof execution === 'object' ? Object.keys(execution) : [],
+          executionIdPresent: typeof execution?.executionId === 'string' && execution.executionId.length > 0,
+          ...(typeof execution?.executionId === 'string' ? { executionId: execution.executionId } : {}),
+          executionKeyPresent: typeof execution?.executionKey === 'string' && execution.executionKey.length > 0,
+          ...(typeof execution?.executionKey === 'string' ? { executionKey: execution.executionKey } : {}),
+          ...(typeof execution?.callId === 'string' ? { responseCallId: execution.callId } : {}),
+        });
+        const executionKey =
+          typeof execution?.executionKey === 'string' && execution.executionKey.trim()
+            ? execution.executionKey
+            : undefined;
+        // IDENTITY. Everything downstream resolves through this, never through
+        // the address: an address can be re-pointed at a different execution.
+        let executionId =
+          typeof execution?.executionId === 'string' && execution.executionId.trim()
+            ? execution.executionId
+            : undefined;
 
+        if (!executionId && executionKey) {
+          try {
+            const recoveredExecution = await mcpClient.getExecution(executionKey, {
+              byAddress: true,
+              callId: String(callId),
+              scopeKey,
+            });
+            executionId = recoverExecutionId(recoveredExecution, {
+              executionKey,
+              callId: String(callId),
+              functionName,
+              contentSignature,
+            }) ?? undefined;
+
+            recordExecutionDiagnostic('START_EXECUTION_IDENTITY_RECOVERY', {
+              callId: String(callId),
+              scopeKey,
+              ...(executionKey ? { executionKey } : {}),
+              executionIdPresent: Boolean(executionId),
+              ...(executionId ? { executionId } : {}),
+              success: Boolean(executionId),
+            });
+          } catch (identityRecoveryError) {
+            logger.warn('[Execute Button] Could not recover execution identity by address:', identityRecoveryError);
+            recordExecutionDiagnostic('START_EXECUTION_IDENTITY_RECOVERY', {
+              callId: String(callId),
+              scopeKey,
+              executionKey,
+              executionIdPresent: false,
+              success: false,
+            });
+          }
+        }
+
+        if (!executionId) {
+          const reason =
+            execution?.unknownReason ||
+            (executionKey
+              ? 'El inicio devolvio una direccion de ejecucion, pero no se pudo recuperar una identidad estable.'
+              : 'El inicio no devolvio una identidad ni una direccion de ejecucion.');
+          await updateExecutionClaim(logicalCallKey, {
+            ...(executionKey ? { executionKey } : {}),
+            status: 'unknown',
+            errorMessage: reason,
+          });
+          renderUnknownOutcomePanel(resultsPanel, executeButton, reason, mcpClient);
+          return;
+        }
+
+        if (execution.blockedByUnknownOutcome) {
+          resetButtonState();
+          renderUnknownOutcomePanel(
+            resultsPanel,
+            executeButton,
+            execution.unknownReason || 'La ejecucion anterior fue interrumpida y no pudo confirmarse.',
+            mcpClient,
+            executionId,
+          );
+          return;
+        }
+
+        // Persist the callId → executionKey mapping and update canonical claim to running
+        storeExecutionKeyMapping(callId, contentSignature, executionId);
+        await updateExecutionClaim(logicalCallKey, { executionKey, executionId, status: 'running' });
+
+        // RUNNING state: reflect it only in the loading indicator.
+        loadingIndicator.style.display = 'block';
+        loadingIndicator.textContent = `Running…\nExecution: ${executionKey ?? executionId}`;
+
+        let finalExecution: any = null;
+        for (let attempt = 0; attempt < 120; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          // Resolve by IDENTITY, not by address.
+          finalExecution = await mcpClient.getExecution(executionId, { callId: String(callId), scopeKey });
+          if (!finalExecution) continue;
+          if (finalExecution.status === 'success' || finalExecution.status === 'error' || finalExecution.status === 'cancelled') break;
+        }
+
+        const pollExhausted =
+          !!finalExecution &&
+          finalExecution.status !== 'success' &&
+          finalExecution.status !== 'error' &&
+          finalExecution.status !== 'cancelled';
+
+        // Execution reached a terminal state (or polling timed out)
         resetButtonState();
-        displayResult(resultsPanel, loadingIndicator, true, result);
 
-        // Store execution and update history efficiently
-        const executionData = storeExecutedFunction(functionName, callId, parameters, contentSignature);
-        const historyPanel = (blockDiv.querySelector('.function-history-panel') ||
-          createHistoryPanel(blockDiv, callId, contentSignature)) as HTMLDivElement;
+        // AN EXHAUSTED POLL IS NOT A FAILURE.
+        //
+        // This used to write `unknown` and then throw into the catch below,
+        // which overwrote it with `error` and offered "Retry Execution" on a
+        // tool that may well have succeeded. Invariants 10/11/13.
+        if (!finalExecution || pollExhausted) {
+          const reason = !finalExecution
+            ? `El Service Worker no pudo confirmar la ejecucion ${executionId}.`
+            : `La ejecucion ${executionId} seguia activa tras 60 s de sondeo.`;
+          await updateExecutionClaim(logicalCallKey, { status: 'unknown', errorMessage: reason, executionId });
+          renderUnknownOutcomePanel(resultsPanel, executeButton, reason, mcpClient, executionId);
+          return;
+        }
 
-        // Update history panel with mcpClient reference
-        updateHistoryPanel(historyPanel, executionData, mcpClient);
+        if (finalExecution.status === 'success') {
+          recordExecutionDiagnostic('RESULT_COMPLETION_NEW', {
+            executionIdPresent: Boolean(executionId),
+            executionId,
+            callId: String(callId),
+            instanceId: scopeKey,
+            resultStatus: finalExecution.status,
+            deliveryType: 'automatic',
+          });
+          displayResult(resultsPanel, loadingIndicator, true, finalExecution.result, {
+            executionId,
+            autoInsert: true,
+            instanceId: scopeKey,
+          });
+
+          // Store execution and update history efficiently in claims and legacy
+          await storeExecutedFunction(functionName, callId, parameters, contentSignature, 'success', undefined, finalExecution.result);
+          await updateExecutionClaim(logicalCallKey, { status: 'success', result: finalExecution.result });
+          executeButton.textContent = 'Execution Completed';
+          executeButton.disabled = true;
+          blockDiv.classList.add('function-complete');
+
+          const historyPanel = (blockDiv.querySelector('.function-history-panel') ||
+            createHistoryPanel(blockDiv, callId, contentSignature)) as HTMLDivElement;
+          updateHistoryPanel(historyPanel, {
+            functionName,
+            callId,
+            contentSignature,
+            executedAt: Date.now(),
+            params: parameters,
+            status: 'success',
+          }, mcpClient);
+        } else if (finalExecution.status === 'cancelled') {
+          const cancelMsg = finalExecution.error || 'Execution cancelled.';
+          displayResult(resultsPanel, loadingIndicator, false, cancelMsg);
+          await storeExecutedFunction(functionName, callId, parameters, contentSignature, 'cancelled', cancelMsg);
+          await updateExecutionClaim(logicalCallKey, { status: 'cancelled', errorMessage: cancelMsg });
+          executeButton.textContent = 'Retry Execution';
+        } else {
+          // Confirmed failure: the service worker observed the tool fail.
+          const errorMsg = finalExecution.error || `Execution ended with status: ${finalExecution.status}`;
+          await storeExecutedFunction(functionName, callId, parameters, contentSignature, 'error', errorMsg);
+          await updateExecutionClaim(logicalCallKey, { status: 'error', errorMessage: errorMsg, executionId });
+          displayResult(resultsPanel, loadingIndicator, false, errorMsg);
+          executeButton.textContent = 'Retry Execution';
+          return;
+        }
 
       } catch (toolError: any) {
         resetButtonState();
 
-        // Enhanced error handling for connection issues
         let errorMessage = toolError instanceof Error ? toolError.message : String(toolError);
-
-        // Check for connection-related errors and provide better user feedback
         if (errorMessage.includes('not connected') || errorMessage.includes('connection')) {
           errorMessage = 'Connection lost. Please check your MCP server connection.';
         } else if (errorMessage.includes('timeout')) {
@@ -781,6 +1048,19 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
           errorMessage = 'MCP server is unavailable. Please check the server status.';
         }
 
+        // Only reachable for failures BEFORE the execution settled (transport,
+        // connection, validation). An outcome already classified as unknown is
+        // never relabelled as a confirmed failure.
+        const existingClaim = getExecutionClaim(logicalCallKey);
+        if (existingClaim?.status === 'unknown') {
+          logger.debug('[Execute Button] Preserving unknown outcome; not overwriting with error.');
+          displayResult(resultsPanel, loadingIndicator, false, existingClaim.errorMessage || errorMessage);
+          return;
+        }
+
+        await storeExecutedFunction(functionName, callId, parameters, contentSignature, 'error', errorMessage);
+        await updateExecutionClaim(logicalCallKey, { status: 'error', errorMessage });
+        executeButton.textContent = 'Retry Execution';
         displayResult(resultsPanel, loadingIndicator, false, errorMessage);
       }
 
@@ -790,6 +1070,10 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
 
       const errorMessage = error instanceof Error ? error.message : String(error);
       logger.error('Execute button error:', error);
+
+      await storeExecutedFunction(functionName, callId, parameters, contentSignature, 'error', errorMessage);
+      await updateExecutionClaim(logicalCallKey, { status: 'error', errorMessage });
+      executeButton.textContent = 'Retry Execution';
 
       displayResult(
         resultsPanel,
@@ -813,6 +1097,308 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
 
   // Check for previous executions efficiently
   checkAndDisplayFunctionHistory(blockDiv, functionName, callId, contentSignature);
+
+  // ---------------------------------------------------------------------------
+  // Canonical Claim & Draft Conflict Resolution
+  // ---------------------------------------------------------------------------
+  const scopeKey = getScopeKey();
+  const logicalCallKey = buildLogicalCallKey(scopeKey, functionName, callId, contentSignature);
+  const currentClaim = getExecutionClaim(logicalCallKey);
+
+  // 1. Check existing canonical claim in current scope
+  if (currentClaim) {
+    if (currentClaim.status === 'success') {
+      recordExecutionDiagnostic('RESULT_CLAIM_SUCCESS_RECOVERED', {
+        ...(currentClaim.executionId ? { executionId: currentClaim.executionId } : {}),
+        executionIdPresent: Boolean(currentClaim.executionId),
+        callId: String(callId),
+        instanceId: scopeKey,
+        resultStatus: currentClaim.status,
+        deliveryType: 'visual',
+      });
+      resultsPanel.style.display = 'block';
+      displayResult(resultsPanel, loadingIndicator, true, currentClaim.result, {
+        ...(currentClaim.executionId ? { executionId: currentClaim.executionId } : {}),
+        instanceId: scopeKey,
+      });
+      executeButton.textContent = 'Execution Completed';
+      executeButton.disabled = true;
+      blockDiv.classList.add('function-complete');
+      return;
+    }
+
+    if (currentClaim.status === 'error' || currentClaim.status === 'cancelled') {
+      resultsPanel.style.display = 'block';
+      displayResult(
+        resultsPanel,
+        loadingIndicator,
+        false,
+        currentClaim.errorMessage || `Execution ended with status: ${currentClaim.status}`,
+      );
+      executeButton.textContent = 'Retry Execution';
+      return;
+    }
+
+    if (currentClaim.status === 'unknown') {
+      resultsPanel.style.display = 'block';
+      resultsPanel.innerHTML = `
+        <div style="padding: 8px 12px; background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.4); border-radius: 4px; color: #f59e0b; font-size: 12px; margin-bottom: 8px;">
+          <strong>⚠️ Estado desconocido:</strong> La ejecución anterior se interrumpió y no pudo ser confirmada por el Service Worker. La auto-ejecución está bloqueada.
+        </div>
+      `;
+      executeButton.textContent = 'Forzar ejecución manual';
+      executeButton.style.backgroundColor = '#d97706';
+      return;
+    }
+  }
+
+  // 2. Check Draft Conflict when inside a conversation (/c/<uuid>)
+  // The old `chatgpt:c:` prefix test meant this guard never ran outside
+  // ChatGPT, so a draft execution silently repeated once the conversation
+  // acquired its real id.
+  if (!currentClaim && hasStableConversationScope()) {
+    const draftClaim = findDraftClaim(functionName, callId, contentSignature);
+    if (draftClaim) {
+      // Hide normal execute button to block auto-execution and accidental execution
+      executeButton.style.display = 'none';
+      resultsPanel.style.display = 'block';
+
+      const conflictContainer = document.createElement('div');
+      conflictContainer.className = 'openmcp-draft-conflict-panel';
+      conflictContainer.style.padding = '10px 12px';
+      conflictContainer.style.background = 'rgba(234, 179, 8, 0.12)';
+      conflictContainer.style.border = '1px solid rgba(234, 179, 8, 0.4)';
+      conflictContainer.style.borderRadius = '6px';
+      conflictContainer.style.marginBottom = '10px';
+      conflictContainer.style.fontSize = '12px';
+
+      const statusDesc = draftClaim.status === 'success' ? 'Completado' : draftClaim.status === 'error' ? 'Fallido (Error)' : draftClaim.status;
+      conflictContainer.innerHTML = `
+        <div style="font-weight: 600; color: #eab308; margin-bottom: 4px;">
+          ⚠️ Ejecución previa detectada en borrador (${statusDesc})
+        </div>
+        <div style="color: #cbd5e1; margin-bottom: 8px; line-height: 1.4;">
+          Esta llamada coincide con una acción ejecutada en el borrador reciente. La auto-ejecución fue detenida para prevenir ejecuciones duplicadas involuntarias.
+        </div>
+      `;
+
+      const buttonsDiv = document.createElement('div');
+      buttonsDiv.style.display = 'flex';
+      buttonsDiv.style.gap = '8px';
+      buttonsDiv.style.marginTop = '6px';
+
+      const adoptBtn = document.createElement('button');
+      adoptBtn.textContent = 'Vincular resultado del borrador';
+      adoptBtn.style.padding = '5px 10px';
+      adoptBtn.style.fontSize = '11px';
+      adoptBtn.style.fontWeight = '500';
+      adoptBtn.style.backgroundColor = '#2563eb';
+      adoptBtn.style.color = '#fff';
+      adoptBtn.style.border = 'none';
+      adoptBtn.style.borderRadius = '4px';
+      adoptBtn.style.cursor = 'pointer';
+
+      adoptBtn.onclick = async () => {
+        conflictContainer.remove();
+        const adopted = await adoptDraftClaim(scopeKey, draftClaim);
+        if (adopted.status === 'success') {
+          recordExecutionDiagnostic('RESULT_COMPLETION_ADOPTED', {
+            ...(adopted.executionId ? { executionId: adopted.executionId } : {}),
+            executionIdPresent: Boolean(adopted.executionId),
+            callId: String(callId),
+            instanceId: scopeKey,
+            resultStatus: adopted.status,
+            deliveryType: 'automatic',
+          });
+          displayResult(resultsPanel, loadingIndicator, true, adopted.result, {
+            executionId: adopted.executionId,
+            autoInsert: true,
+            instanceId: scopeKey,
+          });
+          executeButton.textContent = 'Execution Completed';
+          executeButton.disabled = true;
+          executeButton.style.display = '';
+          blockDiv.classList.add('function-complete');
+        } else if (adopted.status === 'error') {
+          displayResult(resultsPanel, loadingIndicator, false, adopted.errorMessage || 'Error en borrador');
+          executeButton.textContent = 'Retry Execution';
+          executeButton.style.display = '';
+        } else {
+          displayResult(resultsPanel, loadingIndicator, false, adopted.errorMessage || 'Cancelado');
+          executeButton.textContent = 'Retry Execution';
+          executeButton.style.display = '';
+        }
+      };
+
+      const executeAnewBtn = document.createElement('button');
+      executeAnewBtn.textContent = 'Ejecutar de nuevo en esta conversación';
+      executeAnewBtn.style.padding = '5px 10px';
+      executeAnewBtn.style.fontSize = '11px';
+      executeAnewBtn.style.fontWeight = '500';
+      executeAnewBtn.style.backgroundColor = '#374151';
+      executeAnewBtn.style.color = '#fff';
+      executeAnewBtn.style.border = '1px solid #4b5563';
+      executeAnewBtn.style.borderRadius = '4px';
+      executeAnewBtn.style.cursor = 'pointer';
+
+      executeAnewBtn.onclick = async () => {
+        conflictContainer.remove();
+        executeButton.style.display = '';
+        executeButton.click();
+      };
+
+      buttonsDiv.appendChild(adoptBtn);
+      buttonsDiv.appendChild(executeAnewBtn);
+      conflictContainer.appendChild(buttonsDiv);
+      resultsPanel.appendChild(conflictContainer);
+      return;
+    }
+  }
+
+  // 3. Reconnect the UI to an execution that survived a page refresh (opportunistic)
+  const persistentClient = (window as any).mcpClient;
+  if (persistentClient && typeof persistentClient.getExecution === 'function') {
+    void (async () => {
+      try {
+        // Prefer the persisted IDENTITY. Fall back to the address only for
+        // records written before executionId was stored; that fallback can
+        // resolve to a different execution, so it is last-resort only.
+        const persistedId = getExecutionKeyMapping(callId, contentSignature);
+        const existingExecution = persistedId
+          ? await persistentClient.getExecution(persistedId, { callId: String(callId), scopeKey })
+          : await persistentClient.getExecution(`${scopeKey}:${callId}`, {
+              byAddress: true,
+              callId: String(callId),
+              scopeKey,
+            });
+
+        if (!existingExecution) {
+          // If we had a running claim locally, but Service Worker returned null after the recovery window:
+          if (currentClaim && currentClaim.status === 'running') {
+            const timeSinceClaim = Date.now() - currentClaim.timestamp;
+            if (timeSinceClaim > 10_000) {
+              await updateExecutionClaim(logicalCallKey, { status: 'unknown' });
+              resultsPanel.style.display = 'block';
+              resultsPanel.innerHTML = `
+                <div style="padding: 8px 12px; background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.4); border-radius: 4px; color: #f59e0b; font-size: 12px; margin-bottom: 8px;">
+                  <strong>⚠️ Estado desconocido:</strong> La ejecución anterior se interrumpió y no fue confirmada por el Service Worker. La auto-ejecución está bloqueada.
+                </div>
+              `;
+              executeButton.textContent = 'Forzar ejecución manual';
+              executeButton.style.backgroundColor = '#d97706';
+            }
+          }
+          return;
+        }
+
+        logger.debug('[Execute Button] Recovered persistent execution', {
+          callId,
+          persistedId,
+          executionKey: existingExecution.executionKey,
+          executionId: existingExecution.executionId,
+          status: existingExecution.status,
+        });
+
+        resultsPanel.style.display = 'block';
+
+        if (existingExecution.status === 'success') {
+          recordExecutionDiagnostic('RESULT_PERSISTED_EXECUTION_RECOVERED', {
+            ...(existingExecution.executionId ? { executionId: existingExecution.executionId } : {}),
+            executionIdPresent: Boolean(existingExecution.executionId),
+            ...(existingExecution.executionKey ? { executionKey: existingExecution.executionKey } : {}),
+            executionKeyPresent: Boolean(existingExecution.executionKey),
+            callId: String(callId),
+            instanceId: scopeKey,
+            resultStatus: existingExecution.status,
+            deliveryType: 'visual',
+          });
+          displayResult(resultsPanel, loadingIndicator, true, existingExecution.result, {
+            ...(existingExecution.executionId ? { executionId: existingExecution.executionId } : {}),
+            instanceId: scopeKey,
+          });
+          await updateExecutionClaim(logicalCallKey, { status: 'success', result: existingExecution.result });
+          executeButton.textContent = 'Execution Completed';
+          executeButton.disabled = true;
+          blockDiv.classList.add('function-complete');
+          return;
+        }
+
+        if (existingExecution.status === 'error' || existingExecution.status === 'cancelled') {
+          const errMsg = existingExecution.error || `Execution ended with status: ${existingExecution.status}`;
+          displayResult(resultsPanel, loadingIndicator, false, errMsg);
+          await updateExecutionClaim(logicalCallKey, { status: existingExecution.status, errorMessage: errMsg });
+          executeButton.textContent = 'Retry Execution';
+          return;
+        }
+
+        // Execution is still running. Resume, then poll by IDENTITY — not by
+        // address. This loop can run up to 60s; if the address were re-pointed
+        // to a different execution mid-poll (callId reuse), address-based
+        // polling would silently start reporting the NEW execution's outcome
+        // as if it belonged to the one being recovered. Same class of bug as
+        // the primary start/poll flow above, in the post-refresh recovery path.
+        const recoveryId = existingExecution.executionId ?? existingExecution.executionKey;
+        if (typeof persistentClient.resumeExecution === 'function') {
+          try {
+            await persistentClient.resumeExecution(recoveryId);
+          } catch (resumeError) {
+            logger.debug('[Execute Button] resumeExecution failed, continuing with polling:', resumeError);
+          }
+        }
+
+        executeButton.disabled = true;
+        resultsPanel.style.display = 'block';
+        resultsPanel.innerHTML = '';
+        loadingIndicator.style.display = 'block';
+        loadingIndicator.textContent = `Running…\nExecution: ${existingExecution.executionKey}`;
+        resultsPanel.appendChild(loadingIndicator);
+
+        for (let attempt = 0; attempt < 120; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          const execution = await persistentClient.getExecution(recoveryId, {
+            callId: String(callId),
+            scopeKey,
+          });
+          if (!execution) continue;
+
+          if (execution.status === 'success') {
+            recordExecutionDiagnostic('RESULT_COMPLETION_RECOVERED', {
+              executionIdPresent: Boolean(recoveryId),
+              ...(recoveryId ? { executionId: recoveryId } : {}),
+              callId: String(callId),
+              instanceId: scopeKey,
+              resultStatus: execution.status,
+              deliveryType: 'automatic',
+            });
+            displayResult(resultsPanel, loadingIndicator, true, execution.result, {
+              executionId: recoveryId,
+              autoInsert: true,
+              instanceId: scopeKey,
+            });
+            await storeExecutedFunction(functionName, callId, parameters, contentSignature, 'success', undefined, execution.result);
+            await updateExecutionClaim(logicalCallKey, { status: 'success', result: execution.result });
+            executeButton.textContent = 'Execution Completed';
+            executeButton.disabled = true;
+            blockDiv.classList.add('function-complete');
+            return;
+          }
+
+          if (execution.status === 'error' || execution.status === 'cancelled') {
+            const errMsg = execution.error || `Execution ended with status: ${execution.status}`;
+            displayResult(resultsPanel, loadingIndicator, false, errMsg);
+            await storeExecutedFunction(functionName, callId, parameters, contentSignature, execution.status, errMsg);
+            await updateExecutionClaim(logicalCallKey, { status: execution.status, errorMessage: errMsg });
+            executeButton.textContent = 'Retry Execution';
+            return;
+          }
+        }
+      } catch (recoveryError) {
+        logger.debug('[Execute Button] Persistent recovery skipped:', recoveryError);
+      } finally {
+        executeButton.disabled = false;
+      }
+    })();
+  }
 };
 
 /**
@@ -942,9 +1528,37 @@ const attachResultAsFile = async (
   button: HTMLButtonElement,
   iconSpan: HTMLElement | null,
   skipAutoInsertCheck: boolean = false,
+  diagnosticContext: {
+    executionId?: string;
+    instanceId?: string;
+    deliveryType: 'automatic' | 'manual';
+  },
 ): Promise<{ success: boolean; message: string | null }> => {
+  let insertionOutcomeRecorded = false;
+  const recordInsertionOutcome = (success: boolean): void => {
+    if (insertionOutcomeRecorded) return;
+    insertionOutcomeRecorded = true;
+    recordExecutionDiagnostic(success ? 'RESULT_INSERTION_SUCCEEDED' : 'RESULT_INSERTION_FAILED', {
+      ...(diagnosticContext.executionId ? { executionId: diagnosticContext.executionId } : {}),
+      executionIdPresent: Boolean(diagnosticContext.executionId),
+      callId,
+      instanceId: diagnosticContext.instanceId,
+      toolName: functionName,
+      deliveryType: diagnosticContext.deliveryType,
+    });
+  };
+  recordExecutionDiagnostic('RESULT_INSERTION_STARTED', {
+    ...(diagnosticContext.executionId ? { executionId: diagnosticContext.executionId } : {}),
+    executionIdPresent: Boolean(diagnosticContext.executionId),
+    callId,
+    instanceId: diagnosticContext.instanceId,
+    toolName: functionName,
+    deliveryType: diagnosticContext.deliveryType,
+  });
+
   // Early validation for better performance
   if (!adapter) {
+    recordInsertionOutcome(false);
     logger.error('No adapter provided for file attachment.');
 
     const handleUnsupported = () => {
@@ -964,6 +1578,7 @@ const attachResultAsFile = async (
 
   // Check if adapter supports file attachment using the new capability system
   if (!adapterSupportsCapability('file-attachment')) {
+    recordInsertionOutcome(false);
     logger.error('Current adapter does not support file attachment.');
 
     const handleUnsupported = () => {
@@ -1029,6 +1644,7 @@ const attachResultAsFile = async (
     if (typeof adapter.attachFile === 'function') {
       try {
         const success = await adapter.attachFile(file);
+        recordInsertionOutcome(success);
 
         if (success) {
           confirmationText = `File attached successfully: ${fileName}`;
@@ -1103,6 +1719,7 @@ const attachResultAsFile = async (
           throw new Error('Adapter attachFile method returned false');
         }
       } catch (error) {
+        recordInsertionOutcome(false);
         logger.error('New adapter attachFile method failed:', error);
 
         // For now, we'll consider it successful since it's a complex operation
@@ -1175,6 +1792,7 @@ const attachResultAsFile = async (
         return { success: true, message: confirmationText };
       }
     } else {
+      recordInsertionOutcome(false);
       // Fallback: Optimistic success for adapters without explicit attachFile method
       // This maintains compatibility while providing user feedback
       logger.debug('Adapter does not have attachFile method, using optimistic success');
@@ -1247,6 +1865,7 @@ const attachResultAsFile = async (
       return { success: true, message: confirmationText };
     }
   } catch (e) {
+    recordInsertionOutcome(false);
     logger.error('File attachment error:', e);
     setButtonState('Failed', 'attach-error', true);
     resetButtonState();
@@ -1269,10 +1888,31 @@ export const displayResult = (
   loadingIndicator: HTMLDivElement,
   success: boolean,
   result: any,
+  options: { executionId?: string; autoInsert?: boolean; instanceId?: string } = {},
 ): void => {
   // Cache attributes for performance
   const callId = resultsPanel.getAttribute('data-call-id') || '';
   const functionName = resultsPanel.getAttribute('data-function-name') || '';
+  if (success) {
+    recordExecutionDiagnostic('RESULT_DISPLAY', {
+      ...(options.executionId ? { executionId: options.executionId } : {}),
+      executionIdPresent: Boolean(options.executionId),
+      callId,
+      instanceId: options.instanceId,
+      toolName: functionName,
+      deliveryType: options.autoInsert ? 'automatic' : 'visual',
+    });
+    if (options.autoInsert) {
+      recordExecutionDiagnostic('RESULT_DELIVERY_ATTEMPT_AUTOMATIC', {
+        ...(options.executionId ? { executionId: options.executionId } : {}),
+        executionIdPresent: Boolean(options.executionId),
+        callId,
+        instanceId: options.instanceId,
+        toolName: functionName,
+        deliveryType: 'automatic',
+      });
+    }
+  }
 
   // Efficient cleanup of previous results
   const cleanupPreviousResults = () => {
@@ -1423,6 +2063,14 @@ export const displayResult = (
 
     // Optimized insert button click handler
     insertButton.onclick = async () => {
+      recordExecutionDiagnostic('RESULT_DELIVERY_ATTEMPT_MANUAL', {
+        ...(options.executionId ? { executionId: options.executionId } : {}),
+        executionIdPresent: Boolean(options.executionId),
+        callId,
+        instanceId: options.instanceId,
+        toolName: functionName,
+        deliveryType: 'manual',
+      });
       const adapter = getCurrentAdapter();
 
       if (!adapter) {
@@ -1469,14 +2117,35 @@ export const displayResult = (
           insertButton,
           insertButton.querySelector('span') as HTMLElement,
           true,
+          {
+            executionId: options.executionId,
+            instanceId: options.instanceId,
+            deliveryType: 'manual',
+          },
         );
       } else {
         // Try the new plugin system insertText method first
         if (typeof adapter.insertText === 'function') {
           try {
+            recordExecutionDiagnostic('RESULT_INSERTION_STARTED', {
+              ...(options.executionId ? { executionId: options.executionId } : {}),
+              executionIdPresent: Boolean(options.executionId),
+              callId,
+              instanceId: options.instanceId,
+              toolName: functionName,
+              deliveryType: 'manual',
+            });
             const success = await adapter.insertText(wrapperText);
 
             if (success) {
+              recordExecutionDiagnostic('RESULT_INSERTION_SUCCEEDED', {
+                ...(options.executionId ? { executionId: options.executionId } : {}),
+                executionIdPresent: Boolean(options.executionId),
+                callId,
+                instanceId: options.instanceId,
+                toolName: functionName,
+                deliveryType: 'manual',
+              });
               // Optimized success state handling
               insertButton.textContent = 'Inserted!';
               insertButton.classList.add('insert-success');
@@ -1505,6 +2174,15 @@ export const displayResult = (
               throw new Error('Adapter insertText method returned false');
             }
           } catch (error) {
+            recordExecutionDiagnostic('RESULT_INSERTION_FAILED', {
+              ...(options.executionId ? { executionId: options.executionId } : {}),
+              executionIdPresent: Boolean(options.executionId),
+              callId,
+              instanceId: options.instanceId,
+              toolName: functionName,
+              deliveryType: 'manual',
+              barrierState: 'available',
+            });
             logger.error('New adapter insertText method failed:', error);
 
             // Fallback to legacy method if available
@@ -1615,6 +2293,11 @@ export const displayResult = (
         attachButton,
         null, // No longer need iconSpan parameter
         true, // Set skipAutoInsertCheck to true to prevent AutomationService from auto-inserting the same file
+        {
+          executionId: options.executionId,
+          instanceId: options.instanceId,
+          deliveryType: 'manual',
+        },
       );
     };
 
@@ -1633,12 +2316,12 @@ export const displayResult = (
 
     // Handle auto-attachment for large results
     if (
+      options.autoInsert &&
       rawResultText.length > MAX_INSERT_LENGTH &&
       adapter && adapterSupportsCapability('file-attachment') &&
       WEBSITE_NAME_FOR_MAX_INSERT_LENGTH_CHECK.includes(websiteName)
     ) {
       logger.debug(`Auto-attaching file: Result length (${rawResultText.length}) exceeds ${MAX_INSERT_LENGTH}`);
-
       // Create efficient fake button for auto-attachment
       const fakeElements = {
         button: createOptimizedElement('button', {
@@ -1647,7 +2330,11 @@ export const displayResult = (
         }) as HTMLButtonElement,
       };
 
-      attachResultAsFile(adapter, functionName, callId, rawResultText, fakeElements.button, null, true) // Set to true to prevent double attachment
+      attachResultAsFile(adapter, functionName, callId, rawResultText, fakeElements.button, null, true, {
+        executionId: options.executionId,
+        instanceId: options.instanceId,
+        deliveryType: 'automatic',
+      }) // Set to true to prevent double attachment
         .then(async ({ success, message }) => {
           if (success && message) {
             logger.debug(`Auto-attached file successfully: ${message}`);
@@ -1671,6 +2358,9 @@ export const displayResult = (
                             isFileAttachment: false,
                             fileName: '',
                             skipAutoInsertCheck: true,
+                            callId,
+                            functionName,
+                            executionId: options.executionId,
                           },
                         }),
                       );
@@ -1691,6 +2381,9 @@ export const displayResult = (
                         isFileAttachment: false,
                         fileName: '',
                         skipAutoInsertCheck: true,
+                        callId,
+                        functionName,
+                        executionId: options.executionId,
                       },
                     }),
                   );
@@ -1712,17 +2405,29 @@ export const displayResult = (
           logger.error('Error auto-attaching file:', err);
           ElementPool.release(fakeElements.button);
         });
-    } else {
+    } else if (options.autoInsert) {
       // Dispatch event for normal-sized results
       const wrappedResult = `<function_result call_id="${callId}">\n${rawResultText}\n</function_result>`;
 
       // Dispatch event - delays are handled by automation service
-      requestAnimationFrame(() => {
+      recordExecutionDiagnostic('RESULT_INSERTION_STARTED', {
+        ...(options.executionId ? { executionId: options.executionId } : {}),
+        executionIdPresent: Boolean(options.executionId),
+        callId,
+        instanceId: options.instanceId,
+        toolName: functionName,
+        deliveryType: 'automatic',
+      });
+      dispatchToolExecutionComplete(() => {
         document.dispatchEvent(
           new CustomEvent('mcp:tool-execution-complete', {
             detail: {
               result: wrappedResult,
-              skipAutoInsertCheck: false
+              skipAutoInsertCheck: false,
+              callId,
+              functionName,
+              executionId: options.executionId,
+              instanceId: options.instanceId,
             },
           }),
         );

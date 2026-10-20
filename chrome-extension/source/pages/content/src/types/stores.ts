@@ -68,6 +68,10 @@ export interface UserPreferences {
   isMinimized: boolean;
   customInstructions: string;
   customInstructionsEnabled: boolean;
+  promptVariant: 'original' | 'jsonl' | 'claude' | 'custom' | 'guest-image';
+  promptImageSourceVariant: 'original' | 'jsonl' | 'claude' | 'custom' | 'agent-dynamic';
+  agentPromptEnabled: boolean;
+  customPrompt: string;
 }
 
 export interface Notification {

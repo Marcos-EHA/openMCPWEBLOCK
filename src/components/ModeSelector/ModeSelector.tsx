@@ -14,10 +14,18 @@ type ModeChoice = 'web' | 'api' | 'local'
 type WebPlatform = { id: string; name: string; url: string; models: string[] }
 
 const WEB_PLATFORMS: WebPlatform[] = [
-  { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com', models: ['GPT-4o', 'GPT-4.5', 'o3'] },
+  { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com', models: ['GPT-5.6 Luna (current web default)'] },
   { id: 'gemini', name: 'Google Gemini', url: 'https://gemini.google.com', models: ['Gemini 2.5 Pro', 'Gemini 2.5 Flash'] },
-  { id: 'grok', name: 'Grok', url: 'https://grok.com', models: ['Grok 3', 'Grok 3 Mini'] },
+  { id: 'grok', name: 'Grok', url: 'https://grok.com/', models: ['Choose an available model in Grok'] },
+  { id: 'perplexity', name: 'Perplexity', url: 'https://www.perplexity.ai/', models: ['Choose an available model in Perplexity'] },
+  { id: 'deepseek', name: 'DeepSeek', url: 'https://chat.deepseek.com', models: ['Choose an available model in DeepSeek'] },
+  { id: 'kimi', name: 'Kimi', url: 'https://www.kimi.com/', models: ['Choose an available model in Kimi'] },
+  { id: 'qwen', name: 'Qwen', url: 'https://chat.qwen.ai/', models: ['Choose an available model in Qwen'] },
+  { id: 'chathub', name: 'ChatHub', url: 'https://app.chathub.gg/chat/cloud-glm-5.3?cid=d6fb4088-ad5c-41f2-a513-4658ec1f06de', models: ['GLM-5.3'] },
   { id: 'copilot', name: 'Microsoft Copilot', url: 'https://copilot.microsoft.com', models: ['GPT-4o'] },
+  { id: 'arena', name: 'Arena.ai Direct', url: 'https://arena.ai/text/direct?model_a=max', models: ['Choose a model in Arena'] },
+  { id: 'zai', name: 'Z.ai', url: 'https://chat.z.ai/', models: ['Choose an available model in Z.ai'] },
+  { id: 'aistudio', name: 'Google AI Studio', url: 'https://aistudio.google.com/prompts/new_chat', models: ['Choose an available model in AI Studio'] },
 ]
 
 interface Props {
@@ -37,7 +45,7 @@ export function ModeSelector({ onDone }: Props): React.ReactNode {
           <Select
             options={[
               {
-                label: '🌐 Modo Web — Usa ChatGPT, Gemini, Grok via navegador (gratis)',
+                label: '🌐 Modo Web — Usa ChatGPT, Gemini, Grok, Perplexity, DeepSeek, Kimi, Qwen, ChatHub, AI Studio, Arena.ai o Z.ai via navegador',
                 value: 'web',
               },
               {
@@ -49,7 +57,7 @@ export function ModeSelector({ onDone }: Props): React.ReactNode {
                 value: 'local',
               },
             ]}
-            onChange={(value) => {
+            onChange={(value: string) => {
               if (value === 'api') {
                 onDone({ mode: 'api' })
               } else if (value === 'local') {
@@ -77,7 +85,7 @@ export function ModeSelector({ onDone }: Props): React.ReactNode {
             label: `${p.name} — ${p.models.join(', ')} (${p.url})`,
             value: p.id,
           }))}
-          onChange={(platformId) => {
+          onChange={(platformId: string) => {
             onDone({ mode: 'web', platformId })
           }}
         />

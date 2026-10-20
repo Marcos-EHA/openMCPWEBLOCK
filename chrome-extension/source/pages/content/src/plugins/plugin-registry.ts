@@ -18,6 +18,7 @@ import { DefaultAdapter } from './adapters/default.adapter';
 import { GeminiAdapter } from './adapters/gemini.adapter';
 import { GitHubCopilotAdapter } from './adapters/ghcopilot.adapter';
 import { DeepSeekAdapter } from './adapters/deepseek.adapter';
+import { ChatHubAdapter } from './adapters/chathub.adapter';
 import { GrokAdapter } from './adapters/grok.adapter';
 import { PerplexityAdapter } from './adapters/perplexity.adapter';
 import { AIStudioAdapter } from './adapters/aistudio.adapter';
@@ -26,6 +27,9 @@ import { T3ChatAdapter } from './adapters/t3chat.adapter';
 import { MistralAdapter } from './adapters/mistral.adapter';
 import { SidebarPlugin } from './sidebar.plugin';
 import { ChatGPTAdapter } from './adapters/chatgpt.adapter';
+import { ClaudeAdapter } from './adapters/claude.adapter';
+import { ArenaAdapter } from './adapters/arena.adapter';
+import { ChatXAdapter } from './adapters/chatx.adapter';
 import { KimiAdapter } from './adapters/kimi.adapter';
 import { ZAdapter } from './adapters/z.adapter';
 import { QwenAdapter } from './adapters/qwenchat.adapter';
@@ -785,6 +789,67 @@ class PluginRegistry {
         },
       });
 
+      // Register ClaudeAdapter for Claude's web composer
+      this.registerAdapterFactory({
+        name: 'claude-adapter',
+        version: '1.0.0',
+        type: 'website-adapter',
+        hostnames: ['claude.ai'],
+        capabilities: ['text-insertion', 'form-submission', 'file-attachment', 'dom-manipulation'],
+        create: () => new ClaudeAdapter(),
+        config: {
+          id: 'claude-adapter',
+          name: 'Claude Adapter',
+          description: 'Claude web composer integration with MCP controls',
+          version: '1.0.0',
+          enabled: true,
+          priority: 5,
+          settings: {
+            logLevel: 'info',
+          },
+        },
+      });
+
+      this.registerAdapterFactory({
+        name: 'arena-adapter',
+        version: '1.0.0',
+        type: 'website-adapter',
+        hostnames: ['arena.ai'],
+        capabilities: ['text-insertion', 'form-submission', 'dom-manipulation'],
+        create: () => new ArenaAdapter(),
+        config: {
+          id: 'arena-adapter',
+          name: 'Arena Direct Adapter',
+          description: 'Arena.ai Direct Chat composer integration with MCP controls',
+          version: '1.0.0',
+          enabled: true,
+          priority: 5,
+          settings: {
+            logLevel: 'info',
+          },
+        },
+      });
+
+      this.registerAdapterFactory({
+        name: 'chatx-adapter',
+        version: '1.0.0',
+        type: 'website-adapter',
+        hostnames: ['chatx.ai'],
+        capabilities: ['text-insertion', 'form-submission', 'dom-manipulation'],
+        create: () => new ChatXAdapter(),
+        config: {
+          id: 'chatx-adapter',
+          name: 'ChatX Adapter',
+          description: 'ChatX GPT composer integration with MCP controls',
+          version: '1.0.0',
+          enabled: true,
+          priority: 5,
+          settings: {
+            logLevel: 'info',
+          },
+        },
+      });
+
       // Register DeepSeekAdapter factory for DeepSeek Chat
       this.registerAdapterFactory({
         name: 'deepseek-adapter',
@@ -803,6 +868,26 @@ class PluginRegistry {
           settings: {
             logLevel: 'info',
             urlCheckInterval: 1000,
+          },
+        },
+      });
+
+      this.registerAdapterFactory({
+        name: 'chathub-adapter',
+        version: '1.0.0',
+        type: 'website-adapter',
+        hostnames: ['app.chathub.gg'],
+        capabilities: ['text-insertion', 'form-submission'],
+        create: () => new ChatHubAdapter(),
+        config: {
+          id: 'chathub-adapter',
+          name: 'ChatHub Adapter',
+          description: 'ChatHub chat composer integration',
+          version: '1.0.0',
+          enabled: true,
+          priority: 5,
+          settings: {
+            logLevel: 'info',
           },
         },
       });

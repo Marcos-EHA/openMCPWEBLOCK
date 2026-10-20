@@ -16,13 +16,47 @@ declare global {
 // Import required functions
 import { CONFIG } from '../core/config';
 import { renderFunctionCall } from '../renderer/index';
-import { extractParameters, containsFunctionCalls, extractLanguageTag } from '../parser/index';
-import { extractJSONParameters } from '../parser/jsonFunctionParser';
+import { extractJSONParameters, extractJSONFunctionInfo } from '../parser/jsonFunctionParser';
+import { extractParameters } from '../parser/parameterParser';
+import { recordExecutionDiagnostic } from '@extension/shared/lib/execution-diagnostics';
+import {
+  generateContentSignature,
+  getScopeKey,
+  buildLogicalCallKey,
+  getExecutionClaim,
+  isTerminalStatus,
+} from '../mcpexecute/storage';
 
 // Maps to store observers and state for streaming content
 export const streamingObservers = new Map<string, MutationObserver>();
 export const streamingLastUpdated = new Map<string, number>(); // blockId -> timestamp
 export const updateQueue = new Map<string, HTMLElement>(); // Store target elements (pre, code, etc.)
+const streamIntervalRecords = new Map<
+  string,
+  { handle: ReturnType<typeof setInterval>; nodeId: string; intervalId: number }
+>();
+const streamNodeIds = new WeakMap<HTMLElement, string>();
+const streamNodeBlockIds = new WeakMap<HTMLElement, Set<string>>();
+let nextStreamNodeId = 0;
+let nextStreamIntervalId = 0;
+let activeStreamIntervals = 0;
+
+export const getActiveStreamIntervalCount = (): number => activeStreamIntervals;
+
+const removeStreamInterval = (recordKey: string, reason: string): void => {
+  const record = streamIntervalRecords.get(recordKey);
+  if (!record) return;
+
+  clearInterval(record.handle);
+  streamIntervalRecords.delete(recordKey);
+  activeStreamIntervals--;
+  recordExecutionDiagnostic('STREAM_INTERVAL_REMOVED', {
+    nodeId: record.nodeId,
+    intervalId: String(record.intervalId),
+    removalReason: reason,
+    activeStreamIntervals,
+  });
+};
 
 // A flag to indicate if updates are currently being processed
 const isProcessing = false;
@@ -106,7 +140,7 @@ const contentAnalysisCache = new Map<
 >();
 
 // Debounced rendering to prevent rapid-fire updates
-const renderingDebouncer = new Map<string, number>();
+const renderingDebouncer = new Map<string, ReturnType<typeof setTimeout>>();
 const RENDER_DEBOUNCE_MS = 50; // 50ms debounce for smooth rendering
 
 // Make resyncingBlocks globally accessible to prevent re-rendering during resync
@@ -446,7 +480,31 @@ const scheduleOptimizedRender = (blockId: string, target: HTMLElement): void => 
  * @param blockId ID of the function block
  */
 export const monitorNode = (node: HTMLElement, blockId: string): void => {
-  if (streamingObservers.has(blockId)) return;
+  const intervalKey = `node:${blockId}`;
+  if (streamingObservers.has(blockId)) {
+    const existing = streamIntervalRecords.get(intervalKey);
+    recordExecutionDiagnostic('STREAM_INTERVAL_DUPLICATE_BLOCK', {
+      nodeId: existing?.nodeId,
+      intervalId: existing ? String(existing.intervalId) : undefined,
+      activeStreamIntervals,
+    });
+    return;
+  }
+
+  let nodeId = streamNodeIds.get(node);
+  if (!nodeId) {
+    nodeId = `stream-node-${++nextStreamNodeId}`;
+    streamNodeIds.set(node, nodeId);
+  }
+  const nodeBlockIds = streamNodeBlockIds.get(node) ?? new Set<string>();
+  if (nodeBlockIds.size > 0) {
+    recordExecutionDiagnostic('STREAM_INTERVAL_DUPLICATE_NODE', {
+      nodeId,
+      activeStreamIntervals,
+    });
+  }
+  nodeBlockIds.add(blockId);
+  streamNodeBlockIds.set(node, nodeBlockIds);
 
   const content = node.textContent?.substring(0, 100) || '';
   const isJSON = content.includes('"type"');
@@ -468,12 +526,14 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
   let inactivePeriods = 0;
   let lastContentLength = node.textContent?.length || 0;
   let detectedIncompleteTags = false;
+  let completionLogged = false;
+  let intervalId = 0;
 
   // Setup a periodic checker for this node that can detect abrupt endings
   const periodicChecker = setInterval(() => {
     // If node is no longer in the DOM, clean up
     if (!document.body.contains(node)) {
-      clearInterval(periodicChecker);
+      removeStreamInterval(intervalKey, 'node_detached');
       return;
     }
 
@@ -493,6 +553,19 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
       currentContent.includes('"type"') &&
       (currentContent.includes('"function_call_end"') || currentContent.includes('"type": "function_call_end"'));
     const hasIncompleteJSON = hasJSONStart && !hasJSONEnd;
+    const streamComplete =
+      hasJSONEnd ||
+      (currentContent.includes('<function_calls>') && currentContent.includes('</function_calls>'));
+
+    if (streamComplete && !completionLogged) {
+      completionLogged = true;
+      recordExecutionDiagnostic('STREAM_INTERVAL_STILL_ACTIVE_AFTER_COMPLETE', {
+        nodeId,
+        intervalId: String(intervalId),
+        activeStreamIntervals,
+      });
+      removeStreamInterval(intervalKey, 'stream_completed');
+    }
 
     // Detect incomplete tags (XML or JSON)
     if (hasOpenFunctionCallsTag || hasOpenInvokeTag || hasOpenParameterTags || hasIncompleteJSON) {
@@ -522,7 +595,7 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
           }
 
           // We can clear this interval now
-          clearInterval(periodicChecker);
+          removeStreamInterval(intervalKey, 'stalled_stream_detected');
         }
       }
     } else {
@@ -531,6 +604,14 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
       lastContentLength = currentLength;
     }
   }, 1000); // Check every second
+  intervalId = ++nextStreamIntervalId;
+  activeStreamIntervals++;
+  streamIntervalRecords.set(intervalKey, { handle: periodicChecker, nodeId, intervalId });
+  recordExecutionDiagnostic('STREAM_INTERVAL_CREATED', {
+    nodeId,
+    intervalId: String(intervalId),
+    activeStreamIntervals,
+  });
 
   const observer = new MutationObserver(mutations => {
     const isProcessingFlag = window._isProcessing !== undefined ? window._isProcessing : isProcessing;
@@ -672,7 +753,7 @@ export const checkStreamingUpdates = (): void => {
   // Find all elements in these containers
   for (const container of targetContainers) {
     for (const selector of CONFIG.targetSelectors) {
-      const elements = container.querySelectorAll<HTMLElement>(selector);
+      const elements = Array.from(container.querySelectorAll<HTMLElement>(selector));
       for (const element of elements) {
         const blockId = element.getAttribute('data-block-id');
         if (!blockId) continue;
@@ -800,12 +881,26 @@ export const resyncWithOriginalContent = (blockId: string): void => {
     return param;
   });
 
-  // Extract function name directly
-  const invokeMatch = originalContent.match(/<invoke name="([^"]+)"(?:\s+call_id="([^"]+)")?>/);
-  const originalFunctionName = invokeMatch && invokeMatch[1] ? invokeMatch[1] : null;
+  // Extract function name and call_id (dual format: JSONL + XML)
+  let originalFunctionName: string | null = null;
+  let originalCallId: string | null = null;
+
+  if (originalContent.includes('"type"') && originalContent.includes('function_call_start')) {
+    const jsonInfo = extractJSONFunctionInfo(originalContent);
+    originalFunctionName = jsonInfo.functionName;
+    originalCallId = jsonInfo.callId;
+  } else {
+    const invokeMatch = originalContent.match(/<invoke name="([^"]+)"(?:\s+call_id="([^"]+)")?>/);
+    if (invokeMatch) {
+      originalFunctionName = invokeMatch[1] || null;
+      originalCallId = invokeMatch[2] || null;
+    }
+  }
 
   if (CONFIG.debug) {
-    logger.debug(`Resync found ${mergedParams.length} parameters and function name: ${originalFunctionName}`);
+    logger.debug(
+      `Resync found ${mergedParams.length} parameters, function name: ${originalFunctionName}, callId: ${originalCallId}`,
+    );
   }
 
   // **CRITICAL**: Only update content seamlessly within existing elements
@@ -823,6 +918,24 @@ export const resyncWithOriginalContent = (blockId: string): void => {
       const functionNameElement = functionBlock.querySelector('.function-name-text');
       if (functionNameElement && functionNameElement.textContent !== originalFunctionName) {
         functionNameElement.textContent = originalFunctionName;
+      }
+    }
+
+    // Update call-id element if present or changed
+    if (originalCallId && !isAlreadyComplete) {
+      const functionNameContainer = functionBlock.querySelector('.function-name');
+      if (functionNameContainer) {
+        const callIdElement = functionNameContainer.querySelector<HTMLSpanElement>('.call-id');
+        if (callIdElement) {
+          if (callIdElement.textContent !== originalCallId) {
+            callIdElement.textContent = originalCallId;
+          }
+        } else {
+          const newCallId = document.createElement('span');
+          newCallId.className = 'call-id';
+          newCallId.textContent = originalCallId;
+          functionNameContainer.appendChild(newCallId);
+        }
       }
     }
 
@@ -850,8 +963,24 @@ export const resyncWithOriginalContent = (blockId: string): void => {
       }
     });
 
-    // Only transition to complete state if there were actual content changes and we're not already complete
-    if (hasContentChanges && isCurrentlyLoading && !isAlreadyComplete) {
+    // Check if there is an existing terminal claim for this logical call
+    let isClaimTerminal = false;
+    if (originalFunctionName && originalCallId) {
+      const scopeKey = getScopeKey();
+      const paramsRecord: Record<string, any> = {};
+      mergedParams.forEach(p => {
+        paramsRecord[p.name] = p.value;
+      });
+      const contentSignature = generateContentSignature(originalFunctionName, paramsRecord);
+      const logicalKey = buildLogicalCallKey(scopeKey, originalFunctionName, originalCallId, contentSignature);
+      const claim = getExecutionClaim(logicalKey);
+      if (claim && isTerminalStatus(claim.status)) {
+        isClaimTerminal = true;
+      }
+    }
+
+    // Only transition to complete state if there were actual content changes, terminal claim, or we're ready
+    if ((isClaimTerminal || hasContentChanges) && isCurrentlyLoading && !isAlreadyComplete) {
       // Use the seamless completion function
       performSeamlessCompletion(blockId, originalContent);
     } else if (isAlreadyComplete || !isCurrentlyLoading) {
@@ -871,17 +1000,32 @@ export const resyncWithOriginalContent = (blockId: string): void => {
  */
 export const startProgressiveUpdates = (): void => {
   if (progressiveUpdateTimer) {
-    clearInterval(progressiveUpdateTimer);
+    removeStreamInterval('progressive-updates', 'replaced');
+    progressiveUpdateTimer = null;
   }
 
-  progressiveUpdateTimer = setInterval(() => {
+  const intervalId = ++nextStreamIntervalId;
+  const intervalKey = 'progressive-updates';
+  const handle = setInterval(() => {
     if (!document.body.contains(document.querySelector('.large-content'))) {
       // No more large content visible, stop the timer
-      clearInterval(progressiveUpdateTimer!);
+      removeStreamInterval(intervalKey, 'no_large_content');
       progressiveUpdateTimer = null;
       return;
     }
 
     checkStreamingUpdates();
   }, CONFIG.progressiveUpdateInterval);
+  progressiveUpdateTimer = handle;
+  activeStreamIntervals++;
+  streamIntervalRecords.set(intervalKey, {
+    handle,
+    nodeId: 'progressive-updates',
+    intervalId,
+  });
+  recordExecutionDiagnostic('STREAM_INTERVAL_CREATED', {
+    nodeId: 'progressive-updates',
+    intervalId: String(intervalId),
+    activeStreamIntervals,
+  });
 };

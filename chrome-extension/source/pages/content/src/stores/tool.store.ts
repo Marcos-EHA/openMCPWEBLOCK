@@ -97,7 +97,8 @@ export const useToolStore = create<ToolState>()(
           const updatedExecution = { ...existingExecution, ...updateData, timestamp: Date.now() };
           set(state => ({
             toolExecutions: { ...state.toolExecutions, [id]: updatedExecution },
-            isExecuting: updatedExecution.status === 'pending',
+            isExecuting: updatedExecution.status === 'pending' ||
+              Object.values(state.toolExecutions).some(ex => ex.id !== id && ex.status === 'pending'),
           }));
           logger.debug(`Execution updated (ID: ${id}):`, updatedExecution);
           if (updatedExecution.status === 'success' || updatedExecution.status === 'error') {

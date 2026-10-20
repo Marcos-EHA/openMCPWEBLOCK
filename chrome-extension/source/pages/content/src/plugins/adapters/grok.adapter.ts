@@ -29,9 +29,9 @@ export class GrokAdapter extends BaseAdapterPlugin {
   // Updated selectors based on current Grok interface
   private readonly selectors = {
     // Primary chat input selector
-    CHAT_INPUT: 'textarea[aria-label="Ask Grok anything"], textarea[placeholder="Ask anything"], textarea[placeholder], textarea[spellcheck="false"], textarea[data-gramm="false"], div.css-146c3p1 textarea, textarea.r-30o5oe, div[contenteditable="true"]',
+    CHAT_INPUT: 'textarea[aria-label*="Grok"], textarea[placeholder*="Grok"], textarea[aria-label="Ask Grok anything"], textarea[placeholder="Ask anything"], textarea[placeholder], textarea[spellcheck="false"], textarea[data-gramm="false"], div.css-146c3p1 textarea, textarea.r-30o5oe, div[contenteditable="true"]',
     // Submit button selectors (multiple fallbacks)
-    SUBMIT_BUTTON: 'button[aria-label="Submit"], button.send-button, button[aria-label="Send message"], button.chat-submit, button[data-testid="send-button"], svg.send-icon, button.submit-button',
+    SUBMIT_BUTTON: 'button[data-testid="chat-submit"], button[aria-label="Send"], button[aria-label="Enviar"], button[aria-label="Submit"], button.send-button, button[aria-label="Send message"], button.chat-submit, button[data-testid="send-button"], button.submit-button',
     // File upload related selectors
     FILE_UPLOAD_BUTTON: 'button[aria-label*="attach"], button[aria-label*="file"], button[data-testid="file-upload"]',
     FILE_INPUT: 'input[type="file"]',
@@ -191,7 +191,13 @@ export class GrokAdapter extends BaseAdapterPlugin {
       // Try multiple selectors for better compatibility
       const selectors = this.selectors.CHAT_INPUT.split(', ');
       for (const selector of selectors) {
-        targetElement = document.querySelector(selector.trim()) as HTMLElement;
+        targetElement = Array.from(document.querySelectorAll(selector.trim()))
+          .find((element) => {
+            const rect = element.getBoundingClientRect();
+            const style = window.getComputedStyle(element);
+            return rect.width > 0 && rect.height > 0 &&
+              style.visibility !== 'hidden' && style.display !== 'none';
+          }) as HTMLElement | undefined ?? null;
         if (targetElement) {
           this.context.logger.debug(`Found chat input using selector: ${selector.trim()}`);
           break;
@@ -285,7 +291,14 @@ export class GrokAdapter extends BaseAdapterPlugin {
     // Try multiple selectors for better compatibility
     const selectors = this.selectors.SUBMIT_BUTTON.split(', ');
     for (const selector of selectors) {
-      submitButton = document.querySelector(selector.trim()) as HTMLButtonElement;
+      submitButton = Array.from(document.querySelectorAll(selector.trim()))
+        .find((element) => {
+          if (!(element instanceof HTMLButtonElement) || element.disabled) return false;
+          const rect = element.getBoundingClientRect();
+          const style = window.getComputedStyle(element);
+          return rect.width > 0 && rect.height > 0 &&
+            style.visibility !== 'hidden' && style.display !== 'none';
+        }) as HTMLButtonElement | undefined ?? null;
       if (submitButton) {
         this.context.logger.debug(`Found submit button using selector: ${selector.trim()}`);
         break;
@@ -915,10 +928,14 @@ export class GrokAdapter extends BaseAdapterPlugin {
     this.context.logger.debug('Finding button insertion point for MCP popover');
 
     // First priority: Find the submit button container and insert before it
-    const submitButton = document.querySelector('button[aria-label="Submit"], button[type="submit"], button[aria-label="Enter voice mode"]');
+    const submitButton = document.querySelector(
+      'button[data-testid="chat-submit"], button[aria-label="Send"], button[aria-label="Enviar"], button[aria-label="Submit"], button[type="submit"], button[aria-label="Enter voice mode"]',
+    );
     if (submitButton) {
       // Look for the flex container that holds the submit button
-      const submitContainer = submitButton.closest('.ml-auto.flex.flex-row.items-end.gap-1') || 
+      const submitContainer = submitButton.closest('.ms-auto.shrink-0.flex.flex-row.items-end.gap-1') ||
+                             submitButton.parentElement?.parentElement ||
+                             submitButton.closest('.ml-auto.flex.flex-row.items-end.gap-1') ||
                              submitButton.closest('.flex.flex-row.items-end') ||
                              submitButton.closest('.flex.items-end') ||
                              submitButton.parentElement;

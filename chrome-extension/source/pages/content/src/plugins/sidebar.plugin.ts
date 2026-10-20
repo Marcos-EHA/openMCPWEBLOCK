@@ -259,12 +259,17 @@ export class SidebarPlugin implements AdapterPlugin {
     // Map hostnames to site types (same logic as legacy adapters)
     if (hostname.includes('perplexity.ai')) return 'perplexity';
     if (hostname.includes('chatgpt.com') || hostname.includes('chat.openai.com')) return 'chatgpt';
+    if (hostname === 'claude.ai' || hostname.endsWith('.claude.ai')) return 'claude';
+    if (hostname === 'arena.ai' || hostname.endsWith('.arena.ai')) return 'arena';
     if (hostname.includes('x.ai') || hostname.includes('grok')) return 'grok';
     if (hostname.includes('gemini.google.com')) return 'gemini';
     if (hostname.includes('z.ai')) return 'zai';
     if (hostname.includes('aistudio.google.com')) return 'aistudio';
+    if (hostname === 'app.chathub.gg' || hostname.endsWith('.chathub.gg')) return 'chathub';
     if (hostname.includes('openrouter.ai')) return 'openrouter';
     if (hostname.includes('chat.deepseek.com')) return 'deepseek';
+    if (hostname === 'www.kimi.com' || hostname.endsWith('.kimi.com')) return 'kimi';
+    if (hostname === 'chat.qwen.ai' || hostname.endsWith('.qwen.ai')) return 'qwen';
     if (hostname.includes('kagi.com')) return 'kagi';
     if (hostname.includes('t3.chat')) return 't3chat';
 

@@ -61,6 +61,23 @@ export const styles = `
     --transition-slow: 0.25s ease-in-out;
   }
 
+  /* Isolate UI whitespace from the host code block. Payload blocks set their own formatting. */
+  .function-block {
+    white-space: normal;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+  .function-block .function-history-header,
+  .function-block .function-execution-info {
+    white-space: normal;
+  }
+  .function-block .function-execution-info {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    align-items: baseline;
+  }
+
   /* Base styles with CSS variables and GPU acceleration */
   .function-block {
     margin: var(--spacing-xxl) 0;

@@ -6,6 +6,7 @@
 
 import { logMessage } from '@src/utils/helpers';
 import { createLogger } from '@extension/shared/lib/logger';
+import { findChatGPTSubmitButton } from '@src/plugins/adapters/chatgptSubmitButton';
 
 // Cache for the last found input element to improve reliability
 
@@ -308,8 +309,18 @@ export const submitChatInput = (maxWaitTime = 5000): Promise<boolean> => {
 
       // Define a function to find the submit button
       const findSubmitButton = (): HTMLButtonElement | null => {
+        const composer = chatInput.closest('form') || document;
+        const localizedButton = findChatGPTSubmitButton(composer, button => {
+          const style = window.getComputedStyle(button);
+          return style.display !== 'none' &&
+            style.visibility !== 'hidden' &&
+            button.getClientRects().length > 0;
+        });
+        if (localizedButton) return localizedButton;
+
         const submitButton =
           document.querySelector('button[aria-label="Send message"]') ||
+          document.querySelector('button[aria-label*="Enviar mensaje" i]') ||
           document.querySelector('button[data-testid="send-button"]') ||
           document.querySelector('button[aria-label="Send prompt"]') ||
           // Try to find button with paper airplane icon (common pattern in ChatGPT)

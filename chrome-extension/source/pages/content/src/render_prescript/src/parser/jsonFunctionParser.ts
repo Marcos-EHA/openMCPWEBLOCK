@@ -588,12 +588,11 @@ export const extractJSONParameters = (content: string): Record<string, any> => {
     // (prefer complete values from successfully parsed JSON lines)
     if (!parameters.hasOwnProperty(key)) {
       // Unescape the value (handle \n, \t, \", etc.)
-      const unescapedValue = value
-        .replace(/\\n/g, '\n')
-        .replace(/\\t/g, '\t')
-        .replace(/\\r/g, '\r')
-        .replace(/\\"/g, '"')
-        .replace(/\\\\/g, '\\');
+      // Single pass: chained replaces turn an escaped backslash followed by n or t into a newline or tab
+      const escapeMap: Record<string, string> = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', '"': '"', '\\': '\\', '/': '/' };
+      const unescapedValue = value.replace(/\\(u[0-9a-fA-F]{4}|[\s\S])/g, (match: string, esc: string) =>
+        esc.length === 5 ? String.fromCharCode(parseInt(esc.slice(1), 16)) : (escapeMap[esc] ?? match),
+      );
 
       parameters[key] = unescapedValue;
 

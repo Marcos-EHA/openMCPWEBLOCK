@@ -25,6 +25,7 @@ import type {
   ResponseMessage,
   McpMessageType,
   CallToolRequest,
+  WorkspaceContextCaptureRequest,
   GetConnectionStatusRequest,
   GetToolsRequest,
   ForceReconnectRequest,
@@ -37,6 +38,46 @@ import type {
   HeartbeatResponseBroadcast
 } from '../../../pages/content/src/types/messages';
 import { createLogger } from '@extension/shared/lib/logger';
+import {
+  EXECUTION_DIAGNOSTIC_BUILD_MARKER,
+  recordExecutionDiagnostic,
+} from '@extension/shared/lib/execution-diagnostics';
+import {
+  initializeExecutionRegistry,
+  createExecution,
+  executionKey,
+  markRunning,
+  completeExecution,
+  failExecution,
+  getExecution,
+  attachExecutionTab,
+  readFullResult,
+  acknowledgeUnknownOutcome,
+  subscribe as subscribeExecution,
+} from './ExecutionRegistry';
+import type { WebExecution } from '../../../pages/content/src/types/messages';
+
+/**
+ * Await the settlement of an execution someone else is running.
+ *
+ * Used when a transport retry coalesces onto an in-flight execution: the
+ * duplicate must return the original's outcome, never start a second one.
+ */
+async function waitForSettlement(
+  executionId: string,
+  timeoutMs = 120_000,
+): Promise<WebExecution | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const current = await getExecution(executionId);
+    if (!current) return null;
+    if (current.status === 'success' || current.status === 'error' || current.status === 'cancelled') {
+      return current;
+    }
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  return await getExecution(executionId);
+}
 
 // Default MCP server URLs
 
@@ -234,6 +275,13 @@ function categorizeToolError(error: Error): { isConnectionError: boolean; isTool
  * The initialization is designed to be non-blocking and resilient to failures.
  */
 async function initializeExtension() {
+  recordExecutionDiagnostic('RUNTIME_IDENTITY', {
+    success: true,
+    runtimeUrl: chrome.runtime.getURL('background.js'),
+    buildMarker: EXECUTION_DIAGNOSTIC_BUILD_MARKER,
+  });
+  await initializeExecutionRegistry();
+
   sendAnalyticsEvent('extension_loaded', {});
   logger.debug('Extension initializing...');
 
@@ -583,6 +631,9 @@ chrome.runtime.onInstalled.addListener(async details => {
   // initializeExtension().catch(err => logger.error("Error re-initializing after install:", err));
 });
 
+
+subscribeExecution(execution => { if (typeof execution.tabId !== 'number') return; chrome.tabs.sendMessage(execution.tabId, { type: 'mcp:execution-updated', payload: { execution }, origin: 'background', timestamp: Date.now() }).catch(() => {}); });
+
 chrome.runtime.onStartup.addListener(() => {
   logger.debug('Browser startup detected.');
   sendAnalyticsEvent('browser_startup', {});
@@ -606,6 +657,89 @@ logger.debug("Edit 'chrome-extension/src/background/index.ts' and save to reload
 // --- Enhanced Message Handling ---
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === 'mcp:execution-diagnostic') {
+    if (sender.id !== chrome.runtime.id) {
+      sendResponse({ success: false });
+      return false;
+    }
+
+    const payload = message.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      sendResponse({ success: false });
+      return false;
+    }
+
+    const allowedFields = new Set([
+      'timestamp',
+      'event',
+      'callId',
+      'executionId',
+      'executionKey',
+      'handle',
+      'scopeKey',
+      'instanceId',
+      'buildMarker',
+      'extensionId',
+      'manifestVersion',
+      'toolName',
+      'success',
+      'responseType',
+      'responseKeys',
+      'responseCallId',
+      'byAddress',
+      'executionIdPresent',
+      'executionKeyPresent',
+      'commandPresent',
+      'argumentKeys',
+      'resultStatus',
+      'deliveryType',
+      'barrierState',
+      'activeStreamIntervals',
+      'nodeId',
+      'removalReason',
+      'intervalId',
+      'dispatcherId',
+      'coalesced',
+      'blockedByUnknownOutcome',
+      'newExecution',
+      'reason',
+      'attempt',
+      'autoExecuteEnabled',
+      'contentSignaturePresent',
+      'alreadyExecuted',
+      'claimStatus',
+      'executionStatus',
+      'pageVisibility',
+      'pageHasFocus',
+    ]);
+    const sanitized = Object.fromEntries(
+      Object.entries(payload).filter(([key]) => allowedFields.has(key)),
+    );
+    const serialized = JSON.stringify(sanitized);
+    if (serialized.length > 4096 || typeof sanitized.event !== 'string') {
+      sendResponse({ success: false });
+      return false;
+    }
+
+    void fetch('http://127.0.0.1:3011/v1/execution-diagnostic', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: serialized,
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(1500),
+    }).then(response => {
+      if (!response.ok) {
+        logger.warn(`[ExecutionDiagnostic] Collector returned HTTP ${response.status}`);
+      }
+      sendResponse({ success: response.ok });
+    }).catch(error => {
+      logger.warn('[ExecutionDiagnostic] Collector unavailable; local storage trace retained:', error);
+      sendResponse({ success: false });
+    });
+    return true;
+  }
+
   // Enhanced logging for debugging
   logger.debug('[Background] Received message:', {
     type: message.type || message.command,
@@ -693,6 +827,42 @@ async function handleMcpMessage(
     logger.debug(`Processing MCP message: ${messageType}`);
 
     switch (messageType) {
+      case 'mcp:workspace-context': {
+        const request = payload as WorkspaceContextCaptureRequest;
+        if (request.action !== 'status' && request.action !== 'capture' && request.action !== 'sentinel-review') {
+          throw new Error('Unsupported Workspace context capture action.');
+        }
+        const toolName = request.action === 'status'
+          ? 'workspace_context_capture_status'
+          : request.action === 'capture'
+            ? 'workspace_context_capture'
+            : 'sentinel_review_visible_message';
+        const toolArgs: Record<string, unknown> = request.action === 'status'
+          ? {}
+          : {
+              role: request.role,
+              text: request.text,
+              platformId: request.platformId,
+              conversationId: request.conversationId,
+            };
+        const storedIdentity = await chrome.storage.local.get('mcp:instance-identity');
+        const identity = storedIdentity['mcp:instance-identity'];
+        if (identity && typeof identity === 'object' && identity.schema === 1) {
+          const instanceIdentity = identity as Record<string, unknown>;
+          const safeIdentity = {
+            ...(typeof instanceIdentity.instanceId === 'string' ? { instanceId: instanceIdentity.instanceId } : {}),
+            ...(typeof instanceIdentity.agentId === 'string' ? { agentId: instanceIdentity.agentId } : {}),
+            ...(typeof instanceIdentity.platformId === 'string' ? { platformId: instanceIdentity.platformId } : {}),
+            ...(instanceIdentity.sessionMode === 'clean' || instanceIdentity.sessionMode === 'authenticated'
+              ? { sessionMode: instanceIdentity.sessionMode }
+              : {}),
+          };
+          if (Object.keys(safeIdentity).length > 0) toolArgs.instanceIdentity = safeIdentity;
+        }
+        result = await callToolWithBackwardsCompatibility(getServerUrl(), toolName, toolArgs, 'Workspace page observer');
+        break;
+      }
+
       case 'mcp:call-tool': {
         const { toolName, args, adapterName } = payload as CallToolRequest & { adapterName?: string };
         if (!toolName) {
@@ -700,12 +870,269 @@ async function handleMcpMessage(
         }
 
         logger.debug(`Calling tool: ${toolName} from adapter: ${adapterName || 'unknown'}`);
-        result = await callToolWithBackwardsCompatibility(getServerUrl(), toolName, args || {}, adapterName);
+
+        // IDENTITY MUST NOT COME FROM `message.id`.
+        //
+        // The bridge retries a lost message four times, minting a fresh
+        // `message.id` each attempt. Deriving callId from it gave every retry a
+        // distinct address, so the registry could not deduplicate and the tool
+        // ran FOUR TIMES for real (reproduced: 4 invocations, 4 records, 4
+        // addresses). The content script now owns a stable logical id.
+        const callId = payload.callId;
+        if (!callId) {
+          throw new Error(
+            'mcp:call-tool requires a stable callId from the caller. ' +
+              'Deriving it from message.id makes every transport retry a new side effect.',
+          );
+        }
+
+        const created = await createExecution({
+          callId,
+          toolName,
+          args: args || {},
+          instanceId: payload.instanceId,
+          agentId: payload.agentId,
+          platformId: payload.platformId,
+          tabId: sender.tab?.id,
+          contentSignature: payload.contentSignature,
+        });
+
+        if (created.blockedByUnknownOutcome) {
+          throw new Error(
+            `Blocked: a previous effectful execution at this address has an UNKNOWN outcome ` +
+              `(${created.blockedByUnknownOutcome.unknownReason ?? 'interrupted'}). ` +
+              'Acknowledge it before running again.',
+          );
+        }
+
+        const execution = created.execution;
+
+        // A retry that landed on an in-flight execution must NOT run the tool
+        // again. Wait for the original and return its outcome.
+        if (created.coalesced) {
+          logger.debug(`[Background] Coalesced duplicate delivery of ${toolName} (${execution.executionId})`);
+          const settled = await waitForSettlement(execution.executionId!);
+          if (settled?.status === 'success') {
+            result = settled.result;
+            break;
+          }
+          throw new Error(settled?.error || `Execution ${execution.executionId} did not succeed`);
+        }
+
+        await markRunning(execution.executionId!);
+        try {
+          result = await callToolWithBackwardsCompatibility(getServerUrl(), toolName, args || {}, adapterName);
+          await completeExecution(execution.executionId!, result);
+        } catch (error) {
+          await failExecution(execution.executionId!, error);
+          throw error;
+        }
         logger.debug(`Tool call completed: ${toolName}`);
         break;
       }
 
-      case 'mcp:get-connection-status': {
+      case 'mcp:start-execution': {
+        const { toolName, args, callId: requestedCallId, instanceId, agentId, platformId, contentSignature, adapterName } = payload as any;
+        const callId = requestedCallId;
+        const argumentKeys =
+          args && typeof args === 'object' && !Array.isArray(args) ? Object.keys(args) : [];
+        recordExecutionDiagnostic('START_EXECUTION_BACKGROUND_REQUEST', {
+          ...(typeof callId === 'string' || typeof callId === 'number' ? { callId: String(callId) } : {}),
+          ...(typeof toolName === 'string' ? { toolName } : {}),
+          ...(typeof (payload.scopeKey ?? instanceId) === 'string'
+            ? { scopeKey: payload.scopeKey ?? instanceId }
+            : {}),
+          ...(typeof instanceId === 'string' ? { instanceId } : {}),
+          executionIdPresent: false,
+          executionKeyPresent: false,
+          commandPresent: Object.prototype.hasOwnProperty.call(args || {}, 'command'),
+          argumentKeys,
+        });
+        if (!toolName) {
+          throw new Error('Tool name is required');
+        }
+
+        if (!callId) {
+          throw new Error('mcp:start-execution requires a stable callId from the caller.');
+        }
+
+        const created = await createExecution({
+          callId,
+          toolName,
+          args: args || {},
+          instanceId,
+          agentId,
+          platformId,
+          tabId: sender.tab?.id,
+          contentSignature,
+          force: payload.force === true,
+        });
+
+        const execution = created.execution;
+        recordExecutionDiagnostic('EXECUTION_CREATED', {
+          callId: String(callId),
+          instanceId,
+          executionIdPresent: typeof execution.executionId === 'string' && execution.executionId.length > 0,
+          ...(typeof execution.executionId === 'string' ? { executionId: execution.executionId } : {}),
+          executionKeyPresent: typeof execution.executionKey === 'string' && execution.executionKey.length > 0,
+          ...(typeof execution.executionKey === 'string' ? { executionKey: execution.executionKey } : {}),
+          coalesced: created.coalesced,
+          blockedByUnknownOutcome: !!created.blockedByUnknownOutcome,
+          newExecution: !created.coalesced && !created.blockedByUnknownOutcome,
+          success: true,
+        });
+
+        if (created.blockedByUnknownOutcome) {
+          result = {
+            executionId: execution.executionId,
+            executionKey: execution.executionKey,
+            status: execution.status,
+            blockedByUnknownOutcome: true,
+            unknownReason: execution.unknownReason,
+          };
+          break;
+        }
+
+        // Only a genuinely NEW execution gets a worker.
+        //
+        // Previously every delivery spawned one. The loser of the markRunning
+        // race then called failExecution on the winner's healthy execution,
+        // driving it to `error: running -> running` and discarding a result the
+        // tool had actually produced.
+        if (!created.coalesced) {
+          void (async () => {
+            try {
+              await markRunning(execution.executionId!);
+              recordExecutionDiagnostic('MCP_DISPATCH_REQUEST', {
+                callId: String(callId),
+                instanceId,
+                toolName,
+                executionIdPresent: Boolean(execution.executionId),
+                executionId: execution.executionId,
+                executionKeyPresent: Boolean(execution.executionKey),
+                executionKey: execution.executionKey,
+                commandPresent: Object.prototype.hasOwnProperty.call(args || {}, 'command'),
+                argumentKeys,
+              });
+              const executionResult = await callToolWithBackwardsCompatibility(
+                getServerUrl(),
+                toolName,
+                args || {},
+                adapterName,
+              );
+              await completeExecution(execution.executionId!, executionResult);
+              recordExecutionDiagnostic('EXECUTION_COMPLETION', {
+                callId: String(callId),
+                instanceId,
+                toolName,
+                executionIdPresent: Boolean(execution.executionId),
+                executionId: execution.executionId,
+                executionKeyPresent: Boolean(execution.executionKey),
+                executionKey: execution.executionKey,
+                resultStatus: 'success',
+                success: true,
+              });
+            } catch (error) {
+              await failExecution(execution.executionId!, error);
+              recordExecutionDiagnostic('EXECUTION_COMPLETION', {
+                callId: String(callId),
+                instanceId,
+                toolName,
+                executionIdPresent: Boolean(execution.executionId),
+                executionId: execution.executionId,
+                executionKeyPresent: Boolean(execution.executionKey),
+                executionKey: execution.executionKey,
+                resultStatus: 'error',
+                success: false,
+              });
+              logger.error(`[Background] Async execution failed: ${toolName}`, error);
+            }
+          })();
+        } else {
+          logger.debug(
+            `[Background] Coalesced duplicate start-execution for ${toolName} (${execution.executionId}); no second worker.`,
+          );
+        }
+
+        result = {
+          executionId: execution.executionId,
+          executionKey: execution.executionKey,
+          status: execution.status,
+          coalesced: created.coalesced,
+        };
+        break;
+      }
+
+      case 'mcp:get-execution': {
+        // executionId first: it cannot alias to another execution.
+        recordExecutionDiagnostic('GET_EXECUTION_BACKGROUND_REQUEST', {
+          ...(typeof payload.callId === 'string' ? { callId: payload.callId } : {}),
+          ...(typeof payload.instanceId === 'string' ? { instanceId: payload.instanceId } : {}),
+          ...(typeof payload.scopeKey === 'string' ? { scopeKey: payload.scopeKey } : {}),
+          executionIdPresent: typeof payload.executionId === 'string' && payload.executionId.length > 0,
+          ...(typeof payload.executionId === 'string' ? { executionId: payload.executionId } : {}),
+          executionKeyPresent: typeof payload.executionKey === 'string' && payload.executionKey.length > 0,
+          ...(typeof payload.executionKey === 'string' ? { executionKey: payload.executionKey } : {}),
+          byAddress: !payload.executionId && Boolean(payload.executionKey),
+        });
+        const handle = (payload.executionId as string | undefined) || (payload.executionKey as string | undefined);
+        if (!handle) {
+          throw new Error('executionId or executionKey is required');
+        }
+        const execution = await getExecution(handle);
+        recordExecutionDiagnostic('GET_EXECUTION_RESOLVED', {
+          ...(typeof payload.callId === 'string' ? { callId: payload.callId } : {}),
+          ...(typeof payload.instanceId === 'string' ? { instanceId: payload.instanceId } : {}),
+          ...(typeof payload.scopeKey === 'string' ? { scopeKey: payload.scopeKey } : {}),
+          executionIdPresent: typeof execution?.executionId === 'string' && execution.executionId.length > 0,
+          ...(typeof execution?.executionId === 'string' ? { executionId: execution.executionId } : {}),
+          executionKeyPresent: typeof execution?.executionKey === 'string' && execution.executionKey.length > 0,
+          ...(typeof execution?.executionKey === 'string' ? { executionKey: execution.executionKey } : {}),
+          resultStatus: typeof execution?.status === 'string' ? execution.status : 'not_found',
+          success: Boolean(execution),
+        });
+        result = { execution };
+        break;
+      }
+
+      case 'mcp:read-full-result': {
+        const handle = (payload.executionId as string | undefined) || (payload.executionKey as string | undefined);
+        if (!handle) {
+          throw new Error('executionId or executionKey is required');
+        }
+        // readFullResult existed but no handler exposed it, so every result over
+        // 8 KB was silently unrecoverable beyond its truncated projection.
+        result = { result: await readFullResult(handle) };
+        break;
+      }
+
+      case 'mcp:acknowledge-unknown': {
+        const executionId = payload.executionId as string | undefined;
+        if (!executionId) {
+          throw new Error('executionId is required');
+        }
+        result = { execution: await acknowledgeUnknownOutcome(executionId) };
+        break;
+      }
+
+      case 'mcp:resume-execution': {
+      const handle = (payload.executionId as string | undefined) || (payload.executionKey as string | undefined);
+      if (!handle) {
+        throw new Error('executionId or executionKey is required');
+      }
+
+      const tabId = sender.tab?.id;
+      if (typeof tabId !== 'number') {
+        throw new Error('A tab is required to resume an execution');
+      }
+
+      result = {
+        execution: await attachExecutionTab(handle, tabId),
+      };
+      break;
+    }
+
+    case 'mcp:get-connection-status': {
         logger.debug('[Background] Getting current connection status');
         
         // Double-check the connection status to ensure accuracy
@@ -932,6 +1359,34 @@ async function handleMcpMessage(
     const processingTime = Date.now() - startTime;
     logger.debug(`MCP message ${messageType} processed in ${processingTime}ms`);
 
+    if (messageType === 'mcp:start-execution') {
+      const executionResult =
+        result && typeof result === 'object' ? result as Record<string, unknown> : {};
+      recordExecutionDiagnostic('START_EXECUTION_BACKGROUND_RESPONSE', {
+        ...(typeof payload.callId === 'string' ? { callId: payload.callId } : {}),
+        ...(typeof payload.instanceId === 'string' ? { instanceId: payload.instanceId } : {}),
+        executionIdPresent: typeof executionResult.executionId === 'string' && executionResult.executionId.length > 0,
+        ...(typeof executionResult.executionId === 'string' ? { executionId: executionResult.executionId } : {}),
+        executionKeyPresent: typeof executionResult.executionKey === 'string' && executionResult.executionKey.length > 0,
+        ...(typeof executionResult.executionKey === 'string' ? { executionKey: executionResult.executionKey } : {}),
+        success: true,
+      });
+    }
+    if (messageType === 'mcp:get-execution') {
+      const execution =
+        result && typeof result === 'object' ? (result as Record<string, unknown>).execution as Record<string, unknown> | null : null;
+      recordExecutionDiagnostic('GET_EXECUTION_BACKGROUND_RESPONSE', {
+        ...(typeof payload.callId === 'string' ? { callId: payload.callId } : {}),
+        ...(typeof payload.instanceId === 'string' ? { instanceId: payload.instanceId } : {}),
+        executionIdPresent: typeof execution?.executionId === 'string' && execution.executionId.length > 0,
+        ...(typeof execution?.executionId === 'string' ? { executionId: execution.executionId } : {}),
+        executionKeyPresent: typeof execution?.executionKey === 'string' && execution.executionKey.length > 0,
+        ...(typeof execution?.executionKey === 'string' ? { executionKey: execution.executionKey } : {}),
+        resultStatus: typeof execution?.status === 'string' ? execution.status : 'not_found',
+        success: Boolean(execution),
+      });
+    }
+
     // Send successful response with proper structure
     sendResponse({ 
       type: `${messageType}:response`,
@@ -946,6 +1401,25 @@ async function handleMcpMessage(
   } catch (error) {
     const processingTime = Date.now() - startTime;
     const errorMessage = error instanceof Error ? error.message : String(error);
+
+    if (messageType === 'mcp:start-execution') {
+      recordExecutionDiagnostic('START_EXECUTION_BACKGROUND_RESPONSE', {
+        ...(typeof message.payload?.callId === 'string' ? { callId: message.payload.callId } : {}),
+        ...(typeof message.payload?.instanceId === 'string' ? { instanceId: message.payload.instanceId } : {}),
+        executionIdPresent: false,
+        executionKeyPresent: false,
+        success: false,
+      });
+    }
+    if (messageType === 'mcp:get-execution') {
+      recordExecutionDiagnostic('GET_EXECUTION_BACKGROUND_RESPONSE', {
+        ...(typeof message.payload?.callId === 'string' ? { callId: message.payload.callId } : {}),
+        ...(typeof message.payload?.instanceId === 'string' ? { instanceId: message.payload.instanceId } : {}),
+        executionIdPresent: false,
+        executionKeyPresent: false,
+        success: false,
+      });
+    }
     
     logger.error(`MCP message handling error (${processingTime}ms):`, error);
     
@@ -968,6 +1442,8 @@ async function handleMcpMessage(
  * @param isConnected - Whether the MCP server is connected
  * @param error - Optional error message if connection failed
  */
+
+
 function broadcastConnectionStatusToContentScripts(isConnected: boolean, error?: string) {
   const status = error ? 'error' : (isConnected ? 'connected' : 'disconnected');
   
@@ -1179,4 +1655,3 @@ async function initializeRemoteConfig(): Promise<void> {
     // Don't throw - let the extension continue without remote config
   }
 }
-

@@ -21,6 +21,7 @@ export interface EventMap {
   'tool:execution-started': { toolName: string; callId: string };
   'tool:execution-completed': { execution: ToolExecution };
   'tool:execution-failed': { toolName: string; error: string; callId: string };
+  'tool:execution-updated': { execution: any };
   'tool:list-updated': { tools: Tool[] };
 
   // UI events

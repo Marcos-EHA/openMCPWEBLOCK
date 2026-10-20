@@ -122,17 +122,25 @@ export const WEBSITE_CONFIGS: Array<{
     {
       urlPattern: 'chatgpt.com',
       config: {
-        targetSelectors: ['pre'],
-        streamingContainerSelectors: ['pre'],
+        targetSelectors: ['pre', 'code'],
+        streamingContainerSelectors: ['pre', 'code'],
         function_result_selector: ['div[data-message-author-role="user"]'],
       },
     },
     {
       urlPattern: 'chat.openai.com',
       config: {
-        targetSelectors: ['pre'],
-        streamingContainerSelectors: ['pre'],
+        targetSelectors: ['pre', 'code'],
+        streamingContainerSelectors: ['pre', 'code'],
         function_result_selector: ['div[data-message-author-role="user"]'],
+      },
+    },
+    {
+      urlPattern: 'chatx.ai',
+      config: {
+        targetSelectors: ['pre', 'code'],
+        streamingContainerSelectors: ['pre', 'code'],
+        function_result_selector: ['.lasthumanchat'],
       },
     },
     {

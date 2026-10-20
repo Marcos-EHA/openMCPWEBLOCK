@@ -11,6 +11,8 @@
 
 import { zodToJsonSchema } from '../../utils/zodToJsonSchema.js'
 import type { Tool, Tools } from '../../Tool.js'
+import { getCollaborationTools } from '../collaboration/CollaborationTools.js'
+import { getWorkspaceMCPTools } from '../collaboration/WorkspaceMCPTools.js'
 
 export interface SimpleTool {
   name: string
@@ -244,20 +246,24 @@ function createExecutor(tool: Tool): (args: Record<string, unknown>) => Promise<
 
       // ─── Bash / PowerShell ──────────────────────────────────
       if (tool.name === 'Bash' || tool.name === 'PowerShellTool') {
-        const { execSync } = await import('child_process')
+        const { exec } = await import('node:child_process')
+        const { promisify } = await import('node:util')
         const cmd = String(args.command || '')
         if (!cmd) return 'Error: No command provided'
         try {
-          const output = execSync(cmd, {
+          const { stdout, stderr } = await promisify(exec)(cmd, {
             timeout: 60000,
             encoding: 'utf-8',
             cwd: process.cwd(),
             maxBuffer: 2 * 1024 * 1024,
             shell: tool.name === 'PowerShellTool' ? 'powershell.exe' : undefined,
+            windowsHide: true,
           })
-          return output || '(no output)'
+          return [stdout, stderr].filter(Boolean).join('\n') || '(no output)'
         } catch (err: any) {
-          return `Exit code ${err.status || 1}\n${err.stderr || err.message}`
+          const status = typeof err.code === 'number' ? `Exit code ${err.code}` : 'Command failed'
+          const reason = err.killed && err.signal ? 'Command terminated (timeout or output limit).' : String(err.message || err)
+          return [status, err.stdout, err.stderr, reason].filter(Boolean).join('\n')
         }
       }
 
@@ -279,18 +285,23 @@ function createExecutor(tool: Tool): (args: Record<string, unknown>) => Promise<
 
       // ─── Grep ───────────────────────────────────────────────
       if (tool.name === 'Grep') {
-        const { execSync } = await import('child_process')
+        const { execFile } = await import('node:child_process')
+        const { promisify } = await import('node:util')
         const pattern = String(args.pattern || '')
         const path = String(args.path || '.')
         if (!pattern) return 'Error: No pattern provided'
         try {
-          const output = execSync(
-            `findstr /s /n /r "${pattern}" "${path}"`,
-            { encoding: 'utf-8', timeout: 15000, maxBuffer: 1024 * 1024 }
+          const { stdout } = await promisify(execFile)(
+            'rg', ['--no-config', '--color=never', '--no-heading', '--with-filename', '--line-number', '-e', pattern, '--', path],
+            { encoding: 'utf-8', timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true }
           )
-          return output || '(no matches)'
-        } catch {
-          return '(no matches)'
+          return stdout || '(no matches)'
+        } catch (err: any) {
+          if (err.code === 1 && !err.killed && !err.signal && !String(err.stderr || '').trim()) {
+            return '(no matches)'
+          }
+          if (err.code === 'ENOENT') return 'Error searching: ripgrep (rg) is not installed or is not available in PATH.'
+          return `Error searching: ${String(err.stderr || err.message || err).trim()}`
         }
       }
 
@@ -731,5 +742,8 @@ export function getOpenWeblockCoreTools(): SimpleTool[] {
       inputSchema: { type: 'object', properties: {} },
       execute: async () => '## Pages\n1: https://chatgpt.com [selected]',
     },
+    // ─── Collaboration Tools (multi-agent overwrite space) ─────────
+    ...getCollaborationTools(),
+    ...getWorkspaceMCPTools(),
   ];
 }

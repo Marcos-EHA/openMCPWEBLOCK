@@ -1,9 +1,12 @@
 import type React from 'react';
 import { useState, useEffect, useCallback, useMemo } from 'react';
-// import { generateInstructions } from './instructionGenerator';
-import { generateInstructionsJson } from './instructionGeneratorJson';
+import { generateInstructions } from './instructionGenerator';
+import { generateClaudeInstructionsJson, generateInstructionsJson } from './instructionGeneratorJson';
+import { selectActiveInstructionPrompt } from './selectPrompt';
+import originalSuperAssistantPrompt from './originalSuperAssistantPrompt.txt?raw';
 import { useUserPreferences, useToolEnablement } from '../../../hooks';
 import { useToolStore } from '../../../stores/tool.store';
+import type { UserPreferences } from '../../../types/stores';
 import { Typography } from '../ui';
 import { cn } from '@src/lib/utils';
 import { logMessage } from '@src/utils/helpers';
@@ -15,6 +18,10 @@ const logger = createLogger('InstructionManager');
 
 export const instructionsState = {
   instructions: '',
+  instructionsDynamic: '',
+  instructionsClaude: '',
+  originalInstructions: originalSuperAssistantPrompt,
+  promptVariant: 'original' as UserPreferences['promptVariant'],
   updating: false, // Flag to prevent circular updates
   setInstructions: (newInstructions: string) => {
     // Don't update if the value hasn't changed
@@ -49,6 +56,45 @@ export const instructionsState = {
     }
   },
   listeners: [] as ((instructions: string) => void)[],
+  dynamicListeners: [] as ((instructions: string) => void)[],
+  claudeListeners: [] as ((instructions: string) => void)[],
+  promptVariantListeners: [] as ((variant: UserPreferences['promptVariant']) => void)[],
+  setDynamicInstructions: (newInstructions: string) => {
+    if (instructionsState.instructionsDynamic === newInstructions) return;
+    instructionsState.instructionsDynamic = newInstructions;
+    instructionsState.dynamicListeners.forEach(listener => listener(newInstructions));
+  },
+  setClaudeInstructions: (newInstructions: string) => {
+    if (instructionsState.instructionsClaude === newInstructions) return;
+    instructionsState.instructionsClaude = newInstructions;
+    instructionsState.claudeListeners.forEach(listener => listener(newInstructions));
+  },
+  subscribeClaude: (listener: (instructions: string) => void) => {
+    instructionsState.claudeListeners.push(listener);
+    return () => {
+      const index = instructionsState.claudeListeners.indexOf(listener);
+      if (index !== -1) instructionsState.claudeListeners.splice(index, 1);
+    };
+  },
+  subscribeDynamic: (listener: (instructions: string) => void) => {
+    instructionsState.dynamicListeners.push(listener);
+    return () => {
+      const index = instructionsState.dynamicListeners.indexOf(listener);
+      if (index !== -1) instructionsState.dynamicListeners.splice(index, 1);
+    };
+  },
+  setPromptVariant: (variant: UserPreferences['promptVariant']) => {
+    if (instructionsState.promptVariant === variant) return;
+    instructionsState.promptVariant = variant;
+    instructionsState.promptVariantListeners.forEach(listener => listener(variant));
+  },
+  subscribePromptVariant: (listener: (variant: UserPreferences['promptVariant']) => void) => {
+    instructionsState.promptVariantListeners.push(listener);
+    return () => {
+      const index = instructionsState.promptVariantListeners.indexOf(listener);
+      if (index !== -1) instructionsState.promptVariantListeners.splice(index, 1);
+    };
+  },
   subscribe: (listener: (instructions: string) => void) => {
     instructionsState.listeners.push(listener);
     logger.debug(`Listener subscribed (total: ${instructionsState.listeners.length})`);
@@ -110,6 +156,7 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
   const { enabledTools: enabledToolsSet, isToolEnabled } = useToolEnablement();
 
   const [instructions, setInstructions] = useState('');
+  const [claudePrompt, setClaudePrompt] = useState(instructionsState.instructionsClaude);
   const [isEditing, setIsEditing] = useState(false);
   const [isInserting, setIsInserting] = useState(false);
   const [isAttaching, setIsAttaching] = useState(false);
@@ -152,23 +199,31 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
   useEffect(() => {
     setCustomInstructions(preferences.customInstructions || '');
     setCustomInstructionsEnabled(preferences.customInstructionsEnabled || false);
+    instructionsState.setPromptVariant(preferences.promptVariant ?? 'original');
   }, [preferences]);
 
   // Generate instructions with custom instructions - memoized to prevent excessive calls
   const generateCurrentInstructions = useCallback(() => {
-    // return generateInstructions(enabledTools, customInstructions, customInstructionsEnabled);
-
-    // if (adapter.name === 'OpenRouterAdapter') {
-    //   return generateInstructions(enabledTools, customInstructions, customInstructionsEnabled);
-    // }
-
     return generateInstructionsJson(enabledTools, customInstructions, customInstructionsEnabled);
   }, [enabledTools, customInstructions, customInstructionsEnabled]);
+
+  const generateDynamicInstructions = useCallback(() => {
+    return generateInstructions(enabledTools, customInstructions, customInstructionsEnabled);
+  }, [enabledTools, customInstructions, customInstructionsEnabled]);
+  const generateClaudeInstructions = useCallback(() => {
+    return generateClaudeInstructionsJson();
+  }, []);
 
   // Memoize the actual current instructions to prevent unnecessary re-calculations
   const currentInstructions = useMemo(() => {
     return generateCurrentInstructions();
   }, [generateCurrentInstructions]);
+  const dynamicInstructions = useMemo(() => {
+    return generateDynamicInstructions();
+  }, [generateDynamicInstructions]);
+  const currentClaudeInstructions = useMemo(() => {
+    return generateClaudeInstructions();
+  }, [generateClaudeInstructions]);
 
   // Update instructions when tools or tool enablement changes or custom instructions change
   useEffect(() => {
@@ -178,12 +233,14 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
       setInstructions(currentInstructions);
       // Force update global state to ensure sync
       instructionsState.setInstructions(currentInstructions);
+      instructionsState.setDynamicInstructions(dynamicInstructions);
+      instructionsState.setClaudeInstructions(currentClaudeInstructions);
     }
 
     return () => {
       logMessage('[InstructionManager] Cleaning up instruction generator effect');
     };
-  }, [toolsSignature, enabledToolsSignature, customInstructionsKey, currentInstructions, enabledTools.length, tools.length]);
+  }, [toolsSignature, enabledToolsSignature, customInstructionsKey, currentInstructions, dynamicInstructions, currentClaudeInstructions, enabledTools.length, tools.length]);
 
   // Force instruction regeneration and global sync when enablement changes
   const forceInstructionUpdate = useCallback(() => {
@@ -193,8 +250,10 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
       setInstructions(newInstructions);
       // Force global state update
       instructionsState.setInstructions(newInstructions);
+      instructionsState.setDynamicInstructions(generateDynamicInstructions());
+      instructionsState.setClaudeInstructions(generateClaudeInstructions());
     }
-  }, [tools.length, generateCurrentInstructions, enabledTools.length]);
+  }, [tools.length, generateCurrentInstructions, generateDynamicInstructions, generateClaudeInstructions, enabledTools.length]);
 
   // Watch for changes in enabled tools count and force update when it changes
   const [previousEnabledCount, setPreviousEnabledCount] = useState(enabledTools.length);
@@ -226,6 +285,14 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
           setInstructions(newInstructions);
           instructionsState.setInstructions(newInstructions);
         }
+        const newDynamicInstructions = generateDynamicInstructions();
+        if (newDynamicInstructions !== instructionsState.instructionsDynamic) {
+          instructionsState.setDynamicInstructions(newDynamicInstructions);
+        }
+        const newClaudeInstructions = generateClaudeInstructions();
+        if (newClaudeInstructions !== instructionsState.instructionsClaude) {
+          instructionsState.setClaudeInstructions(newClaudeInstructions);
+        }
       }
     };
 
@@ -235,7 +302,7 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
     return () => {
       clearInterval(timeoutId);
     };
-  }, [tools.length, generateCurrentInstructions, instructions]);
+  }, [tools.length, generateCurrentInstructions, generateDynamicInstructions, generateClaudeInstructions, instructions]);
 
   // Update global state when local state changes - separate effect for reliability
   useEffect(() => {
@@ -264,14 +331,23 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
     return unsubscribe;
   }, []); // Empty dependency array to avoid recreating subscription
 
+  useEffect(() => instructionsState.subscribeClaude(setClaudePrompt), []);
+
   const handleInsertInChat = useCallback(async () => {
-    if (!instructions) return;
+    const content = selectActiveInstructionPrompt(instructionsState.promptVariant, {
+      original: instructionsState.originalInstructions,
+      jsonl: instructions,
+      claude: claudePrompt,
+      custom: preferences.customPrompt ?? '',
+      agentDynamic: instructionsState.instructionsDynamic,
+    }, preferences.promptImageSourceVariant, preferences.agentPromptEnabled);
+    if (!content) return;
 
     setIsInserting(true);
     setInsertSuccess(false);
     try {
       logMessage('Inserting instructions into chat');
-      adapter.insertTextIntoInput(instructions);
+      adapter.insertTextIntoInput(content);
       setInsertSuccess(true);
       setTimeout(() => setInsertSuccess(false), 2000);
     } catch (error) {
@@ -279,16 +355,23 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
     } finally {
       setIsInserting(false);
     }
-  }, [adapter, instructions]);
+  }, [adapter, claudePrompt, instructions, preferences.agentPromptEnabled, preferences.customPrompt, preferences.promptImageSourceVariant]);
 
   const handleCopyToClipboard = useCallback(async () => {
-    if (!instructions) return;
+    const content = selectActiveInstructionPrompt(instructionsState.promptVariant, {
+      original: instructionsState.originalInstructions,
+      jsonl: instructions,
+      claude: claudePrompt,
+      custom: preferences.customPrompt ?? '',
+      agentDynamic: instructionsState.instructionsDynamic,
+    }, preferences.promptImageSourceVariant, preferences.agentPromptEnabled);
+    if (!content) return;
 
     setIsCopying(true);
     setCopySuccess(false);
     try {
       logMessage('Copying instructions to clipboard');
-      await navigator.clipboard.writeText(instructions);
+      await navigator.clipboard.writeText(content);
       setCopySuccess(true);
       setTimeout(() => setCopySuccess(false), 2000);
     } catch (error) {
@@ -296,23 +379,41 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
     } finally {
       setIsCopying(false);
     }
-  }, [instructions]);
+  }, [claudePrompt, instructions, preferences.agentPromptEnabled, preferences.customPrompt, preferences.promptImageSourceVariant]);
 
   const handleAttachAsFile = useCallback(async () => {
-    if (!instructions || !adapter.supportsFileUpload()) return;
+    const content = selectActiveInstructionPrompt(instructionsState.promptVariant, {
+      original: instructionsState.originalInstructions,
+      jsonl: instructions,
+      claude: claudePrompt,
+      custom: preferences.customPrompt ?? '',
+      agentDynamic: instructionsState.instructionsDynamic,
+    }, preferences.promptImageSourceVariant, preferences.agentPromptEnabled);
+    if (!content || !adapter.supportsFileUpload()) return;
 
     setIsAttaching(true);
     setAttachSuccess(false);
     try {
       const isPerplexity = adapter.name === 'Perplexity';
       const isGemini = adapter.name === 'Gemini';
-      const fileType = isPerplexity || isGemini ? 'text/plain' : 'text/markdown';
-      const fileExtension = isPerplexity || isGemini ? '.txt' : '.md';
+      const isChatGPT = adapter.name === 'ChatGPTAdapter';
+      const usePlainText = isPerplexity || isGemini || isChatGPT;
+      const fileType = usePlainText ? 'text/plain' : 'text/markdown';
+      const fileExtension = usePlainText ? '.txt' : '.md';
       const fileName = `instructions${fileExtension}`;
 
+      if (isChatGPT && adapter.supportsFileAttachment) {
+        const candidateFile = new File([content], fileName, { type: fileType });
+        if (!adapter.supportsFileAttachment(candidateFile)) {
+          logger.warn('The current ChatGPT file picker does not accept a text prompt');
+          return;
+        }
+      }
+
       logMessage(`Attaching instructions as ${fileName}`);
-      const file = new File([instructions], fileName, { type: fileType });
-      await adapter.attachFile(file);
+      const file = new File([content], fileName, { type: fileType });
+      const success = await adapter.attachFile(file);
+      if (!success) throw new Error('The adapter could not attach the instructions file');
       setAttachSuccess(true);
       setTimeout(() => setAttachSuccess(false), 2000);
     } catch (error) {
@@ -320,7 +421,7 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
     } finally {
       setIsAttaching(false);
     }
-  }, [adapter, instructions]);
+  }, [adapter, claudePrompt, instructions, preferences.agentPromptEnabled, preferences.customPrompt, preferences.promptImageSourceVariant]);
 
   const handleSave = useCallback(() => {
     setIsEditing(false);

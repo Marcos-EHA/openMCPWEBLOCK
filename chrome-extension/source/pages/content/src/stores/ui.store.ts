@@ -56,6 +56,10 @@ const initialUserPreferences: UserPreferences = {
   isMinimized: false,
   customInstructions: '',
   customInstructionsEnabled: false,
+  promptVariant: 'original',
+  promptImageSourceVariant: 'original',
+  agentPromptEnabled: false,
+  customPrompt: '',
   autoInsertDelay: 2,  // Default delay in seconds
   autoExecuteDelay: 2,  // Default delay in seconds
   autoSubmitDelay: 2,   // Default delay in seconds

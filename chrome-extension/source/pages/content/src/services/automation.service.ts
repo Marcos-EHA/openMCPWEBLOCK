@@ -18,6 +18,8 @@ import { useUserPreferences } from '../hooks/useStores';
 import { useCurrentAdapter } from '../hooks/useAdapter';
 import { eventBus } from '../events/event-bus';
 import { createLogger } from '@extension/shared/lib/logger';
+import { ExecutionResultDeliveryGate } from './executionResultDelivery';
+import { recordExecutionDiagnostic } from '@extension/shared/lib/execution-diagnostics';
 
 // Store references for accessing state outside React components
 
@@ -77,6 +79,7 @@ export interface ToolExecutionCompleteDetail {
   skipAutoInsertCheck?: boolean;
   callId?: string;
   functionName?: string;
+  executionId?: string;
 }
 
 export interface AutomationState {
@@ -88,6 +91,21 @@ export interface AutomationState {
   autoExecuteDelay: number;
 }
 
+async function waitForAutomationDelay(delayMs: number, delayName: string): Promise<void> {
+  if (delayMs <= 0) return;
+
+  if (document.visibilityState === 'hidden') {
+    recordExecutionDiagnostic('AUTOMATION_DELAY_SKIPPED_HIDDEN', {
+      delayName,
+      delayMs,
+      deliveryType: 'automatic',
+    });
+    return;
+  }
+
+  await new Promise<void>(resolve => setTimeout(resolve, delayMs));
+}
+
 /**
  * Automation Service Class
  * Handles all automation logic for MCP tool execution results
@@ -96,6 +114,7 @@ export class AutomationService {
   private static instance: AutomationService | null = null;
   private isInitialized = false;
   private eventListener: ((event: Event) => void) | null = null;
+  private readonly resultDeliveryGate = new ExecutionResultDeliveryGate();
 
   // Private constructor for singleton pattern
   private constructor() {}
@@ -200,6 +219,23 @@ export class AutomationService {
 
     const detail = event.detail;
     logger.debug('[AutomationService] Tool execution complete event received:', detail);
+    const executionId = detail.executionId?.trim();
+    const hasDeliveryClaim = executionId ? this.resultDeliveryGate.begin(executionId, detail.callId) : false;
+    if (!executionId) {
+      recordExecutionDiagnostic('DELIVERY_RESERVE_REJECTED', {
+        executionIdPresent: false,
+        callId: detail.callId,
+        deliveryType: 'automatic',
+        barrierState: 'missing_execution_id',
+      });
+    }
+
+    if (executionId && !hasDeliveryClaim) {
+      logger.debug('[AutomationService] Duplicate result delivery suppressed:', executionId);
+      return;
+    }
+
+    let delivered = false;
 
     try {
       // Get current automation state from user preferences
@@ -229,8 +265,14 @@ export class AutomationService {
         
         // Only proceed with auto submit if auto insert was successful
         // and auto submit is enabled
-        if (insertSuccess && automationState.autoSubmit) {
-          await this.handleAutoSubmit(detail);
+        if (insertSuccess) {
+          if (executionId) {
+            this.resultDeliveryGate.complete(executionId, detail.callId);
+            delivered = true;
+          }
+          if (automationState.autoSubmit) {
+            await this.handleAutoSubmit(detail);
+          }
         }
       } else {
         logger.debug('[AutomationService] Auto Insert disabled, skipping insert and submit actions');
@@ -238,6 +280,10 @@ export class AutomationService {
 
     } catch (error) {
       logger.error('[AutomationService] Error handling tool execution complete:', error);
+    } finally {
+      if (executionId && !delivered) {
+        this.resultDeliveryGate.release(executionId, detail.callId);
+      }
     }
   }
 
@@ -306,10 +352,10 @@ export class AutomationService {
     const preferences = await storeRefs.getUserPreferences?.();
     const delay = preferences?.autoInsertDelay || 0;
 
-    if (delay > 0) {
+    if (delay > 0 && document.visibilityState !== 'hidden') {
       logger.debug(`Auto Insert: Waiting ${delay} seconds before insertion`);
-      await new Promise(resolve => setTimeout(resolve, delay * 1000));
     }
+    await waitForAutomationDelay(delay * 1000, 'auto_insert');
 
     logger.debug('[AutomationService] Handling auto insert', { appliedDelay: delay });
 
@@ -340,7 +386,20 @@ export class AutomationService {
         logger.debug('[AutomationService] Auto inserting file:', detail.file.name);
         
         try {
+          recordExecutionDiagnostic('RESULT_INSERTION_STARTED', {
+            ...(detail.executionId ? { executionId: detail.executionId } : {}),
+            executionIdPresent: Boolean(detail.executionId),
+            callId: detail.callId,
+            deliveryType: 'automatic',
+          });
           const success = await attachFile(detail.file);
+          recordExecutionDiagnostic(success ? 'RESULT_INSERTION_SUCCEEDED' : 'RESULT_INSERTION_FAILED', {
+            ...(detail.executionId ? { executionId: detail.executionId } : {}),
+            executionIdPresent: Boolean(detail.executionId),
+            callId: detail.callId,
+            deliveryType: 'automatic',
+            barrierState: success ? 'in_flight' : 'available',
+          });
           
           if (success) {
             logger.debug('[AutomationService] File attached successfully via auto insert');
@@ -364,6 +423,13 @@ export class AutomationService {
             return false;
           }
         } catch (attachError) {
+          recordExecutionDiagnostic('RESULT_INSERTION_FAILED', {
+            ...(detail.executionId ? { executionId: detail.executionId } : {}),
+            executionIdPresent: Boolean(detail.executionId),
+            callId: detail.callId,
+            deliveryType: 'automatic',
+            barrierState: 'in_flight',
+          });
           logger.error('[AutomationService] Error calling attachFile method:', attachError);
           logger.error('[AutomationService] attachFile context info:', {
             hasAttachFile: !!attachFile,
@@ -380,7 +446,20 @@ export class AutomationService {
         logger.debug('[AutomationService] Auto inserting text result');
         
         try {
+          recordExecutionDiagnostic('RESULT_INSERTION_STARTED', {
+            ...(detail.executionId ? { executionId: detail.executionId } : {}),
+            executionIdPresent: Boolean(detail.executionId),
+            callId: detail.callId,
+            deliveryType: 'automatic',
+          });
           const success = await insertText(detail.result);
+          recordExecutionDiagnostic(success ? 'RESULT_INSERTION_SUCCEEDED' : 'RESULT_INSERTION_FAILED', {
+            ...(detail.executionId ? { executionId: detail.executionId } : {}),
+            executionIdPresent: Boolean(detail.executionId),
+            callId: detail.callId,
+            deliveryType: 'automatic',
+            barrierState: success ? 'in_flight' : 'available',
+          });
           
           if (success) {
             logger.debug('[AutomationService] Text inserted successfully via auto insert');
@@ -390,6 +469,13 @@ export class AutomationService {
             return false;
           }
         } catch (insertError) {
+          recordExecutionDiagnostic('RESULT_INSERTION_FAILED', {
+            ...(detail.executionId ? { executionId: detail.executionId } : {}),
+            executionIdPresent: Boolean(detail.executionId),
+            callId: detail.callId,
+            deliveryType: 'automatic',
+            barrierState: 'in_flight',
+          });
           logger.error('[AutomationService] Error calling insertText method:', insertError);
           logger.error('[AutomationService] insertText context info:', {
             hasInsertText: !!insertText,
@@ -426,10 +512,17 @@ export class AutomationService {
     const preferences = await storeRefs.getUserPreferences?.();
     const delay = preferences?.autoSubmitDelay || 0;
 
-    if (delay > 0) {
+    if (delay > 0 && document.visibilityState !== 'hidden') {
       logger.debug(`Auto Submit: Waiting ${delay} seconds before submission`);
-      await new Promise(resolve => setTimeout(resolve, delay * 1000));
     }
+    recordExecutionDiagnostic('AUTO_SUBMIT_ATTEMPT', {
+      ...(detail.executionId ? { executionId: detail.executionId } : {}),
+      executionIdPresent: Boolean(detail.executionId),
+      callId: detail.callId,
+      toolName: detail.functionName,
+      deliveryType: 'automatic',
+    });
+    await waitForAutomationDelay(delay * 1000, 'auto_submit');
 
     logger.debug('[AutomationService] Handling auto submit', { appliedDelay: delay });
 
@@ -449,11 +542,20 @@ export class AutomationService {
 
       logger.debug('[AutomationService] Using adapter for auto submit:', activePlugin.name);
 
-      // Add a small delay to ensure any prior insertion/attachment has settled in the UI
-      await new Promise(resolve => setTimeout(resolve, 800));
+      // Give visible composers a short settling delay; hidden-tab timers may be suspended.
+      await waitForAutomationDelay(800, 'auto_submit_settle');
 
       try {
         const success = await submitForm();
+        recordExecutionDiagnostic('AUTO_SUBMIT_RESULT', {
+          ...(detail.executionId ? { executionId: detail.executionId } : {}),
+          executionIdPresent: Boolean(detail.executionId),
+          callId: detail.callId,
+          toolName: detail.functionName,
+          adapterName: activePlugin.name,
+          deliveryType: 'automatic',
+          success,
+        });
         
         if (success) {
           logger.debug('[AutomationService] Form submitted successfully via auto submit');

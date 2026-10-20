@@ -7,12 +7,12 @@ import type { AdapterConfig } from './types';
 export const CHATGPT_DEFAULT_CONFIG: AdapterConfig = {
   selectors: {
     // Core selectors for ChatGPT
-    chatInput: '#prompt-textarea, div[contenteditable="true"][role="textbox"]',
+    chatInput: '#mobile-composer-prompt, #prompt-textarea, div[contenteditable="true"][role="textbox"]',
     submitButton: 'button[data-testid="send-button"], button:has(svg[data-testid="send-icon"])',
     fileUploadButton: 'button[aria-label*="Attach"], input[type="file"] + button',
     fileInput: 'input[type="file"]',
     mainPanel: '.chat-main, .conversation-container, main',
-    dropZone: '#prompt-textarea, .composer-text-area, .input-area',
+    dropZone: '#mobile-composer-prompt, #prompt-textarea, .composer-text-area, .input-area',
     filePreview: '.file-preview, .attachment-item',
     buttonInsertionContainer: '.composer-buttons, .input-actions',
     fallbackInsertion: '.composer-parent, .input-container',

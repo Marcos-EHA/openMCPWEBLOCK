@@ -1,10 +1,13 @@
+import { executionActivity } from './executionActivity';
 import { contextBridge } from './context-bridge';
 import { useConnectionStore } from '../stores/connection.store';
 import { useToolStore } from '../stores/tool.store';
 import { eventBus } from '../events/event-bus';
 import type { ServerConfig, ConnectionStatus } from '../types/stores';
+import type { WorkspaceContextCaptureRequest, WorkspaceContextCaptureResponse } from '../types/messages';
 import { logMessage } from '../utils/helpers';
 import { pluginRegistry } from '../plugins';
+import { recordExecutionDiagnostic } from '@extension/shared/lib/execution-diagnostics';
 
 /**
  * McpClient – Enhanced wrapper around ContextBridge for communicating with the
@@ -182,6 +185,20 @@ class McpClient {
         }
       } catch (error) {
         logMessage(`[McpClient] Error processing connection status message: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+
+    // Listen for persistent execution updates from background
+    contextBridge.onMessage('mcp:execution-updated', message => {
+      try {
+        const execution = message.payload?.execution;
+        if (!execution) return;
+
+        executionActivity.observe(execution);
+        logMessage(`[McpClient] Execution update: ${execution.executionKey} -> ${execution.status}`);
+        eventBus.emit('tool:execution-updated', { execution });
+      } catch (error) {
+        logMessage(`[McpClient] Error processing execution update: ${error instanceof Error ? error.message : String(error)}`);
       }
     });
 
@@ -364,7 +381,19 @@ class McpClient {
   /**
    * Call a tool on the MCP server with enhanced error handling and validation
    */
-  async callTool(toolName: string, args: Record<string, unknown>): Promise<any> {
+  /**
+   * Fire-and-wait tool call.
+   *
+   * `options.callId` is the LOGICAL identity of this call. Pass it whenever the
+   * caller has a stable handle (a function block's callId, a history entry).
+   * When omitted we fall back to the tool-store execution id, which is minted
+   * once per `callTool` invocation and therefore survives bridge retries.
+   */
+  async callTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    options: { callId?: string; instanceId?: string; contentSignature?: string } = {},
+  ): Promise<any> {
     if (!this.isInitialized) {
       throw new Error('McpClient not initialized');
     }
@@ -387,15 +416,30 @@ class McpClient {
 
     // Generate execution ID for tracking
     const executionId = useToolStore.getState().startToolExecution(toolName, args);
+    executionActivity.track(executionId);
 
     try {
+      // `executionId` here is the content-side logical id minted by the tool
+      // store BEFORE the bridge is touched. It must be sent as `callId`.
+      //
+      // Without it the background fell back to `message.id`, which the bridge
+      // regenerates on every retry, so four transport attempts produced four
+      // real tool invocations. Identity has to outlive the transport.
       const result = await contextBridge.sendMessage(
         'background',
         'mcp:call-tool',
-        { toolName, args, adapterName }, // Pass adapter name to background
+        {
+          toolName,
+          args,
+          adapterName,
+          callId: options.callId ?? executionId,
+          instanceId: options.instanceId,
+          contentSignature: options.contentSignature,
+        },
         { timeout: 30_000 }
       );
 
+      executionActivity.forget(executionId);
       logMessage(`[McpClient] Tool call successful: ${toolName}`);
 
       // Update tool execution with success
@@ -416,6 +460,8 @@ class McpClient {
       return result;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
+      if (this.isConnectionError(errorMessage)) executionActivity.markUncertain(executionId);
+      else executionActivity.forget(executionId);
       logMessage(`[McpClient] Tool call failed: ${toolName} - ${errorMessage}`);
 
       // Update tool execution with error
@@ -438,9 +484,189 @@ class McpClient {
     }
   }
 
+  async sendWorkspaceContextCapture(
+    request: WorkspaceContextCaptureRequest,
+  ): Promise<WorkspaceContextCaptureResponse> {
+    if (!this.isInitialized) throw new Error('McpClient not initialized');
+    const connectionStore = useConnectionStore.getState();
+    if (connectionStore.status !== 'connected') {
+      throw new Error(`Not connected to MCP server. Current status: ${connectionStore.status}.`);
+    }
+    return contextBridge.sendMessage(
+      'background',
+      'mcp:workspace-context',
+      request,
+      { timeout: 30_000 },
+    );
+  }
+
   /**
    * Check if an error message indicates a connection problem
    */
+  async startExecution(toolName: string, args: Record<string, unknown>, options: { callId?: string; instanceId?: string; agentId?: string; platformId?: string; contentSignature?: string; force?: boolean } = {}): Promise<{ executionId: string; executionKey: string; status: string; coalesced?: boolean; blockedByUnknownOutcome?: boolean; unknownReason?: string }> {
+    if (!this.isInitialized) throw new Error('McpClient not initialized');
+    if (!toolName || typeof toolName !== 'string') throw new Error('Tool name is required and must be a string');
+    const connectionStore = useConnectionStore.getState();
+    if (connectionStore.status !== 'connected') throw new Error(`Not connected to MCP server. Current status: ${connectionStore.status}. Please check your connection.`);
+    const activePlugin = pluginRegistry.getActivePlugin();
+    const adapterName = activePlugin?.name || window.location.hostname || 'unknown';
+    const localExecutionId = useToolStore.getState().startToolExecution(toolName, args);
+    const callId = options.callId || localExecutionId;
+    recordExecutionDiagnostic('START_EXECUTION_CONTENT_SEND', {
+      callId,
+      instanceId: options.instanceId,
+      toolName,
+      executionIdPresent: false,
+      executionKeyPresent: false,
+      commandPresent: Object.prototype.hasOwnProperty.call(args, 'command'),
+      argumentKeys: Object.keys(args),
+    });
+    executionActivity.track(localExecutionId);
+    let response;
+    try {
+      response = await contextBridge.sendMessage('background', 'mcp:start-execution', { toolName, args, callId, instanceId: options.instanceId, agentId: options.agentId, platformId: options.platformId, contentSignature: options.contentSignature, adapterName, force: options.force === true }, { timeout: 10_000 });
+      if (typeof response?.executionId === 'string' && response.executionId) {
+        executionActivity.track(response.executionId);
+        executionActivity.observe(response);
+        if (response.blockedByUnknownOutcome) executionActivity.markUncertain(response.executionId);
+        executionActivity.forget(localExecutionId);
+      } else {
+        executionActivity.markUncertain(localExecutionId);
+      }
+    } catch (error) {
+      executionActivity.markUncertain(localExecutionId);
+      throw error;
+    }
+    recordExecutionDiagnostic('START_EXECUTION_CONTENT_RESPONSE', {
+      callId,
+      instanceId: options.instanceId,
+      toolName,
+      executionIdPresent: typeof response?.executionId === 'string' && response.executionId.length > 0,
+      ...(typeof response?.executionId === 'string' ? { executionId: response.executionId } : {}),
+      executionKeyPresent: typeof response?.executionKey === 'string' && response.executionKey.length > 0,
+      ...(typeof response?.executionKey === 'string' ? { executionKey: response.executionKey } : {}),
+    });
+    logMessage(`[McpClient] Persistent execution started: ${response.executionId} (addr ${response.executionKey})`);
+    return response;
+  }
+
+  /**
+   * Resolve an execution. Pass the `executionId` whenever you have it.
+   *
+   * An `executionKey` is an address: after a callId reuse or a service-worker
+   * restart it can resolve to a DIFFERENT execution, or to nothing at all.
+   */
+  async getExecution(
+    handle: string,
+    opts: { byAddress?: boolean; callId?: string; scopeKey?: string; instanceId?: string } = {},
+  ): Promise<any | null> {
+    recordExecutionDiagnostic('GET_EXECUTION_REQUEST', {
+      ...(handle ? { handle } : {}),
+      executionIdPresent: opts.byAddress !== true && Boolean(handle),
+      ...(opts.byAddress !== true && handle ? { executionId: handle } : {}),
+      executionKeyPresent: opts.byAddress === true && Boolean(handle),
+      ...(opts.byAddress === true && handle ? { executionKey: handle } : {}),
+      byAddress: opts.byAddress === true,
+      callId: opts.callId,
+      scopeKey: opts.scopeKey,
+      instanceId: opts.instanceId ?? opts.scopeKey,
+    });
+    if (!handle) {
+      recordExecutionDiagnostic('HANDLE_EMPTY', {
+        executionIdPresent: false,
+        executionKeyPresent: false,
+        byAddress: opts.byAddress === true,
+        callId: opts.callId,
+        scopeKey: opts.scopeKey,
+        instanceId: opts.instanceId ?? opts.scopeKey,
+      });
+    }
+    if (!this.isInitialized) throw new Error('McpClient not initialized');
+    if (!handle) throw new Error('An executionId or executionKey is required');
+    const response = await contextBridge.sendMessage(
+      'background',
+      'mcp:get-execution',
+      opts.byAddress
+        ? {
+            executionKey: handle,
+            callId: opts.callId,
+            instanceId: opts.instanceId ?? opts.scopeKey,
+            scopeKey: opts.scopeKey,
+          }
+        : {
+            executionId: handle,
+            callId: opts.callId,
+            instanceId: opts.instanceId ?? opts.scopeKey,
+            scopeKey: opts.scopeKey,
+          },
+      { timeout: 10_000 },
+    );
+    const execution = response?.execution ?? null;
+    if (execution) executionActivity.observe(execution);
+    recordExecutionDiagnostic('GET_EXECUTION_RESPONSE', {
+      executionIdPresent: typeof execution?.executionId === 'string' && execution.executionId.length > 0,
+      ...(typeof execution?.executionId === 'string' ? { executionId: execution.executionId } : {}),
+      executionKeyPresent: typeof execution?.executionKey === 'string' && execution.executionKey.length > 0,
+      ...(typeof execution?.executionKey === 'string' ? { executionKey: execution.executionKey } : {}),
+      callId: opts.callId,
+      instanceId: opts.instanceId ?? opts.scopeKey,
+      scopeKey: opts.scopeKey,
+      resultStatus: typeof execution?.status === 'string' ? execution.status : 'missing',
+      success: Boolean(execution),
+    });
+    return execution;
+  }
+
+  /** Full, untruncated result for executions whose payload exceeded 8 KB. */
+  async readFullResult(executionId: string): Promise<string | null> {
+    if (!this.isInitialized) throw new Error('McpClient not initialized');
+    if (!executionId) throw new Error('executionId is required');
+    const response = await contextBridge.sendMessage(
+      'background',
+      'mcp:read-full-result',
+      { executionId },
+      { timeout: 15_000 },
+    );
+    return response?.result ?? null;
+  }
+
+  /** Explicit human decision to accept an unknown outcome and unblock retries. */
+  async acknowledgeUnknown(executionId: string): Promise<any | null> {
+    if (!this.isInitialized) throw new Error('McpClient not initialized');
+    if (!executionId) throw new Error('executionId is required');
+    const response = await contextBridge.sendMessage(
+      'background',
+      'mcp:acknowledge-unknown',
+      { executionId },
+      { timeout: 10_000 },
+    );
+    return response?.execution ?? null;
+  }
+
+  async resumeExecution(executionKey: string): Promise<any | null> {
+    if (!this.isInitialized) throw new Error('McpClient not initialized');
+    if (!executionKey) throw new Error('Execution key is required');
+
+    const response = await contextBridge.sendMessage(
+      'background',
+      'mcp:resume-execution',
+      { executionKey },
+      { timeout: 10_000 },
+    );
+
+    const execution = response?.execution ?? null;
+    if (execution) {
+      if (execution.executionId) executionActivity.track(execution.executionId);
+      executionActivity.observe(execution);
+      logMessage(
+        `[McpClient] Execution resumed: ${execution.executionKey} -> ${execution.status}`,
+      );
+      eventBus.emit('tool:execution-updated', { execution });
+    }
+
+    return execution;
+  }
+
   private isConnectionError(errorMessage: string): boolean {
     const connectionErrorPatterns = [
       /connection refused/i,
@@ -453,7 +679,7 @@ class McpClient {
       /connection failed/i,
       /transport error/i,
       /fetch failed/i,
-      /chrome runtime error/i
+      /chrome runtime error/i,
     ];
 
     return connectionErrorPatterns.some(pattern => pattern.test(errorMessage));

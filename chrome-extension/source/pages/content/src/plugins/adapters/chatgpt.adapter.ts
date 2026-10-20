@@ -1,6 +1,8 @@
 import { BaseAdapterPlugin } from './base.adapter';
 import type { AdapterCapability, PluginContext } from '../plugin-types';
 import { createLogger } from '@extension/shared/lib/logger';
+import { fileInputAcceptsFile } from './fileInputCompatibility';
+import { CHATGPT_SUBMIT_BUTTON_SELECTORS, findChatGPTSubmitButton } from './chatgptSubmitButton';
 
 /**
  * ChatGPT Adapter for OpenAI ChatGPT (chatgpt.com)
@@ -13,6 +15,96 @@ import { createLogger } from '@extension/shared/lib/logger';
  */
 
 const logger = createLogger('ChatGPTAdapter');
+const CHATGPT_INLINE_CONTROL_GAP = 2;
+const CHATGPT_INLINE_INPUT_CLASS = 'mcp-chatgpt-inline-control-input';
+const CHATGPT_COMPOSER_INPUT_SELECTOR =
+  '#prompt-textarea, #mobile-composer-prompt, [contenteditable="true"][data-placeholder], .ProseMirror[contenteditable="true"]';
+const CHATGPT_PLUS_BUTTON_SELECTORS = [
+  'button[data-testid="composer-plus-btn"]',
+  'button[data-testid*="composer-plus"]',
+  'button[aria-label="Attach files" i]',
+  'button[aria-label="Add files" i]',
+  'button[aria-label="Add files and more" i]',
+  'button[aria-label="Añadir archivos y más" i]',
+  'button[title="Attach files" i]',
+  'button[title="Add files" i]',
+];
+const CHATGPT_ACTION_CONTAINER_SELECTORS = [
+  '[data-testid="composer-footer-actions"]',
+  '.composer-footer-actions',
+  '[data-testid="composer-trailing-actions"]',
+  '[data-testid="composer-leading-actions"]',
+  '[grid-area="leading"]',
+  '[grid-area="trailing"]',
+];
+function isVisibleElement(element: Element): boolean {
+  const style = window.getComputedStyle(element);
+  return style.display !== 'none' &&
+    style.visibility !== 'hidden' &&
+    element.getClientRects().length > 0;
+}
+
+function findChatGPTInsertionPoint(
+  doc: Document,
+): { container: Element; insertAfter: Element } | null {
+  const composerInput = Array.from(
+    doc.querySelectorAll<HTMLElement>(CHATGPT_COMPOSER_INPUT_SELECTOR),
+  ).find(isVisibleElement);
+  const composer = composerInput?.closest('form') ??
+    composerInput?.closest('[data-testid*="composer"]') ??
+    composerInput?.parentElement?.parentElement;
+  if (!composer) {
+    for (const selector of CHATGPT_PLUS_BUTTON_SELECTORS) {
+      const plusButton = Array.from(doc.querySelectorAll<HTMLButtonElement>(selector))
+        .find(isVisibleElement);
+      const container = plusButton?.parentElement;
+      const bounds = container?.getBoundingClientRect();
+      if (
+        plusButton &&
+        plusButton.closest('form') &&
+        container &&
+        bounds &&
+        bounds.width > 0 &&
+        bounds.height > 0
+      ) return { container, insertAfter: plusButton };
+    }
+    return null;
+  }
+
+  for (const selector of CHATGPT_PLUS_BUTTON_SELECTORS) {
+    const button: HTMLButtonElement | undefined = Array.from(composer.querySelectorAll<HTMLButtonElement>(selector))
+      .find(isVisibleElement);
+    if (button?.parentElement) return { container: button.parentElement, insertAfter: button };
+  }
+
+  for (const selector of CHATGPT_ACTION_CONTAINER_SELECTORS) {
+    const actionContainer = Array.from(composer.querySelectorAll<HTMLElement>(selector))
+      .find(container => isVisibleElement(container) &&
+        Array.from(container.querySelectorAll('button')).some(isVisibleElement));
+    if (!actionContainer) continue;
+
+    const buttons = Array.from(actionContainer.querySelectorAll('button')).filter(isVisibleElement);
+    const lastButton = buttons.at(-1);
+    if (lastButton) return { container: actionContainer, insertAfter: lastButton };
+  }
+
+  for (const selector of CHATGPT_SUBMIT_BUTTON_SELECTORS) {
+    const button: HTMLButtonElement | undefined = Array.from(composer.querySelectorAll<HTMLButtonElement>(selector))
+      .find(isVisibleElement);
+    if (button?.parentElement) {
+      return { container: button.parentElement, insertAfter: button };
+    }
+  }
+
+  const lastVisibleButton = Array.from(composer.querySelectorAll<HTMLButtonElement>('button'))
+    .filter(button => !button.closest('#mcp-popover-container') && isVisibleElement(button))
+    .at(-1);
+  if (lastVisibleButton?.parentElement) {
+    return { container: lastVisibleButton.parentElement, insertAfter: lastVisibleButton };
+  }
+
+  return null;
+}
 
 export class ChatGPTAdapter extends BaseAdapterPlugin {
   readonly name = 'ChatGPTAdapter';
@@ -29,12 +121,12 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   // Updated selectors based on current ChatGPT interface
   private readonly selectors = {
     // Primary chat input selector (ProseMirror contenteditable)
-    CHAT_INPUT: '#prompt-textarea, .ProseMirror[contenteditable="true"], div[contenteditable="true"][data-id*="prompt"]',
+    CHAT_INPUT: '#mobile-composer-prompt, #prompt-textarea, .ProseMirror[contenteditable="true"], div[contenteditable="true"][data-id*="prompt"]',
     // Submit button selectors (multiple fallbacks)
-    SUBMIT_BUTTON: 'button[data-testid="send-button"], button[aria-label*="Send"], button[data-testid="fruitjuice-send-button"], button:has(svg) + button:has(svg[viewBox="0 0 20 20"])',
+    SUBMIT_BUTTON: CHATGPT_SUBMIT_BUTTON_SELECTORS.join(', '),
     // File upload related selectors
     FILE_UPLOAD_BUTTON: '#upload-file-btn, button[aria-label*="Add photos"], button[data-testid="composer-action-file-upload"] button',
-    FILE_INPUT: 'input[type="file"][multiple]',
+    FILE_INPUT: 'input[type="file"]',
     // Main panel and container selectors
     MAIN_PANEL: 'main, .chat-container, [data-testid="conversation-turn-wrapper"]',
     // Drop zones for file attachment
@@ -54,8 +146,18 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   // State management integration
   private mcpPopoverContainer: HTMLElement | null = null;
   private mcpPopoverRoot: any = null; // Store React root to prevent multiple roots
+  private mcpPopoverPositionAnchor: {
+    element: HTMLElement;
+    value: string;
+    priority: string;
+  } | null = null;
+  private mcpComposerInputMarker: {
+    element: HTMLTextAreaElement;
+    hadClass: boolean;
+  } | null = null;
   private mutationObserver: MutationObserver | null = null;
   private popoverCheckInterval: NodeJS.Timeout | null = null;
+  private pageReadyCheckPending = false;
   
   // Setup state tracking
   private storeEventListenersSetup: boolean = false;
@@ -190,15 +292,10 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
     if (options?.targetElement) {
       targetElement = options.targetElement;
     } else {
-      // Try multiple selectors for better compatibility
       const selectors = this.selectors.CHAT_INPUT.split(', ');
-      for (const selector of selectors) {
-        targetElement = document.querySelector(selector.trim()) as HTMLElement;
-        if (targetElement) {
-          this.context.logger.debug(`Found chat input using selector: ${selector.trim()}`);
-          break;
-        }
-      }
+      targetElement = selectors
+        .flatMap(selector => Array.from(document.querySelectorAll<HTMLElement>(selector.trim())))
+        .find(isVisibleElement) ?? null;
     }
 
     if (!targetElement) {
@@ -208,40 +305,46 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
     }
 
     try {
-      // Store the original content
-      const originalContent = targetElement.textContent || '';
-
-      // Focus the input element
+      const isValueInput = targetElement instanceof HTMLTextAreaElement ||
+        targetElement instanceof HTMLInputElement;
+      const originalContent: string = isValueInput
+        ? targetElement.value ?? ''
+        : targetElement.textContent ?? '';
+      const newContent = originalContent ? `${originalContent}\n${text}` : text;
       targetElement.focus();
 
-      // For ProseMirror editor, we need to handle the content differently
-      // Remove placeholder if present
-      const placeholder = targetElement.querySelector('[data-placeholder]');
-      if (placeholder) {
-        placeholder.remove();
+      if (isValueInput) {
+        const valueSetter = Object.getOwnPropertyDescriptor(
+          Object.getPrototypeOf(targetElement),
+          'value',
+        )?.set;
+        if (!valueSetter) throw new Error('Chat input value setter is unavailable');
+        valueSetter.call(targetElement, newContent);
+        targetElement.dispatchEvent(new InputEvent('input', {
+          bubbles: true,
+          inputType: 'insertText',
+          data: text,
+        }));
+      } else {
+        const placeholder = targetElement.querySelector('[data-placeholder]');
+        if (placeholder) placeholder.remove();
+
+        targetElement.innerHTML = '';
+        const paragraph = document.createElement('p');
+        paragraph.textContent = newContent;
+        targetElement.appendChild(paragraph);
+
+        const range = document.createRange();
+        const selection = window.getSelection();
+        if (selection && paragraph.firstChild) {
+          range.setStartAfter(paragraph.lastChild || paragraph);
+          range.collapse(true);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        targetElement.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
       }
 
-      // Create a new paragraph element with the text
-      const newContent = originalContent ? originalContent + '\n' + text : text;
-      
-      // Clear existing content and insert new content
-      targetElement.innerHTML = '';
-      const paragraph = document.createElement('p');
-      paragraph.textContent = newContent;
-      targetElement.appendChild(paragraph);
-
-      // Position cursor at the end of the inserted text
-      const range = document.createRange();
-      const selection = window.getSelection();
-      if (selection && paragraph.firstChild) {
-        range.setStartAfter(paragraph.lastChild || paragraph);
-        range.collapse(true);
-        selection.removeAllRanges();
-        selection.addRange(range);
-      }
-
-      // Dispatch events to simulate user typing for better compatibility
-      targetElement.dispatchEvent(new Event('input', { bubbles: true }));
       targetElement.dispatchEvent(new Event('change', { bubbles: true }));
       targetElement.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
       targetElement.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
@@ -264,6 +367,59 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
     }
   }
 
+  async attachFiles(files: File[], options?: { inputElement?: HTMLInputElement }): Promise<boolean> {
+    if (files.length === 0 || files.some(file => !file || file.size === 0)) {
+      this.emitExecutionFailed('attachFiles', 'Invalid file list: at least one non-empty file is required');
+      return false;
+    }
+
+    if (!this.supportsFileUpload()) {
+      this.emitExecutionFailed('attachFiles', 'File upload not supported on current page');
+      return false;
+    }
+
+    const requestedInput = options?.inputElement;
+    const fileInput = requestedInput
+      ? files.every(file => fileInputAcceptsFile(requestedInput, file))
+        ? requestedInput
+        : null
+      : this.findFileInputForFiles(files);
+
+    if (!fileInput) {
+      const availableTypes = Array.from(
+        document.querySelectorAll<HTMLInputElement>(this.selectors.FILE_INPUT),
+      )
+        .map(input => input.accept || 'any file type')
+        .filter((type, index, types) => types.indexOf(type) === index);
+      const message = `ChatGPT does not expose one file input that accepts all prompt image pages. Available types: ${availableTypes.join('; ')}`;
+      this.context.logger.warn(message);
+      this.emitExecutionFailed('attachFiles', message);
+      return false;
+    }
+
+    try {
+      const dataTransfer = new DataTransfer();
+      files.forEach(file => dataTransfer.items.add(file));
+      fileInput.files = dataTransfer.files;
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const previewFound = await this.checkFilePreview();
+      this.emitExecutionCompleted('attachFiles', {
+        fileNames: files.map(file => file.name),
+        fileCount: files.length,
+      }, {
+        success: true,
+        previewFound,
+        method: 'file-input',
+      });
+      return true;
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      this.context.logger.error(`Error attaching prompt image pages to ChatGPT: ${errorMessage}`);
+      this.emitExecutionFailed('attachFiles', errorMessage);
+      return false;
+    }
+  }
+
   /**
    * Submit the current text in the ChatGPT chat input
    * Enhanced with multiple selector fallbacks and better error handling
@@ -271,53 +427,79 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   async submitForm(options?: { formElement?: HTMLFormElement }): Promise<boolean> {
     this.context.logger.debug('Attempting to submit ChatGPT chat input');
 
-    let submitButton: HTMLButtonElement | null = null;
-
-    // Try multiple selectors for better compatibility
-    const selectors = this.selectors.SUBMIT_BUTTON.split(', ');
-    for (const selector of selectors) {
-      submitButton = document.querySelector(selector.trim()) as HTMLButtonElement;
-      if (submitButton) {
-        this.context.logger.debug(`Found submit button using selector: ${selector.trim()}`);
-        break;
-      }
-    }
-
-    if (!submitButton) {
-      this.context.logger.error('Could not find ChatGPT submit button');
-      this.emitExecutionFailed('submitForm', 'Submit button not found');
-      return false;
-    }
-
     try {
-      // Check if the button is disabled
-      if (submitButton.disabled) {
-        this.context.logger.warn('ChatGPT submit button is disabled');
-        this.emitExecutionFailed('submitForm', 'Submit button is disabled');
+      const chatInput = Array.from(
+        document.querySelectorAll<HTMLElement>(this.selectors.CHAT_INPUT),
+      ).find(isVisibleElement);
+      if (!chatInput) {
+        this.context.logger.error('Could not find the visible ChatGPT composer');
+        this.emitExecutionFailed('submitForm', 'ChatGPT composer not found');
         return false;
       }
 
-      // Check if the button is visible and clickable
-      const rect = submitButton.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) {
-        this.context.logger.warn('ChatGPT submit button is not visible');
-        this.emitExecutionFailed('submitForm', 'Submit button is not visible');
+      const composer = options?.formElement ?? chatInput.closest('form') ?? document;
+      const composerText = () => 'value' in chatInput
+        ? String((chatInput as HTMLInputElement | HTMLTextAreaElement).value)
+        : chatInput.innerText || chatInput.textContent || '';
+      const beforeText = composerText().trim();
+      if (!beforeText) {
+        this.context.logger.warn('ChatGPT composer is empty; refusing to submit');
+        this.emitExecutionFailed('submitForm', 'ChatGPT composer is empty');
         return false;
       }
 
-      // Click the submit button to send the message
+      const waitUntil = async (
+        predicate: () => boolean,
+        timeoutMs: number,
+      ): Promise<boolean> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate()) return true;
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        return predicate();
+      };
+      const findEnabledSubmitButton = () => {
+        const button = findChatGPTSubmitButton(composer, isVisibleElement);
+        return button && !button.disabled && button.getAttribute('aria-disabled') !== 'true'
+          ? button
+          : null;
+      };
+      const buttonReady = await waitUntil(() => Boolean(findEnabledSubmitButton()), 5000);
+      const submitButton = findEnabledSubmitButton();
+      if (!buttonReady || !submitButton) {
+        this.context.logger.error('ChatGPT send button did not become available');
+        this.emitExecutionFailed('submitForm', 'ChatGPT send button unavailable');
+        return false;
+      }
+
       submitButton.click();
+      const submissionStarted = await waitUntil(() => {
+        const currentText = composerText().trim();
+        const stopButtonVisible = Array.from(composer.querySelectorAll<HTMLButtonElement>('button'))
+          .some(button => {
+            if (!isVisibleElement(button)) return false;
+            const label = `${button.getAttribute('aria-label') || ''} ${button.title}`.toLocaleLowerCase();
+            return label.includes('stop') || label.includes('detener');
+          });
+        return currentText.length === 0 || stopButtonVisible;
+      }, 3000);
+      if (!submissionStarted) {
+        this.context.logger.error('ChatGPT did not start submitting after the send button was clicked');
+        this.emitExecutionFailed('submitForm', 'ChatGPT submission was not confirmed');
+        return false;
+      }
 
-      // Emit success event to the new event system
       this.emitExecutionCompleted('submitForm', {
         formElement: options?.formElement?.tagName || 'unknown'
       }, {
         success: true,
         method: 'submitButton.click',
-        buttonSelector: selectors.find(s => document.querySelector(s.trim()) === submitButton)
+        buttonSelector: this.selectors.SUBMIT_BUTTON.split(', ')
+          .find(selector => composer.querySelector(selector) === submitButton),
       });
 
-      this.context.logger.debug('ChatGPT chat input submitted successfully');
+      this.context.logger.debug('ChatGPT chat input submission was confirmed');
       return true;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
@@ -347,12 +529,9 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
         return false;
       }
 
-      // Try to find file input element
-      let fileInput: HTMLInputElement | null = options?.inputElement || null;
-      
-      if (!fileInput) {
-        fileInput = document.querySelector(this.selectors.FILE_INPUT) as HTMLInputElement;
-      }
+      const fileInput = options?.inputElement
+        ? fileInputAcceptsFile(options.inputElement, file) ? options.inputElement : null
+        : this.findFileInputForFile(file);
 
       if (fileInput) {
         // Use the direct file input approach
@@ -363,12 +542,23 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
         // Trigger change event
         fileInput.dispatchEvent(new Event('change', { bubbles: true }));
       } else {
-        // Fallback to drag-drop simulation
-        const success = await this.simulateFileDrop(file);
-        if (!success) {
-          this.emitExecutionFailed('attachFile', 'Failed to simulate file drop');
+        const availableInputs = Array.from(
+          document.querySelectorAll<HTMLInputElement>(this.selectors.FILE_INPUT),
+        );
+        if (availableInputs.length === 0) {
+          const success = await this.simulateFileDrop(file);
+          if (success) return true;
+          this.emitExecutionFailed('attachFile', 'ChatGPT file input and drop-zone attachment are unavailable');
           return false;
         }
+
+        const availableTypes = availableInputs
+          .map(input => input.accept || 'any file type')
+          .filter((type, index, types) => types.indexOf(type) === index);
+        const message = `ChatGPT does not expose a file input that accepts ${file.type || file.name}. Available types: ${availableTypes.join('; ')}`;
+        this.context.logger.warn(message);
+        this.emitExecutionFailed('attachFile', message);
+        return false;
       }
 
       // Check for file preview to confirm success
@@ -490,6 +680,50 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
     return false;
   }
 
+  supportsFileAttachment(file: File): boolean {
+    return this.findFileInputForFile(file) !== null;
+  }
+
+  private findFileInputForFile(file: File): HTMLInputElement | null {
+    const inputs = Array.from(
+      document.querySelectorAll<HTMLInputElement>(this.selectors.FILE_INPUT),
+    );
+    const composer = Array.from(
+      document.querySelectorAll<HTMLElement>(CHATGPT_COMPOSER_INPUT_SELECTOR),
+    ).find(isVisibleElement)?.closest('form');
+    const composerInputs = composer
+      ? inputs.filter(input => composer.contains(input))
+      : [];
+    const candidates = [
+      ...composerInputs,
+      ...inputs.filter(input => !composerInputs.includes(input)),
+    ];
+
+    return candidates.find(input =>
+      !input.disabled && fileInputAcceptsFile(input, file),
+    ) ?? null;
+  }
+
+  private findFileInputForFiles(files: File[]): HTMLInputElement | null {
+    const inputs = Array.from(
+      document.querySelectorAll<HTMLInputElement>(this.selectors.FILE_INPUT),
+    );
+    const composer = Array.from(
+      document.querySelectorAll<HTMLElement>(CHATGPT_COMPOSER_INPUT_SELECTOR),
+    ).find(isVisibleElement)?.closest('form');
+    const composerInputs = composer
+      ? inputs.filter(input => composer.contains(input))
+      : [];
+    const candidates = [
+      ...composerInputs,
+      ...inputs.filter(input => !composerInputs.includes(input)),
+    ];
+
+    return candidates.find(input =>
+      !input.disabled && files.every(file => fileInputAcceptsFile(input, file)),
+    ) ?? null;
+  }
+
   // Private helper methods
 
   /**
@@ -572,6 +806,31 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
         font-weight: 500;
         line-height: 20px;
         white-space: nowrap;
+      }
+
+      #mcp-popover-container.mcp-chatgpt-inline-composer-control {
+        width: 36px;
+        height: 36px;
+      }
+
+      #mcp-popover-container.mcp-chatgpt-inline-composer-control .mcp-chatgpt-button-base {
+        width: 36px;
+        min-width: 36px;
+        height: 36px;
+        padding: 0;
+        margin: 0;
+      }
+
+      #mcp-popover-container.mcp-chatgpt-inline-composer-control .mcp-chatgpt-button-content {
+        gap: 0;
+      }
+
+      #mcp-popover-container.mcp-chatgpt-inline-composer-control .mcp-chatgpt-button-text {
+        display: none;
+      }
+
+      #mobile-composer-prompt.${CHATGPT_INLINE_INPUT_CLASS} {
+        padding-left: 36px !important;
       }
 
       /* Icon styling matching ChatGPT's icon system */
@@ -809,6 +1068,8 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   }
 
   private setupUIIntegration(): void {
+    if (this.pageReadyCheckPending) return;
+
     // Allow multiple calls for UI integration (for re-injection after page changes)
     // but log it for debugging
     if (this.uiIntegrationSetup) {
@@ -818,22 +1079,22 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
       this.uiIntegrationSetup = true;
     }
 
-    // Wait for page to be ready, then inject MCP popover
+    this.pageReadyCheckPending = true;
     this.waitForPageReady().then(() => {
       this.injectMCPPopoverWithRetry();
     }).catch((error) => {
       this.context.logger.warn('Failed to wait for page ready:', error);
-      // Don't retry if we can't find insertion point
+    }).finally(() => {
+      this.pageReadyCheckPending = false;
     });
 
-    // Set up periodic check to ensure popover stays injected
-    // this.setupPeriodicPopoverCheck();
+    this.setupPeriodicPopoverCheck();
   }
 
   private async waitForPageReady(): Promise<void> {
     return new Promise((resolve, reject) => {
       let attempts = 0;
-      const maxAttempts = 5; // Maximum 10 seconds (20 * 500ms)
+      const maxAttempts = 20;
       
       const checkReady = () => {
         attempts++;
@@ -901,6 +1162,11 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
       this.mutationObserver.disconnect();
       this.mutationObserver = null;
     }
+
+    if (this.popoverCheckInterval) {
+      clearInterval(this.popoverCheckInterval);
+      this.popoverCheckInterval = null;
+    }
   }
 
   private cleanupUIIntegration(): void {
@@ -944,6 +1210,19 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
       this.context.logger.error('Error during UI integration cleanup:', error);
     }
 
+    if (this.mcpPopoverPositionAnchor) {
+      const { element, value, priority } = this.mcpPopoverPositionAnchor;
+      if (value) element.style.setProperty('position', value, priority);
+      else element.style.removeProperty('position');
+      this.mcpPopoverPositionAnchor = null;
+    }
+
+    if (this.mcpComposerInputMarker) {
+      const { element, hadClass } = this.mcpComposerInputMarker;
+      if (!hadClass) element.classList.remove(CHATGPT_INLINE_INPUT_CLASS);
+      this.mcpComposerInputMarker = null;
+    }
+
     this.mcpPopoverContainer = null;
   }
 
@@ -966,47 +1245,17 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   }
 
   private findButtonInsertionPoint(): { container: Element; insertAfter: Element | null } | null {
-    this.context.logger.debug('Finding button insertion point for MCP popover next to plus button');
+    this.context.logger.debug('Finding an inline action-row insertion point for the MCP popover');
 
-    // Try to find the plus button first
-    const plusButton = document.querySelector('[data-testid="composer-plus-btn"]');
-    if (plusButton && plusButton.parentElement) {
-      this.context.logger.debug('Found plus button, inserting MCP button after it');
-      return { container: plusButton.parentElement, insertAfter: plusButton };
+    const insertionPoint = findChatGPTInsertionPoint(document);
+    if (insertionPoint) {
+      this.context.logger.debug('Found a visible ChatGPT composer action row for the MCP control');
+      return insertionPoint;
     }
 
-    // Try to find the leading area container
-    const leadingArea = document.querySelector('[grid-area="leading"]');
-    if (leadingArea) {
-      this.context.logger.debug('Found leading area, looking for plus button within it');
-      const plusButtonInLeading = leadingArea.querySelector('button');
-      if (plusButtonInLeading) {
-        return { container: leadingArea, insertAfter: plusButtonInLeading };
-      }
-      // If no button found in leading area, append to the end
-      return { container: leadingArea, insertAfter: null };
-    }
-
-    // Fallback to original trailing area selectors if leading area not found
-    const fallbackSelectors = [
-      '[data-testid="composer-footer-actions"]',
-      '.composer-footer-actions',
-      '.flex.items-center[data-testid*="composer"]',
-      '.relative.flex.w-full.items-end',
-      '[data-testid="composer-trailing-actions"]'
-    ];
-
-    for (const selector of fallbackSelectors) {
-      const container = document.querySelector(selector);
-      if (container) {
-        this.context.logger.debug(`Found fallback insertion point: ${selector}`);
-        const buttons = container.querySelectorAll('button');
-        const lastButton = buttons.length > 0 ? buttons[buttons.length - 1] : null;
-        return { container, insertAfter: lastButton };
-      }
-    }
-
-    this.context.logger.debug('Could not find suitable insertion point for MCP popover');
+    this.context.logger.warn(
+      'Could not find a visible ChatGPT composer action row; keeping the MCP control out of the input layout.',
+    );
     return null;
   }
 
@@ -1023,14 +1272,47 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
       // Create container for the popover
       const reactContainer = document.createElement('div');
       reactContainer.id = 'mcp-popover-container';
-      reactContainer.style.display = 'inline-block';
+      reactContainer.style.display = 'inline-flex';
+      reactContainer.style.flex = '0 0 auto';
+      reactContainer.style.alignItems = 'center';
       
-      // Adjust margin based on container type
       const { container, insertAfter } = insertionPoint;
-      if (container.matches('[grid-area="leading"]') || container.closest('[grid-area="leading"]')) {
-        reactContainer.style.margin = '0 0 0 8px'; // More space from plus button
+      const isPlusButton = insertAfter instanceof HTMLElement &&
+        CHATGPT_PLUS_BUTTON_SELECTORS.some(selector => insertAfter.matches(selector));
+      reactContainer.classList.add('mcp-chatgpt-inline-composer-control');
+      if (isPlusButton && container instanceof HTMLElement &&
+          window.getComputedStyle(container).display !== 'contents' &&
+          container.getBoundingClientRect().width > 0 &&
+          container.getBoundingClientRect().height > 0) {
+        if (window.getComputedStyle(container).position === 'static') {
+          this.mcpPopoverPositionAnchor = {
+            element: container,
+            value: container.style.getPropertyValue('position'),
+            priority: container.style.getPropertyPriority('position'),
+          };
+          container.style.setProperty('position', 'relative');
+        }
+
+        const buttonBounds = insertAfter.getBoundingClientRect();
+        const containerBounds = container.getBoundingClientRect();
+        reactContainer.style.position = 'absolute';
+        reactContainer.style.left = `${buttonBounds.right - containerBounds.left + CHATGPT_INLINE_CONTROL_GAP}px`;
+        reactContainer.style.top = '50%';
+        reactContainer.style.transform = 'translateY(-50%)';
+        reactContainer.style.margin = '0';
+        reactContainer.style.zIndex = '1';
+
+        const composerInput = container.closest('form')
+          ?.querySelector<HTMLTextAreaElement>('#mobile-composer-prompt');
+        if (composerInput) {
+          this.mcpComposerInputMarker = {
+            element: composerInput,
+            hadClass: composerInput.classList.contains(CHATGPT_INLINE_INPUT_CLASS),
+          };
+          composerInput.classList.add(CHATGPT_INLINE_INPUT_CLASS);
+        }
       } else {
-        reactContainer.style.margin = '0 4px'; // Default spacing
+        reactContainer.style.margin = '0 4px';
       }
 
       // Insert at appropriate location

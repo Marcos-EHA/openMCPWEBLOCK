@@ -15,6 +15,10 @@ import { useUIStore } from './stores/ui.store';
 import { useConfigStore } from './stores/config.store';
 import { useAdapterStore } from './stores/adapter.store';
 import { initializeLogger } from '@extension/shared/lib/logger';
+import {
+  EXECUTION_DIAGNOSTIC_BUILD_MARKER,
+  recordExecutionDiagnostic,
+} from '@extension/shared/lib/execution-diagnostics';
 
 // Import the new initialization system
 import { applicationInit, applicationCleanup, initializationUtils } from './core/main-initializer';
@@ -33,11 +37,17 @@ import {
 
 // Import the automation service
 import { initializeAllServices, cleanupAllServices } from './services';
+import { startPageConversationCapture, stopPageConversationCapture } from './services/pageConversationCapture';
 import { createLogger } from '@extension/shared/lib/logger';
 
 // Add this as a global recovery mechanism for the sidebar
 
 const logger = createLogger('content_script');
+recordExecutionDiagnostic('RUNTIME_IDENTITY', {
+  success: true,
+  runtimeUrl: chrome.runtime.getURL('content/index.iife.js'),
+  buildMarker: EXECUTION_DIAGNOSTIC_BUILD_MARKER,
+});
 
 function setupSidebarRecovery(): void {
   // Watch for the case where push mode is enabled but sidebar isn't visible
@@ -49,6 +59,22 @@ function setupSidebarRecovery(): void {
 
       // Get HTML element to check for push-mode-enabled class
       const htmlElement = document.documentElement;
+      const persistedState = JSON.parse(
+        localStorage.getItem('mcp-super-assistant-ui-store') || '{}',
+      ).state;
+      const sidebarVisibility = persistedState?.sidebar?.isVisible;
+      if (sidebarVisibility === false) {
+        const shadowHost = sidebarManager.getShadowHost();
+        if (shadowHost) {
+          shadowHost.style.display = 'none';
+          shadowHost.style.opacity = '0';
+          shadowHost.classList.remove('initialized', 'showing');
+        }
+        if (htmlElement.classList.contains('push-mode-enabled')) {
+          sidebarManager.setPushContentMode(false);
+        }
+        return;
+      }
 
       // Check if push mode is enabled but host is invisible or missing
       if (htmlElement.classList.contains('push-mode-enabled')) {
@@ -78,8 +104,11 @@ function setupSidebarRecovery(): void {
           // If shadow host doesn't exist but push mode is enabled,
           // try to re-initialize the sidebar
           logMessage('[SidebarRecovery] Push mode enabled but shadow host missing, re-initializing sidebar');
-          sidebarManager.initialize().then(() => {
-            sidebarManager.show();
+          void sidebarManager.initialize().then(() => sidebarManager.show()).catch((error: unknown) => {
+            logger.error(
+              '[SidebarRecovery] Could not restore the user-requested sidebar:',
+              error instanceof Error ? error.message : String(error),
+            );
           });
         }
       }
@@ -329,6 +358,7 @@ function collectDemographicData(): { [key: string]: any } {
 
     // Initialize automation service and other services
     await initializeAllServices();
+    startPageConversationCapture();
 
     logMessage('Application initialized successfully with Session 10 architecture');
 
@@ -643,6 +673,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // Handle page unload to clean up resources (Session 10)
 window.addEventListener('beforeunload', async () => {
   logMessage('Page unloading - starting comprehensive cleanup...');
+  stopPageConversationCapture();
   
   try {
     // Cleanup all services first

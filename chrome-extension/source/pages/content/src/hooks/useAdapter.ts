@@ -69,6 +69,26 @@ export function useCurrentAdapter() {
     }
   }, [plugin, emit]);
 
+  const attachFiles = useCallback(async (files: File[]): Promise<boolean> => {
+    if (!plugin?.attachFiles) {
+      logger.warn('[useCurrentAdapter] Active plugin does not support attaching multiple files');
+      return false;
+    }
+    if (!plugin.capabilities.includes('file-attachment')) {
+      logger.warn('[useCurrentAdapter] Active plugin does not support file attachment');
+      return false;
+    }
+
+    try {
+      emit('tool:execution-started', { toolName: 'attachFiles', callId: `adapter-${Date.now()}` });
+      return await plugin.attachFiles(files);
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      emit('tool:execution-failed', { toolName: 'attachFiles', error: errorMessage, callId: `adapter-${Date.now()}` });
+      return false;
+    }
+  }, [plugin, emit]);
+
   const hasCapability = useCallback((capability: AdapterCapability): boolean => {
     return currentCapabilities.includes(capability);
   }, [currentCapabilities]);
@@ -82,6 +102,7 @@ export function useCurrentAdapter() {
     insertText,
     submitForm,
     attachFile,
+    attachFiles,
     hasCapability,
     isReady: !!plugin && status === 'active' && !error
   };

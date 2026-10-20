@@ -25,11 +25,49 @@ import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import {
   CallToolRequestSchema,
+  type CallToolResult,
   ListToolsRequestSchema,
   isInitializeRequest,
 } from '@modelcontextprotocol/sdk/types.js'
 import { URL } from 'url'
 import { getOpenWeblockCoreTools } from './ToolAdapter.js'
+import { getSentinelMCPTools } from './SentinelMCPTools.js'
+import { MCP_PORT } from './mcpPort.js'
+import { sharedActivityJournal } from '../observability/SharedActivityJournal.js'
+import { initializeSharedActivitySources } from '../observability/SharedActivitySources.js'
+import { workspaceContextJournal, getWorkspaceContextMCPTools } from '../webRelay/WorkspaceContextJournal.js'
+
+const EXECUTION_DIAGNOSTICS_ENABLED = true
+const EXECUTION_DIAGNOSTIC_COLLECTOR = 'http://127.0.0.1:3011/v1/execution-diagnostic'
+let nextDiagnosticDispatchId = 0
+
+function recordToolDispatchDiagnostic(
+  event: string,
+  fields: {
+    dispatcherId: string
+    toolName: string
+    commandPresent: boolean
+    argumentKeys: string[]
+  },
+): void {
+  if (!EXECUTION_DIAGNOSTICS_ENABLED) return
+
+  const payload = {
+    timestamp: new Date().toISOString(),
+    event,
+    ...fields,
+    executionIdPresent: false,
+    executionKeyPresent: false,
+  }
+  void fetch(EXECUTION_DIAGNOSTIC_COLLECTOR, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+    body: JSON.stringify(payload),
+    credentials: 'omit',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(1500),
+  }).catch(() => undefined)
+}
 
 // ─── Types ──────────────────────────────────────────────────────────
 
@@ -42,7 +80,9 @@ export interface ToolDefinition {
   name: string
   description: string
   inputSchema: Record<string, unknown>  // JSON Schema format
-  execute: (args: Record<string, unknown>) => Promise<string>
+  execute: (args: Record<string, unknown>) => Promise<
+    string | Pick<CallToolResult, 'content' | 'isError'>
+  >
 }
 
 interface RelayMessage {
@@ -70,10 +110,14 @@ export class MCPSSEServer {
   private responseResolvers: Array<(msg: RelayMessage) => void> = []
 
   constructor(options?: MCPSSEServerOptions) {
-    this.port = options?.port ?? 3006
+    this.port = options?.port ?? MCP_PORT
     this.hostname = options?.hostname ?? '127.0.0.1'
     // Pre-register openweblock core tools so server is immediately operational
-    this.registerTools(getOpenWeblockCoreTools() as unknown as ToolDefinition[])
+    this.registerTools([
+      ...getOpenWeblockCoreTools() as unknown as ToolDefinition[],
+      ...getSentinelMCPTools(),
+      ...getWorkspaceContextMCPTools() as ToolDefinition[],
+    ])
   }
 
   /**
@@ -180,6 +224,16 @@ export class MCPSSEServer {
     // Handle tools/call
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { name, arguments: args } = request.params
+      const argumentKeys = args && typeof args === 'object' && !Array.isArray(args)
+        ? Object.keys(args)
+        : []
+      const diagnosticFields = {
+        dispatcherId: `mcp-dispatch-${++nextDiagnosticDispatchId}`,
+        toolName: name,
+        commandPresent: Object.prototype.hasOwnProperty.call(args || {}, 'command'),
+        argumentKeys,
+      }
+      recordToolDispatchDiagnostic('MCP_TOOL_DISPATCHER_INPUT', diagnosticFields)
       const tool = this.tools.find(t => t.name === name)
       if (!tool) {
         return {
@@ -187,17 +241,123 @@ export class MCPSSEServer {
           isError: true,
         }
       }
-      try {
-        const result = await tool.execute(args || {})
-        return {
-          content: [{ type: 'text', text: result }],
-        }
-      } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: `Error: ${err?.message ?? String(err)}` }],
-          isError: true,
+      const startedAt = Date.now()
+      const isActivityQuery = name === 'openmcp_read_activity' || name === 'openmcp_watch_activity'
+      const isWorkspaceContextQuery = name.startsWith('workspace_context_') || name === 'workspace_task_trace'
+      const shouldRecordContext = !isActivityQuery && !isWorkspaceContextQuery
+      const contextCallId = randomUUID()
+      const contextGeneration = workspaceContextJournal.getGeneration()
+      if (shouldRecordContext) {
+        try {
+          workspaceContextJournal.record({
+            type: 'tool-call',
+            source: 'mcp',
+            role: 'tool',
+            callId: contextCallId,
+            toolName: name,
+            arguments: args || {},
+          }, contextGeneration)
+        } catch (error) {
+          return {
+            content: [{
+              type: 'text',
+              text: `Tool was not executed because its call could not be saved to the enabled Workspace context journal: ${String(error)}`,
+            }],
+            isError: true,
+          }
         }
       }
+      let result: string | Pick<CallToolResult, 'content' | 'isError'>
+      try {
+        recordToolDispatchDiagnostic('MCP_TOOL_ADAPTER_ENTRY', diagnosticFields)
+        if (!isActivityQuery) {
+          sharedActivityJournal.append({
+            source: 'mcp',
+            event: 'mcp:tool-dispatch',
+            details: {
+              dispatcherId: diagnosticFields.dispatcherId,
+              toolName: diagnosticFields.toolName,
+              argumentKeys: diagnosticFields.argumentKeys.join(',').slice(0, 200),
+            },
+          })
+        }
+        result = await tool.execute(args || {})
+        if (!isActivityQuery) {
+          sharedActivityJournal.append({
+            source: 'mcp',
+            event: 'mcp:tool-complete',
+            details: {
+              dispatcherId: diagnosticFields.dispatcherId,
+              toolName: diagnosticFields.toolName,
+              durationMs: Date.now() - startedAt,
+              success: typeof result === 'string' || result.isError !== true,
+              resultType: typeof result === 'string' ? 'text' : 'structured',
+            },
+          })
+        }
+      } catch (err: any) {
+        if (!isActivityQuery) {
+          sharedActivityJournal.append({
+            source: 'mcp',
+            event: 'mcp:tool-error',
+            details: {
+              dispatcherId: diagnosticFields.dispatcherId,
+              toolName: diagnosticFields.toolName,
+              durationMs: Date.now() - startedAt,
+              errorName: err instanceof Error ? err.name : 'UnknownError',
+            },
+          })
+        }
+        if (shouldRecordContext) {
+          try {
+            workspaceContextJournal.record({
+              type: 'tool-error',
+              source: 'mcp',
+              role: 'tool',
+              callId: contextCallId,
+              toolName: name,
+              arguments: args || {},
+              text: err?.message ?? String(err),
+              success: false,
+              durationMs: Date.now() - startedAt,
+            }, contextGeneration)
+          } catch (journalError) {
+            return {
+              content: [{
+                type: 'text',
+                text: `Tool failed (${err?.message ?? String(err)}); its failure could not be saved to the Workspace context journal (${String(journalError)}).`,
+              }],
+              isError: true,
+            }
+          }
+        }
+        return { content: [{ type: 'text', text: `Error: ${err?.message ?? String(err)}` }], isError: true }
+      }
+      if (shouldRecordContext) {
+        try {
+          workspaceContextJournal.record({
+            type: 'tool-result',
+            source: 'mcp',
+            role: 'tool',
+            callId: contextCallId,
+            toolName: name,
+            result,
+            success: typeof result === 'string' || result.isError !== true,
+            durationMs: Date.now() - startedAt,
+          }, contextGeneration)
+        } catch (error) {
+          const resultText = typeof result === 'string' ? result : JSON.stringify(result)
+          return {
+            content: [{
+              type: 'text',
+              text: `Tool execution completed, but its result could not be saved to the enabled Workspace context journal. The operation may have taken effect. Result: ${resultText}`,
+            }],
+            isError: true,
+          }
+        }
+      }
+      if (typeof result !== 'string') return result
+      return { content: [{ type: 'text', text: result }] }
     })
 
     return server
@@ -207,6 +367,7 @@ export class MCPSSEServer {
 
   async start(): Promise<void> {
     if (this.isRunning) return
+    await initializeSharedActivitySources()
 
     return new Promise((resolve, reject) => {
       this.httpServer = createServer((req, res) => {
@@ -337,6 +498,73 @@ export class MCPSSEServer {
     if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/healthz')) {
       res.writeHead(200, { 'Content-Type': 'text/plain' })
       res.end('ok')
+      return
+    }
+
+    if (url.pathname.startsWith('/relay/')) {
+      const remoteAddress = req.socket.remoteAddress
+      const isLoopback = remoteAddress === '127.0.0.1' ||
+        remoteAddress === '::1' ||
+        remoteAddress === '::ffff:127.0.0.1'
+      if (!isLoopback || req.headers.origin) {
+        res.writeHead(403)
+        res.end('Forbidden')
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/relay/status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ available: true }))
+        return
+      }
+
+      if (req.method === 'POST' && url.pathname === '/relay/prompt') {
+        try {
+          const chunks: Buffer[] = []
+          for await (const chunk of req) {
+            chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+          }
+          const input = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as {
+            text?: unknown
+            platform?: unknown
+          }
+          if (typeof input.text !== 'string' || input.text.trim().length === 0) {
+            res.writeHead(400, { 'Content-Type': 'text/plain' })
+            res.end('A non-empty text field is required')
+            return
+          }
+          this.sendPrompt(
+            input.text,
+            typeof input.platform === 'string' ? input.platform : undefined,
+          )
+          res.writeHead(202, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ queued: true }))
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          res.writeHead(400, { 'Content-Type': 'text/plain' })
+          res.end(`Invalid relay prompt: ${message}`)
+        }
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/relay/response') {
+        const requestedTimeout = Number(url.searchParams.get('timeoutMs'))
+        const timeoutMs = Number.isFinite(requestedTimeout)
+          ? Math.min(Math.max(Math.trunc(requestedTimeout), 1), 120_000)
+          : 90_000
+        const response = await this.waitForResponse(timeoutMs)
+        if (!response) {
+          res.writeHead(204)
+          res.end()
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(response))
+        return
+      }
+
+      res.writeHead(404)
+      res.end('Not Found')
       return
     }
 

@@ -1,14 +1,17 @@
 /**
  * Standalone launcher for openMCPWEBLOCK MCP Server.
  * Exposes openweblock core tools (Read, Write, Edit, Bash, etc.) and
- * SuperAssistant/ChatGPT aliases over StreamableHTTP and SSE on port 3006.
+ * SuperAssistant/ChatGPT aliases over StreamableHTTP and SSE on MCP_PORT (3006 by default).
  */
 import { MCPSSEServer } from "../src/services/mcpServer/MCPSSEServer.js";
+import { MCP_PORT } from "../src/services/mcpServer/mcpPort.js";
+import { enableConfigs } from "../src/utils/config.js";
 
-const port = Number(process.env.MCP_PORT || 3006);
-const server = new MCPSSEServer({ port });
+const port = MCP_PORT;
 
 async function main() {
+  enableConfigs();
+  const server = new MCPSSEServer({ port: MCP_PORT });
   await server.start();
   console.log("====================================================");
   console.log("  openMCPWEBLOCK MCP Server Active");

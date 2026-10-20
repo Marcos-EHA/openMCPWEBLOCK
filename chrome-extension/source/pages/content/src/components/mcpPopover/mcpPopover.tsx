@@ -1,11 +1,17 @@
 import type React from 'react';
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { useCurrentAdapter, useUserPreferences, useMCPState } from '../../hooks';
 import PopoverPortal from './PopoverPortal';
+import { useHoldAction } from './useHoldAction';
+import { executionActivity } from '../../core/executionActivity';
 import { instructionsState } from '../sidebar/Instructions/InstructionManager';
+import { selectActiveInstructionPrompt } from '../sidebar/Instructions/selectPrompt';
+import type { InstructionPromptSource } from '../sidebar/Instructions/selectPrompt';
 import { AutomationService } from '../../services/automation.service';
+import { createPromptImageFiles } from './promptImage';
 import { createLogger } from '@extension/shared/lib/logger';
+import type { UserPreferences } from '../../types/stores';
 
 
 const logger = createLogger('mcpPopover');
@@ -36,6 +42,15 @@ const useThemeDetector = () => {
 
 // CSS for the component using the provided color scheme
 const styles = `
+.mcp-hold-control { position: relative; touch-action: manipulation; }
+.mcp-hold-control[data-execution-state="running"] { background-color: #165da8 !important; color: #fff !important; }
+.mcp-hold-control[data-execution-state="uncertain"] { background-color: #875600 !important; color: #fff !important; }
+.mcp-activity-dot { position: absolute; right: -2px; top: -2px; width: 8px; height: 8px; border-radius: 50%; background: #69bdff; border: 1px solid #fff; pointer-events: none; }
+.mcp-hold-control[data-execution-state="uncertain"] .mcp-activity-dot { background: #ffc857; }
+.mcp-hold-control[data-auto-paused="true"] { outline: 2px solid #d14343; outline-offset: 2px; }
+.mcp-hold-ring { position: absolute; inset: -4px; width: calc(100% + 8px); height: calc(100% + 8px); pointer-events: none; overflow: visible; }
+.mcp-hold-status { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
 .mcp-popover-container {
   position: relative;
   display: inline-block;
@@ -627,7 +642,7 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
   const isDarkMode = useThemeDetector();
 
   // Use Zustand hooks for adapter and user preferences
-  const { plugin: activePlugin, insertText, attachFile, isReady: isAdapterActive } = useCurrentAdapter();
+  const { plugin: activePlugin, insertText, attachFile, attachFiles, isReady: isAdapterActive } = useCurrentAdapter();
   const { preferences, updatePreferences } = useUserPreferences();
   
   // Use MCP state hook to get persistent MCP toggle state
@@ -641,11 +656,12 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
       pluginName: activePlugin?.name,
       hasInsertText: !!insertText,
       hasAttachFile: !!attachFile,
+      hasAttachFiles: !!attachFiles,
       capabilities: activePlugin?.capabilities,
       adapterName,
       hasAdapterButtonConfig: !!adapterButtonConfig
     });
-  }, [isAdapterActive, activePlugin, insertText, attachFile, adapterName, adapterButtonConfig]);
+  }, [isAdapterActive, activePlugin, insertText, attachFile, attachFiles, adapterName, adapterButtonConfig]);
 
   // Debug: Log instructions state for debugging
   useEffect(() => {
@@ -694,9 +710,12 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
   });
   // Instructions come directly from the global state (managed by Instructions panel in sidebar)
   const [instructions, setInstructions] = useState(instructionsState.instructions || '');
+  const [claudeInstructions, setClaudeInstructions] = useState(instructionsState.instructionsClaude);
   const [copyStatus, setCopyStatus] = useState<'Copy' | 'Copied!' | 'Error'>('Copy');
   const [insertStatus, setInsertStatus] = useState<'Insert' | 'Inserted!' | 'No Adapter' | 'No Content' | 'Failed'>('Insert');
-  const [attachStatus, setAttachStatus] = useState<'Attach' | 'Attached!' | 'No File' |'Not Supported'| 'Error'>('Attach');
+  const [attachStatus, setAttachStatus] = useState<'Attach' | 'Attached!' | 'No File' | 'Not Supported' | 'Unsupported' | 'Error'>('Attach');
+  const [agentDynamicInstructions, setAgentDynamicInstructions] = useState(instructionsState.instructionsDynamic);
+  const [promptVariant, setPromptVariant] = useState<UserPreferences['promptVariant']>(instructionsState.promptVariant);
   const [isPopoverOpen, setIsPopoverOpen] = useState(false);
   const [isHoverOverlayVisible, setIsHoverOverlayVisible] = useState(false);
   const [hoverOverlayPosition, setHoverOverlayPosition] = useState({ x: 0, y: 0 });
@@ -732,17 +751,60 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
   useEffect(() => {
     // Initial sync
     setInstructions(instructionsState.instructions || '');
+    setClaudeInstructions(instructionsState.instructionsClaude);
+    setAgentDynamicInstructions(instructionsState.instructionsDynamic);
+    setPromptVariant(instructionsState.promptVariant);
     
     // Subscribe to changes in the global instructions state
     const unsubscribe = instructionsState.subscribe(newInstructions => {
       setInstructions(newInstructions);
     });
+    const unsubscribeDynamic = instructionsState.subscribeDynamic(setAgentDynamicInstructions);
+    const unsubscribeClaude = instructionsState.subscribeClaude(setClaudeInstructions);
+    const unsubscribePromptVariant = instructionsState.subscribePromptVariant(setPromptVariant);
 
     // Clean up subscription on unmount
     return () => {
       unsubscribe();
+      unsubscribeDynamic();
+      unsubscribeClaude();
+      unsubscribePromptVariant();
     };
   }, []);
+
+  useEffect(() => {
+    instructionsState.setPromptVariant(preferences.promptVariant ?? 'original');
+  }, [preferences.promptVariant]);
+
+  const promptSources = {
+    original: instructionsState.originalInstructions,
+    jsonl: instructions,
+    claude: claudeInstructions,
+    custom: preferences.customPrompt ?? '',
+    agentDynamic: agentDynamicInstructions,
+  };
+  const promptSourceVariant: InstructionPromptSource = preferences.promptImageSourceVariant ?? 'original';
+  const selectedInstructions = selectActiveInstructionPrompt(
+    promptVariant,
+    promptSources,
+    promptSourceVariant,
+    preferences.agentPromptEnabled ?? false,
+  );
+
+  const handlePromptVariantChange = (value: string) => {
+    if (value !== 'original' && value !== 'jsonl' && value !== 'claude' && value !== 'custom' && value !== 'guest-image') return;
+    instructionsState.setPromptVariant(value);
+    if (value === 'original' || value === 'jsonl' || value === 'claude' || value === 'custom') {
+      updatePreferences({ promptVariant: value, promptImageSourceVariant: value });
+    } else {
+      updatePreferences({ promptVariant: value });
+    }
+  };
+
+  const handlePromptImageSourceChange = (value: string) => {
+    if (value !== 'original' && value !== 'jsonl' && value !== 'claude' && value !== 'custom' && value !== 'agent-dynamic') return;
+    updatePreferences({ promptImageSourceVariant: value });
+  };
 
   // Initialize and sync popover state with persistent MCP state from store
   useEffect(() => {
@@ -838,6 +900,7 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
   };
 
   const handleAutoExecute = (checked: boolean) => {
+    if (!checked) document.dispatchEvent(new Event('mcp:auto-execution-paused'));
     logger.debug(`Auto Execute toggle changed to: ${checked}`);
     
     // Update user preferences store
@@ -854,7 +917,7 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
   // Action buttons
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(instructions);
+      await navigator.clipboard.writeText(selectedInstructions);
       setCopyStatus('Copied!');
       setTimeout(() => setCopyStatus('Copy'), 1200);
     } catch {
@@ -865,7 +928,7 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
 
 
   const handleInsert = async () => {
-    if (!instructions.trim()) {
+    if (!selectedInstructions.trim()) {
       setInsertStatus('No Content');
       setTimeout(() => setInsertStatus('Insert'), 1200);
       return;
@@ -890,7 +953,7 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
     if (isAdapterActive && activePlugin && insertText) {
       try {
         logger.debug(`Attempting to insert text using ${activePlugin.name} adapter`);
-        const success = await insertText(instructions);
+        const success = await insertText(selectedInstructions);
         if (success) {
           setInsertStatus('Inserted!');
           logger.debug(`Text inserted successfully using ${activePlugin.name} adapter`);
@@ -947,18 +1010,18 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
   };
 
   const handleAttach = async () => {
-    // Add more detailed debugging
     logger.debug(`handleAttach called - isAdapterActive: ${isAdapterActive}, activePlugin: ${!!activePlugin}, attachFile: ${!!attachFile}`);
     if (activePlugin) {
-      logger.debug(`Active plugin details for attach:`, {
+      logger.debug('Active plugin details for attach:', {
         name: activePlugin.name,
         capabilities: activePlugin.capabilities,
         hasAttachFile: !!activePlugin.attachFile,
+        hasAttachFiles: !!activePlugin.attachFiles,
         supportsFileAttachment: activePlugin.capabilities.includes('file-attachment')
       });
     }
 
-    if (!instructions.trim()) {
+    if (!selectedInstructions.trim()) {
       setAttachStatus('No File');
       setTimeout(() => setAttachStatus('Attach'), 1200);
       return;
@@ -972,40 +1035,53 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
 
     if (isAdapterActive && activePlugin && attachFile) {
       if (!activePlugin.capabilities.includes('file-attachment')) {
-      setAttachStatus('Not Supported');
-      logger.warn(`File attachment not supported by ${activePlugin.name} adapter`);
-      return;
+        setAttachStatus('Not Supported');
+        logger.warn(`File attachment not supported by ${activePlugin.name} adapter`);
+        setTimeout(() => setAttachStatus('Attach'), 1200);
+        return;
       }
 
-      const isPerplexity = activePlugin.name === 'Perplexity';
-      const isGemini = activePlugin.name === 'Gemini';
-      let fileType = isPerplexity || isGemini ? 'text/plain' : 'text/markdown';
-      const fileExtension = fileType === 'text/plain' ? '.txt' : '.md';
-      const fileName = `mcp_superassistant_instructions${fileExtension}`;
-      const file = new File([instructions], fileName, { type: fileType });
       try {
-      logger.debug(`Attempting to attach file using ${activePlugin.name} adapter`);
-      const success = await attachFile(file);
-      if (success) {
-        setAttachStatus('Attached!');
-        logger.debug(`File attached successfully using ${activePlugin.name} adapter`);
-      } else {
-        setAttachStatus('Error');
-        logger.warn(`File attachment failed using ${activePlugin.name} adapter`);
-      }
+        const files = promptVariant === 'guest-image'
+          ? await createPromptImageFiles(selectedInstructions)
+          : [new File([selectedInstructions], 'superassistant-instructions.txt', { type: 'text/plain' })];
+        const supportsFileAttachment = activePlugin.supportsFileAttachment;
+        if (supportsFileAttachment && files.some(file => !supportsFileAttachment.call(activePlugin, file))) {
+          setAttachStatus('Unsupported');
+          logger.warn(`The current ${activePlugin.name} file picker does not accept the selected prompt attachment format`);
+          setTimeout(() => setAttachStatus('Attach'), 1200);
+          return;
+        }
+        if (files.length > 1 && !activePlugin.attachFiles) {
+          setAttachStatus('Not Supported');
+          logger.warn(`${activePlugin.name} does not support attaching multiple prompt image pages at once`);
+          setTimeout(() => setAttachStatus('Attach'), 1200);
+          return;
+        }
+        logger.debug(`Attempting to attach ${files.length} selected prompt file(s) using ${activePlugin.name} adapter`);
+        const success = files.length > 1
+          ? await attachFiles(files)
+          : await attachFile(files[0]);
+        if (success) {
+          setAttachStatus('Attached!');
+          logger.debug(`Selected prompt attachment succeeded using ${activePlugin.name} adapter`);
+        } else {
+          setAttachStatus('Error');
+          logger.warn(`Selected prompt attachment failed using ${activePlugin.name} adapter`);
+        }
       } catch (error) {
-      logger.error(`Error attaching file:`, error);
-      setAttachStatus('Error');
+        logger.error('Error attaching selected prompt:', error);
+        setAttachStatus('Error');
       }
     } else {
       setAttachStatus('No File');
       logger.warn(`Cannot attach file. isAdapterActive: ${isAdapterActive}, activePlugin: ${!!activePlugin}, attachFile: ${!!attachFile}`);
       if (activePlugin) {
-      logger.warn(`Active plugin details:`, {
-        name: activePlugin.name,
-        capabilities: activePlugin.capabilities,
-        hasAttachFileMethod: !!activePlugin.attachFile
-      });
+        logger.warn('Active plugin details:', {
+          name: activePlugin.name,
+          capabilities: activePlugin.capabilities,
+          hasAttachFileMethod: !!activePlugin.attachFile
+        });
       }
     }
     setTimeout(() => setAttachStatus('Attach'), 1200);
@@ -1015,8 +1091,8 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
   const updateHoverOverlayPosition = useCallback(() => {
     if (buttonRef.current) {
       const rect = buttonRef.current.getBoundingClientRect();
-      const overlayWidth = 150; // fixed width from CSS (updated for 4 buttons)
-      const overlayHeight = 180; // approximate height for 4 buttons
+      const overlayWidth = 150; // fixed width from CSS
+      const overlayHeight = 180; // approximate height for 4 actions
 
       // Calculate position above the button
       let x = rect.right - overlayWidth + 10; // Align to right edge with some offset
@@ -1127,6 +1203,24 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
   const autoInsertDisabled = !state.mcpEnabled;
   const autoSubmitDisabled = !state.mcpEnabled || !state.autoInsert;
   const autoExecuteDisabled = !state.mcpEnabled;
+  const [holdAnnouncement, setHoldAnnouncement] = useState('');
+  const activity = useSyncExternalStore(executionActivity.subscribe, executionActivity.getSnapshot);
+  const executionState = activity.uncertain > 0 ? 'uncertain' : activity.running > 0 ? 'running' : 'idle';
+  const executionHint = activity.uncertain > 0
+    ? `${activity.uncertain} ejecución(es) con seguimiento o resultado incierto. ${activity.running} en curso confirmado.`
+    : activity.running > 0 ? `${activity.running} ejecución(es) en curso.` : 'Sin ejecuciones activas registradas.';
+  const autoExecuteHold = useHoldAction(!autoExecuteDisabled, () => {
+    const next = !preferences.autoExecute;
+    setIsHoverOverlayVisible(false);
+    if (hoverTimeoutRef.current) clearTimeout(hoverTimeoutRef.current);
+    handleAutoExecute(next);
+    setHoldAnnouncement(next
+      ? 'Autoejecución activada.'
+      : 'Autoejecución pausada. Las herramientas ya iniciadas pueden continuar.');
+  });
+  const autoExecuteHint = autoExecuteDisabled
+    ? 'MCP desactivado. Haz clic para abrir ajustes.'
+    : `Autoejecución ${preferences.autoExecute ? 'activada' : 'pausada'}. Mantén pulsado un segundo para ${preferences.autoExecute ? 'pausar' : 'activar'}, también con la barra espaciadora. Clic breve para ajustes.`;
 
   // Determine button styling based on adapter configuration
   const buttonClassName = adapterButtonConfig?.className
@@ -1162,13 +1256,41 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
         onMouseLeave={handleMouseLeave}
       >
         <button
-          className={buttonClassName}
-          aria-label={`MCP Settings - ${state.mcpEnabled ? 'Active' : 'Inactive'}`}
-          title={`MCP Settings - ${state.mcpEnabled ? 'Sidebar Visible' : 'Sidebar Hidden'}`}
+          className={`${buttonClassName} mcp-hold-control`}
+          data-auto-paused={state.mcpEnabled && !preferences.autoExecute ? 'true' : 'false'}
+          data-testid="mcp-settings-button"
+          data-execution-state={executionState}
+          aria-expanded={isPopoverOpen}
+          aria-label={`Ajustes MCP. ${executionHint} ${autoExecuteHint}`}
+          title={`${executionHint} ${autoExecuteHint}`}
           type="button"
           ref={buttonRef}
-          onClick={() => setIsPopoverOpen(!isPopoverOpen)}>
+          onPointerDown={event => {
+            setIsHoverOverlayVisible(false);
+            if (hoverTimeoutRef.current) clearTimeout(hoverTimeoutRef.current);
+            autoExecuteHold.onPointerDown(event);
+          }}
+          onPointerUp={autoExecuteHold.cancel}
+          onPointerLeave={autoExecuteHold.cancel}
+          onPointerCancel={autoExecuteHold.cancel}
+          onBlur={autoExecuteHold.cancel}
+          onKeyDown={autoExecuteHold.onKeyDown}
+          onKeyUp={autoExecuteHold.onKeyUp}
+          onContextMenu={event => { autoExecuteHold.cancel(); event.preventDefault(); }}
+          onClick={() => {
+            if (!autoExecuteHold.consumeClick()) setIsPopoverOpen(open => !open);
+          }}>
           {buttonContent}
+          {executionState !== 'idle' && <span className="mcp-activity-dot" aria-hidden="true" />}
+          {autoExecuteHold.progress > 0 && (
+            <svg className="mcp-hold-ring" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              <rect x="3" y="3" width="94" height="94" rx="24" fill="none"
+                stroke={preferences.autoExecute ? '#d14343' : '#16804a'} strokeWidth="3"
+                vectorEffect="non-scaling-stroke" pathLength="100"
+                strokeDasharray="100" strokeDashoffset={100 * (1 - autoExecuteHold.progress)} />
+            </svg>
+          )}
+          <span className="mcp-hold-status" role="status" aria-live="polite">{holdAnnouncement}</span>
         </button>
       </div>
       
@@ -1198,13 +1320,15 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
           <button
             className="mcp-hover-button"
             onClick={handleAttach}
-            title="Attach instructions as file"
+            title={promptVariant === 'guest-image'
+              ? 'Attach selected prompt as high-resolution image pages for Guest mode'
+              : 'Attach the selected prompt as a text file'}
             type="button"
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style={{ flexShrink: 0 }}>
               <path d="M16.5 6v11.5c0 2.21-1.79 4-4 4s-4-1.79-4-4V5c0-1.38 1.12-2.5 2.5-2.5s2.5 1.12 2.5 2.5v10.5c0 .55-.45 1-1 1s-1-.45-1-1V6H10v9.5c0 1.38 1.12 2.5 2.5 2.5s2.5-1.12 2.5-2.5V5c0-2.21-1.79-4-4-4S7 2.79 7 5v12.5c0 3.04 2.46 5.5 5.5 5.5s5.5-2.46 5.5-5.5V6h-1.5z"/>
             </svg>
-            Attach
+            {attachStatus}
           </button>
           <button
             className="mcp-hover-button"
@@ -1323,6 +1447,131 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
               }}>
               Instructions
             </div>
+            <label
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                marginBottom: 12,
+                fontSize: 12,
+                color: theme.secondaryText,
+              }}>
+              Prompt version
+              <select
+                aria-label="Prompt version"
+                value={promptVariant}
+                onChange={event => handlePromptVariantChange(event.currentTarget.value)}
+                style={{
+                  width: '100%',
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${theme.borderColor}`,
+                  background: theme.secondaryBackground,
+                  color: theme.primaryText,
+                }}>
+                <option value="original">Original SuperAssistant (Pasted text #1)</option>
+                <option value="jsonl">Updated (JSONL)</option>
+                <option value="claude">Claude (dedicado para Claude)</option>
+                <option value="custom">Custom prompt</option>
+                <option value="guest-image">Selected prompt as image (pensado para modo invitado)</option>
+              </select>
+            </label>
+            <section
+              aria-label="Agent mode prompt"
+              style={{
+                padding: 10,
+                marginBottom: 12,
+                border: `1px solid ${theme.borderColor}`,
+                borderRadius: 6,
+                background: theme.secondaryBackground,
+              }}>
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  fontSize: 12,
+                  fontWeight: 600,
+                  color: theme.primaryText,
+                  cursor: 'pointer',
+                }}>
+                <input
+                  aria-label="Agent mode dynamic prompt"
+                  checked={preferences.agentPromptEnabled ?? false}
+                  onChange={event => updatePreferences({ agentPromptEnabled: event.currentTarget.checked })}
+                  type="checkbox"
+                />
+                Agent mode (dynamic prompt)
+              </label>
+              <div style={{ fontSize: 11, color: theme.secondaryText, marginTop: 6 }}>
+                Generates instructions from enabled MCP tools and their schemas. When enabled, this prompt is used by Insert and Attach instead of the selected static prompt.
+              </div>
+            </section>
+            {promptVariant === 'guest-image' && (
+              <label
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  marginBottom: 12,
+                  fontSize: 12,
+                  color: theme.secondaryText,
+                }}>
+                Prompt source for image
+                <select
+                  aria-label="Prompt source for image"
+                  value={promptSourceVariant}
+                  onChange={event => handlePromptImageSourceChange(event.currentTarget.value)}
+                  style={{
+                    width: '100%',
+                    padding: '8px 10px',
+                    borderRadius: 6,
+                    border: `1px solid ${theme.borderColor}`,
+                    background: theme.secondaryBackground,
+                    color: theme.primaryText,
+                  }}>
+                  <option value="original">Original SuperAssistant (Pasted text #1)</option>
+                  <option value="jsonl">Updated (JSONL)</option>
+                  <option value="claude">Claude (dedicado para Claude)</option>
+                  <option value="custom">Custom prompt</option>
+                  <option value="agent-dynamic">Agent mode (dynamic)</option>
+                </select>
+              </label>
+            )}
+            {(promptVariant === 'custom' ||
+              (promptVariant === 'guest-image' && promptSourceVariant === 'custom')) && (
+              <label
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  marginBottom: 12,
+                  fontSize: 12,
+                  color: theme.secondaryText,
+                }}>
+                Your prompt
+                <textarea
+                  aria-label="Custom prompt"
+                  value={preferences.customPrompt ?? ''}
+                  onChange={event => updatePreferences({ customPrompt: event.currentTarget.value })}
+                  placeholder="Write the prompt to insert or attach..."
+                  rows={4}
+                  style={{
+                    width: '100%',
+                    resize: 'vertical',
+                    padding: 8,
+                    boxSizing: 'border-box',
+                    borderRadius: 6,
+                    border: `1px solid ${theme.borderColor}`,
+                    background: theme.secondaryBackground,
+                    color: theme.primaryText,
+                  }}
+                />
+              </label>
+            )}
+            <div style={{ fontSize: 11, color: theme.secondaryText, marginBottom: 8 }}>
+              Insert places the selected prompt as text. Attach follows the selected source; image pages are created only for the Guest image option.
+            </div>
             <div
               className="mcp-instructions-container"
               style={{
@@ -1340,16 +1589,19 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
                 border: `1px solid ${theme.borderColor}`,
                 boxShadow: theme.innerShadow,
               }}>
-              {instructions || (
+              {selectedInstructions || (
                 <div style={{ 
                   color: theme.secondaryText, 
                   fontStyle: 'italic',
                   padding: '10px',
                   textAlign: 'center' 
                 }}>
-                  {!instructionsState.instructions 
-                    ? 'Loading instructions...' 
-                    : 'Generating instructions...'
+                  {(promptVariant === 'custom' ||
+                    (promptVariant === 'guest-image' && promptSourceVariant === 'custom'))
+                    ? 'Enter a custom prompt above.'
+                    : !instructionsState.instructions
+                      ? 'Loading instructions...'
+                      : 'Generating instructions...'
                   }
                 </div>
               )}
@@ -1416,6 +1668,9 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
                   color: theme.primaryText,
                 }}
                 onClick={handleAttach}
+                title={promptVariant === 'guest-image'
+                  ? 'Attach selected prompt as high-resolution image pages for Guest mode'
+                  : 'Attach the selected prompt as a text file'}
                 onMouseEnter={e => (e.currentTarget.style.background = theme.buttonBackground)}
                 onMouseLeave={e => (e.currentTarget.style.background = theme.secondaryBackground)}
                 type="button">

@@ -13,7 +13,60 @@
  * - consensus/ for multi-agent responses
  */
 
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta'
+const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash'
+const MAX_TOOL_ROUNDS_PER_CHAT = 3
+const RATE_LIMIT_COOLDOWN_MS = 60_000
+const SERVICE_UNAVAILABLE_COOLDOWN_MS = 15_000
+
+function readProjectGeminiSettings(projectDir: string): { apiKey?: string; model?: string } {
+  let contents: string
+  try {
+    contents = readFileSync(resolve(projectDir, '.env'), 'utf8')
+  } catch {
+    return {}
+  }
+
+  const values: { apiKey?: string; model?: string } = {}
+  for (const line of contents.split(/\r?\n/)) {
+    const match = line.match(/^\s*(?:export\s+)?(CENTINELA_API_KEY|GEMINI_API_KEY|GEMINI_MODEL)\s*=\s*(.*?)\s*$/)
+    if (!match) continue
+    const value = (match[2] ?? '').replace(/^(['"])(.*)\1$/, '$2').trim()
+    if (!value) continue
+    if (match[1] === 'GEMINI_MODEL') values.model = value
+    else if (!values.apiKey || match[1] === 'CENTINELA_API_KEY') values.apiKey = value
+  }
+  return values
+}
+
+function parseRetryDelay(value: string): number | undefined {
+  const match = value.match(/^(\d+(?:\.\d+)?)(ms|s)$/)
+  if (!match) return undefined
+  const amount = Number(match[1])
+  const delayMs = match[2] === 'ms' ? amount : amount * 1000
+  return Number.isFinite(delayMs) && delayMs > 0 ? delayMs : undefined
+}
+
+function parseRetryAfter(value: string | null): number | undefined {
+  if (!value) return undefined
+  const seconds = Number(value)
+  const delayMs = Number.isFinite(seconds) && seconds > 0
+    ? seconds * 1000
+    : Date.parse(value) - Date.now()
+  return Number.isFinite(delayMs) && delayMs > 0 ? delayMs : undefined
+}
+
+function formatRetryDelay(delayMs: number): string {
+  const seconds = Math.max(1, Math.ceil(delayMs / 1000))
+  if (seconds >= 60) {
+    const minutes = Math.ceil(seconds / 60)
+    return `${minutes} minuto${minutes === 1 ? '' : 's'}`
+  }
+  return `${seconds} segundo${seconds === 1 ? '' : 's'}`
+}
 
 export interface GeminiOrchestratorConfig {
   apiKey?: string
@@ -52,16 +105,25 @@ export class GeminiOrchestrator {
   private config: Required<GeminiOrchestratorConfig>
   private tools: Map<string, OrchestratorTool> = new Map()
   private history: GeminiMessage[] = []
-  private maxToolRounds = 5
+  private rateLimitCooldownUntil = 0
 
   constructor(config: GeminiOrchestratorConfig = {}) {
-    const defaultKey = process.env.CENTINELA_API_KEY || process.env.GEMINI_API_KEY || ''
+    const projectDir = config.projectDir || process.cwd()
+    const projectSettings = readProjectGeminiSettings(projectDir)
     this.config = {
-      apiKey: config.apiKey || defaultKey,
-      model: config.model || process.env.GEMINI_MODEL || 'gemini-3.8-flash',
-      projectDir: config.projectDir || process.cwd(),
-      systemPrompt: config.systemPrompt || this.defaultSystemPrompt(),
+      apiKey: config.apiKey || process.env.CENTINELA_API_KEY || process.env.GEMINI_API_KEY || projectSettings.apiKey || '',
+      model: config.model || process.env.GEMINI_MODEL || projectSettings.model || DEFAULT_GEMINI_MODEL,
+      projectDir,
+      systemPrompt: config.systemPrompt || this.defaultSystemPrompt(projectDir),
     }
+  }
+
+  get model(): string {
+    return this.config.model
+  }
+
+  get isConfigured(): boolean {
+    return this.config.apiKey.length > 0
   }
 
   // ─── Public API ─────────────────────────────────────────────
@@ -76,48 +138,66 @@ export class GeminiOrchestrator {
     for (const tool of tools) this.registerTool(tool)
   }
 
+  clearTools(): void {
+    this.tools.clear()
+  }
+
+  setConversationHistory(messages: Array<{ role: 'user' | 'assistant'; text: string }>): void {
+    this.history = messages.map(message => ({
+      role: message.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: message.text }],
+    }))
+  }
+
   /** Send a message and get a response (may trigger tool calls) */
   async chat(message: string): Promise<{ text: string; toolCalls: string[] }> {
+    const previousHistory = this.history
+    this.history = [...previousHistory]
     this.history.push({ role: 'user', parts: [{ text: message }] })
     const toolCalls: string[] = []
 
-    for (let round = 0; round < this.maxToolRounds; round++) {
-      const data = await this.callGeminiAPI()
-      const parts = data.candidates?.[0]?.content?.parts || []
+    try {
+      for (let round = 0; round < MAX_TOOL_ROUNDS_PER_CHAT; round++) {
+        const data = await this.callGeminiAPI()
+        const parts = data.candidates?.[0]?.content?.parts || []
 
-      if (parts.length === 0) {
-        return { text: '(sin respuesta)', toolCalls }
+        if (parts.length === 0) {
+          return { text: '(sin respuesta)', toolCalls }
+        }
+
+        const functionCalls = parts.filter((p: GeminiPart) => p.functionCall)
+        const textParts = parts.filter((p: GeminiPart) => p.text)
+
+        // Pure text — done
+        if (functionCalls.length === 0) {
+          const text = textParts.map((p: GeminiPart) => p.text).join('')
+          this.history.push({ role: 'model', parts: [{ text }] })
+          return { text, toolCalls }
+        }
+
+        // Function calls — execute and loop
+        this.history.push({ role: 'model', parts })
+
+        const responses: GeminiPart[] = []
+        for (const part of functionCalls) {
+          const { name, args } = part.functionCall!
+          toolCalls.push(name)
+          const tool = this.tools.get(name)
+          const result = tool
+            ? await tool.execute(args)
+            : `Tool "${name}" not registered`
+          responses.push({
+            functionResponse: { name, response: { result } },
+          })
+        }
+        this.history.push({ role: 'user', parts: responses })
       }
 
-      const functionCalls = parts.filter((p: GeminiPart) => p.functionCall)
-      const textParts = parts.filter((p: GeminiPart) => p.text)
-
-      // Pure text — done
-      if (functionCalls.length === 0) {
-        const text = textParts.map((p: GeminiPart) => p.text).join('')
-        this.history.push({ role: 'model', parts: [{ text }] })
-        return { text, toolCalls }
-      }
-
-      // Function calls — execute and loop
-      this.history.push({ role: 'model', parts })
-
-      const responses: GeminiPart[] = []
-      for (const part of functionCalls) {
-        const { name, args } = part.functionCall!
-        toolCalls.push(name)
-        const tool = this.tools.get(name)
-        const result = tool
-          ? await tool.execute(args)
-          : `Tool "${name}" not registered`
-        responses.push({
-          functionResponse: { name, response: { result } },
-        })
-      }
-      this.history.push({ role: 'user', parts: responses })
+      return { text: '(máximo de tool rounds alcanzado)', toolCalls }
+    } catch (error) {
+      this.history = previousHistory
+      throw error
     }
-
-    return { text: '(máximo de tool rounds alcanzado)', toolCalls }
   }
 
   /** Clear conversation history */
@@ -138,6 +218,16 @@ export class GeminiOrchestrator {
   // ─── Private ────────────────────────────────────────────────
 
   private async callGeminiAPI(): Promise<any> {
+    if (!this.config.apiKey) {
+      throw new Error('Sentinel necesita una clave Gemini: configura GEMINI_API_KEY o CENTINELA_API_KEY en .env.')
+    }
+    const cooldownRemaining = this.rateLimitCooldownUntil - Date.now()
+    if (cooldownRemaining > 0) {
+      throw new Error(
+        `Gemini está en pausa tras un límite del proveedor. Espera ${formatRetryDelay(cooldownRemaining)} antes de volver a intentar; ` +
+        'revisa también el uso y los límites del proyecto en Google AI Studio.',
+      )
+    }
     const url = `${GEMINI_API_BASE}/models/${this.config.model}:generateContent?key=${this.config.apiKey}`
     
     const toolDeclarations = [...this.tools.values()].map(t => ({
@@ -159,7 +249,12 @@ export class GeminiOrchestrator {
       body: JSON.stringify(body),
     })
 
-    if (!resp.ok && resp.status === 404 && this.config.model.includes('3.8')) {
+    if (
+      !resp.ok &&
+      this.config.model.includes('3.8') &&
+      (resp.status === 400 || resp.status === 404) &&
+      await this.isConfiguredModelUnavailable(resp.clone())
+    ) {
       const fallbackUrl = `${GEMINI_API_BASE}/models/gemini-2.5-flash:generateContent?key=${this.config.apiKey}`
       resp = await fetch(fallbackUrl, {
         method: 'POST',
@@ -169,14 +264,59 @@ export class GeminiOrchestrator {
     }
 
     if (!resp.ok) {
-      const err = await resp.text()
-      throw new Error(`Gemini API ${resp.status}: ${err.substring(0, 300)}`)
+      const responseText = await resp.text()
+      let providerMessage = ''
+      let providerRetryDelayMs: number | undefined
+      try {
+        const payload = JSON.parse(responseText) as {
+          error?: {
+            message?: unknown
+            details?: Array<{ retryDelay?: unknown }>
+          }
+        }
+        if (typeof payload.error?.message === 'string') providerMessage = payload.error.message
+        const retryDelay = payload.error?.details
+          ?.map(detail => detail.retryDelay)
+          .find((delay): delay is string => typeof delay === 'string')
+        if (retryDelay) providerRetryDelayMs = parseRetryDelay(retryDelay)
+      } catch {
+        providerMessage = ''
+      }
+      if (resp.status === 429 || resp.status === 503) {
+        const headerDelay = parseRetryAfter(resp.headers.get('retry-after'))
+        const fallbackDelay = resp.status === 429
+          ? RATE_LIMIT_COOLDOWN_MS
+          : SERVICE_UNAVAILABLE_COOLDOWN_MS
+        const cooldownMs = headerDelay ?? providerRetryDelayMs ?? fallbackDelay
+        this.rateLimitCooldownUntil = Date.now() + cooldownMs
+        const issue = resp.status === 429 ? 'límite de cuota/velocidad' : 'indisponibilidad temporal'
+        throw new Error(
+          `Gemini API ${resp.status}: ${providerMessage.slice(0, 300) || issue}. ` +
+          `Sentinel pausará nuevas solicitudes durante ${formatRetryDelay(cooldownMs)} para evitar reintentos inútiles. ` +
+          'Comprueba el consumo y los límites activos del proyecto en Google AI Studio.',
+        )
+      }
+      throw new Error(
+        providerMessage
+          ? `Gemini API ${resp.status}: ${providerMessage.slice(0, 300)}`
+          : `Gemini API ${resp.status}: la solicitud fue rechazada. Verifica el modelo y la configuración de la API.`,
+      )
     }
 
     return resp.json()
   }
 
-  private defaultSystemPrompt(): string {
+  private async isConfiguredModelUnavailable(response: Response): Promise<boolean> {
+    try {
+      const payload = await response.json() as { error?: { message?: unknown } }
+      if (typeof payload.error?.message !== 'string') return false
+      return /model|not found|not supported|unavailable/i.test(payload.error.message)
+    } catch {
+      return false
+    }
+  }
+
+  private defaultSystemPrompt(projectDir: string): string {
     return `Eres el orquestador central de openMCPWEBLOCK.
 
 TU ROL:
@@ -191,7 +331,7 @@ REGLAS:
 3. Si algo falla, intenta resolverlo antes de reportar.
 4. Cuando delegues, explica brevemente por qué.
 
-Proyecto: ${this.config.projectDir}`
+Proyecto: ${projectDir}`
   }
 }
 

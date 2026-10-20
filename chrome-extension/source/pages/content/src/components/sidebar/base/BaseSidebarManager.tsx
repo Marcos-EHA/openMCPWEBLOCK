@@ -16,12 +16,17 @@ import '@src/components/sidebar/styles/sidebar.css';
 export type SiteType =
   | 'perplexity'
   | 'chatgpt'
+  | 'claude'
+  | 'arena'
   | 'grok'
   | 'zai'
   | 'gemini'
   | 'aistudio'
   | 'openrouter'
   | 'deepseek'
+  | 'kimi'
+  | 'qwen'
+  | 'chathub'
   | 'kagi'
   | 't3chat';
 
@@ -340,8 +345,16 @@ export abstract class BaseSidebarManager {
   public async initialize(): Promise<void> {
     // If already successfully initialized, return resolved promise immediately
     if (this._isInitialized) {
-      logMessage('Sidebar manager already initialized.');
-      return Promise.resolve();
+      if (this.shadowHost && !this.shadowHost.isConnected && document.body) {
+        document.body.appendChild(this.shadowHost);
+      }
+
+      if (!this.shadowHost?.isConnected) {
+        this._isInitialized = false;
+      } else {
+        logMessage('Sidebar manager already initialized.');
+        return Promise.resolve();
+      }
     }
 
     // If initialization currently in progress, wait for it to complete

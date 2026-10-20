@@ -204,102 +204,35 @@ export class PerplexityAdapter extends BaseAdapterPlugin {
     }
 
     try {
-      // Check if we're on the homepage and use the special method
-      const currentUrl = window.location.href;
-      if (currentUrl === 'https://www.perplexity.ai/' || currentUrl === 'https://perplexity.ai/' || true) {
-        // this.context.logger.debug('Homepage detected, using InputEvent method for text insertion');
-        this.context.logger.debug('Using InputEvent method for text insertion for all pages');
-        return await this.insertTextViaInputEvent(targetElement, text);
+      if (!this.isContentEditableElement(targetElement)) {
+        this.context.logger.error('Perplexity composer is not a contenteditable editor');
+        this.emitExecutionFailed('insertText', 'Composer is not a contenteditable editor');
+        return false;
       }
 
-      // // For other pages, use the existing method
-      // const isContentEditable = this.isContentEditableElement(targetElement);
-      // const originalValue = this.getElementContent(targetElement);
+      targetElement.focus();
+      const range = document.createRange();
+      range.selectNodeContents(targetElement);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      if (!document.execCommand('insertText', false, text)) {
+        this.context.logger.error('Browser could not insert text into the Perplexity editor');
+        this.emitExecutionFailed('insertText', 'Browser execCommand insertText returned false');
+        return false;
+      }
 
-      // // Focus the input element
-      // targetElement.focus();
-
-      // // Insert the text by updating the value and dispatching appropriate events
-      // // Append the text to the original value on a new line if there's existing content
-      // const newContent = originalValue ? originalValue + '\n\n' + text : text;
-      
-      // if (isContentEditable) {
-      //   (targetElement as HTMLElement).textContent = newContent;
-      // } else {
-      //   (targetElement as HTMLInputElement | HTMLTextAreaElement).value = newContent;
-      // }
-
-      // // Dispatch events to simulate user typing for better compatibility
-      // targetElement.dispatchEvent(new Event('input', { bubbles: true }));
-      // targetElement.dispatchEvent(new Event('change', { bubbles: true }));
-
-      // // Emit success event to the new event system
-      // this.emitExecutionCompleted('insertText', { text }, {
-      //   success: true,
-      //   originalLength: originalValue.length,
-      //   newLength: text.length,
-      //   totalLength: newContent.length,
-      //   method: 'standard'
-      // });
-
-      // this.context.logger.debug(`Text inserted successfully. Original: ${originalValue.length}, Added: ${text.length}, Total: ${newContent.length}`);
-      // return true;
+      this.emitExecutionCompleted('insertText', { text }, {
+        success: true,
+        textLength: text.length,
+        elementType: 'contenteditable',
+        method: 'execCommand.insertText',
+      });
+      return true;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       this.context.logger.error(`Error inserting text into Perplexity chat input: ${errorMessage}`);
       this.emitExecutionFailed('insertText', errorMessage);
-      return false;
-    }
-  }
-
-  /**
-   * Special method for inserting text on the homepage using InputEvent
-   */
-  private async insertTextViaInputEvent(element: HTMLElement, text: string): Promise<boolean> {
-    try {
-      const originalValue = this.getElementContent(element);
-      
-      // Focus the element
-      element.focus();
-
-      // Select all existing content
-      const range = document.createRange();
-      range.selectNodeContents(element);
-      const selection = window.getSelection();
-      if (selection) {
-        selection.removeAllRanges();
-        selection.addRange(range);
-      }
-
-      // Prepare text to enter with proper line breaks
-      const textToEnter = originalValue ? originalValue + '\n\n' + text : text;
-
-      // Use InputEvent instead of execCommand
-      element.dispatchEvent(new InputEvent('input', {
-        inputType: 'insertText',
-        data: textToEnter,
-        bubbles: true,
-        cancelable: true
-      }));
-
-      // Also dispatch change event for compatibility
-      element.dispatchEvent(new Event('change', { bubbles: true }));
-
-      // Emit success event
-      this.emitExecutionCompleted('insertText', { text }, {
-        success: true,
-        originalLength: originalValue.length,
-        newLength: text.length,
-        totalLength: textToEnter.length,
-        method: 'InputEvent-homepage'
-      });
-
-      this.context.logger.debug(`Text inserted successfully via InputEvent on homepage. Original: ${originalValue.length}, Added: ${text.length}, Total: ${textToEnter.length}`);
-      return true;
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      this.context.logger.error(`InputEvent method failed: ${errorMessage}`);
-      this.emitExecutionFailed('insertText', `InputEvent method failed: ${errorMessage}`);
       return false;
     }
   }

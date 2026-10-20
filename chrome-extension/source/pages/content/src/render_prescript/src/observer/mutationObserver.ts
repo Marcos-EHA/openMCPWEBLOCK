@@ -1,4 +1,5 @@
 import { CONFIG } from '../core/config';
+import { startFreshCallTracking, stopFreshCallTracking } from '../renderer/freshAutoExecution';
 import { debounce } from '../utils/index';
 import { renderFunctionCall, renderedFunctionBlocks, processedElements } from '../renderer/index';
 import { stabilizeBlock, unstabilizeBlock } from '../renderer/components';
@@ -8,6 +9,7 @@ import {
   updateQueue,
   streamingLastUpdated,
   startProgressiveUpdates,
+  getActiveStreamIntervalCount,
 } from './streamObserver';
 import type { StabilizedBlock } from '../core/types';
 import { streamingContentLengths } from '../parser/index';
@@ -17,6 +19,7 @@ import {
   stopStalledStreamDetection,
 } from './stalledStreamHandler';
 import { createLogger } from '@extension/shared/lib/logger';
+import { recordExecutionDiagnostic } from '@extension/shared/lib/execution-diagnostics';
 
 // State for processing and observers
 let isProcessing = false;
@@ -158,13 +161,29 @@ export const checkForUnprocessedFunctionCalls = (): number => {
       const found = document.querySelectorAll<HTMLElement>(selector);
       elements.push(...Array.from(found));
     }
+
+    const assistantMessages = document.querySelectorAll<HTMLElement>('[data-message-author-role="assistant"]');
+    const latestAssistantMessage = assistantMessages.item(assistantMessages.length - 1);
+    if (latestAssistantMessage) {
+      for (const paragraph of Array.from(latestAssistantMessage.querySelectorAll<HTMLElement>('p'))) {
+        const content = paragraph.textContent || '';
+        if (content.includes('"type"') && content.includes('function_call_start')) {
+          elements.push(paragraph);
+        }
+      }
+    }
+
     return elements;
   };
 
   // Process each target element
   const elements = getTargetElements();
   for (const element of elements) {
-    if (!processedElements.has(element) && !element.closest('.function-block')) {
+    if (
+      !processedElements.has(element) &&
+      !element.closest('.function-block') &&
+      !element.previousElementSibling?.classList.contains('function-block')
+    ) {
       const blockId =
         element.getAttribute('data-block-id') || `block-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 
@@ -188,7 +207,8 @@ export const startDirectMonitoring = (): void => {
   // Start with a clean slate
   stopDirectMonitoring();
 
-  // Process any existing function calls
+  // Historical calls may be rendered, but only a fresh submission can permit auto-execution.
+  startFreshCallTracking();
   processFunctionCalls();
 
   // Set up stalled stream detection
@@ -317,6 +337,11 @@ export const startDirectMonitoring = (): void => {
     characterData: true, // Also watch for text content changes
     characterDataOldValue: true, // Keep old values for comparison
   });
+  recordExecutionDiagnostic('OBSERVER_MONITORING_STARTED', {
+    monitoringEnabled: true,
+    targetSelectors: CONFIG.targetSelectors,
+    streamingContainerSelectors: CONFIG.streamingContainerSelectors,
+  });
 
   if (CONFIG.debug) logger.debug('Direct monitoring started for function calls');
 };
@@ -325,6 +350,12 @@ export const startDirectMonitoring = (): void => {
  * Stop direct monitoring of content for function calls
  */
 export const stopDirectMonitoring = (): void => {
+  stopFreshCallTracking();
+  recordExecutionDiagnostic('STREAM_MONITORING_STOPPED', {
+    activeStreamIntervals: getActiveStreamIntervalCount(),
+    removalReason: 'stream_intervals_not_owned_by_observer_cleanup',
+  });
+
   // Disconnect the main mutation observer
   if (functionCallObserver) {
     functionCallObserver.disconnect();

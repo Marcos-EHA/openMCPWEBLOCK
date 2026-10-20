@@ -33,6 +33,10 @@ const getZustandPreferences = (): UserPreferences => {
     isMinimized: false,
     customInstructions: '',
     customInstructionsEnabled: false,
+    promptVariant: 'original',
+    promptImageSourceVariant: 'original',
+    agentPromptEnabled: false,
+    customPrompt: '',
   };
 };
 
@@ -50,11 +54,16 @@ declare global {
 export class SidebarManager extends BaseSidebarManager {
   private static perplexityInstance: SidebarManager | null = null;
   private static chatgptInstance: SidebarManager | null = null;
+  private static claudeInstance: SidebarManager | null = null;
+  private static arenaInstance: SidebarManager | null = null;
   private static grokInstance: SidebarManager | null = null;
   private static geminiInstance: SidebarManager | null = null;
   private static aistudioInstance: SidebarManager | null = null;
   private static openrouterInstance: SidebarManager | null = null;
   private static deepseekInstance: SidebarManager | null = null;
+  private static kimiInstance: SidebarManager | null = null;
+  private static qwenInstance: SidebarManager | null = null;
+  private static chathubInstance: SidebarManager | null = null;
   private static kagiInstance: SidebarManager | null = null;
   private static t3chatInstance: SidebarManager | null = null;
   private lastToolOutputsHash: string = '';
@@ -102,6 +111,16 @@ export class SidebarManager extends BaseSidebarManager {
           SidebarManager.chatgptInstance = new SidebarManager(siteType);
         }
         return SidebarManager.chatgptInstance;
+      case 'claude':
+        if (!SidebarManager.claudeInstance) {
+          SidebarManager.claudeInstance = new SidebarManager(siteType);
+        }
+        return SidebarManager.claudeInstance;
+      case 'arena':
+        if (!SidebarManager.arenaInstance) {
+          SidebarManager.arenaInstance = new SidebarManager(siteType);
+        }
+        return SidebarManager.arenaInstance;
       case 'grok':
         if (!SidebarManager.grokInstance) {
           SidebarManager.grokInstance = new SidebarManager(siteType);
@@ -122,6 +141,21 @@ export class SidebarManager extends BaseSidebarManager {
           SidebarManager.deepseekInstance = new SidebarManager(siteType);
         }
         return SidebarManager.deepseekInstance;
+      case 'kimi':
+        if (!SidebarManager.kimiInstance) {
+          SidebarManager.kimiInstance = new SidebarManager(siteType);
+        }
+        return SidebarManager.kimiInstance;
+      case 'qwen':
+        if (!SidebarManager.qwenInstance) {
+          SidebarManager.qwenInstance = new SidebarManager(siteType);
+        }
+        return SidebarManager.qwenInstance;
+      case 'chathub':
+        if (!SidebarManager.chathubInstance) {
+          SidebarManager.chathubInstance = new SidebarManager(siteType);
+        }
+        return SidebarManager.chathubInstance;
       case 'kagi':
         if (!SidebarManager.kagiInstance) {
           SidebarManager.kagiInstance = new SidebarManager(siteType);
@@ -219,6 +253,7 @@ export class SidebarManager extends BaseSidebarManager {
     logMessage('[SidebarManager] Scheduling sidebar initialization with 500ms delay');
 
     this.initializationTimeout = setTimeout(async () => {
+      let lastVisibleState = true;
       try {
         logMessage('[SidebarManager] Starting delayed sidebar initialization');
 
@@ -236,7 +271,7 @@ export class SidebarManager extends BaseSidebarManager {
         // If it doesn't exist (first-time user), default to true
         // If it exists, use the stored value
         const sidebarState = zustandState.state?.sidebar;
-        const lastVisibleState = sidebarState && typeof sidebarState.isVisible === 'boolean'
+        lastVisibleState = sidebarState && typeof sidebarState.isVisible === 'boolean'
           ? sidebarState.isVisible
           : true; // Default to true only for first-time users
 
@@ -251,7 +286,7 @@ export class SidebarManager extends BaseSidebarManager {
         // MCP is enabled - always initialize and render sidebar (MCP functionality needs React component)
         // Just control visibility with CSS
         logMessage('[SidebarManager] MCP is enabled, initializing sidebar...');
-        await this.initializeCollapsedStateWithErrorHandling();
+        await this.initializeCollapsedStateWithErrorHandling(lastVisibleState);
 
         // Now control visibility based on user preference
         if (!lastVisibleState) {
@@ -271,7 +306,7 @@ export class SidebarManager extends BaseSidebarManager {
           `[SidebarManager] Error during initialization: ${error instanceof Error ? error.message : String(error)}`,
         );
         // Fallback to basic show method with error handling
-        await this.fallbackInitialization();
+        await this.fallbackInitialization(lastVisibleState);
       } finally {
         // Always mark initialization as complete
         this.isInitializing = false;
@@ -293,7 +328,7 @@ export class SidebarManager extends BaseSidebarManager {
    * Initialize the sidebar in collapsed state on first load,
    * then expand it if previously expanded
    */
-  private async initializeCollapsedState(): Promise<void> {
+  private async initializeCollapsedState(initialVisibility = true): Promise<void> {
     this.isFirstLoad = false;
 
     // CRITICAL FIX: Ensure window reference is set before initialization
@@ -328,19 +363,18 @@ export class SidebarManager extends BaseSidebarManager {
           this.shadowHost.setAttribute('data-initial-minimized', 'false');
         }
 
-        // Make sidebar visible
-        this.shadowHost.style.display = 'block';
-        this.shadowHost.style.opacity = '1';
+        this.shadowHost.style.display = initialVisibility ? 'block' : 'none';
+        this.shadowHost.style.opacity = initialVisibility ? '1' : '0';
         this.shadowHost.classList.add('initialized');
       }
-      this._isVisible = true;
+      this._isVisible = initialVisibility;
 
       // REMOVED: Don't sync visibility state here - we're reading it, not setting it
       // The visibility state should only be updated when user explicitly toggles
       // this.syncZustandVisibilityState(true);
 
       // Set push content mode with appropriate width immediately
-      if (isPushMode) {
+      if (isPushMode && initialVisibility) {
         const initialWidth = wasMinimized ? 56 : sidebarWidth;
         this.setPushContentMode(true, initialWidth, wasMinimized);
 
@@ -370,10 +404,10 @@ export class SidebarManager extends BaseSidebarManager {
       await this.initialize();
       if (this.shadowHost) {
         this.shadowHost.setAttribute('data-initial-minimized', 'false');
-        this.shadowHost.style.display = 'block';
-        this.shadowHost.style.opacity = '1';
+        this.shadowHost.style.display = initialVisibility ? 'block' : 'none';
+        this.shadowHost.style.opacity = initialVisibility ? '1' : '0';
         this.shadowHost.classList.add('initialized');
-        this._isVisible = true;
+        this._isVisible = initialVisibility;
 
         this.render();
         logMessage('[SidebarManager] Fallback initialization completed');
@@ -384,15 +418,15 @@ export class SidebarManager extends BaseSidebarManager {
   /**
    * Initialize the sidebar in collapsed state with comprehensive error handling
    */
-  private async initializeCollapsedStateWithErrorHandling(): Promise<void> {
+  private async initializeCollapsedStateWithErrorHandling(initialVisibility = true): Promise<void> {
     try {
-      await this.initializeCollapsedState();
+      await this.initializeCollapsedState(initialVisibility);
     } catch (error) {
       logMessage(
         `[SidebarManager] Error in initializeCollapsedState: ${error instanceof Error ? error.message : String(error)}`,
       );
       // Fallback to basic initialization
-      await this.fallbackInitialization();
+      await this.fallbackInitialization(initialVisibility);
     }
   }
 
@@ -413,15 +447,15 @@ export class SidebarManager extends BaseSidebarManager {
   /**
    * Fallback initialization when normal initialization fails
    */
-  private async fallbackInitialization(): Promise<void> {
+  private async fallbackInitialization(initialVisibility = true): Promise<void> {
     try {
       await this.initialize();
       if (this.shadowHost) {
         this.shadowHost.setAttribute('data-initial-minimized', 'false');
-        this.shadowHost.style.display = 'block';
-        this.shadowHost.style.opacity = '1';
+        this.shadowHost.style.display = initialVisibility ? 'block' : 'none';
+        this.shadowHost.style.opacity = initialVisibility ? '1' : '0';
         this.shadowHost.classList.add('initialized');
-        this._isVisible = true;
+        this._isVisible = initialVisibility;
 
         // REMOVED: Don't sync visibility state during fallback initialization
         // We should respect the stored state, not overwrite it
@@ -617,6 +651,16 @@ export class SidebarManager extends BaseSidebarManager {
           SidebarManager.chatgptInstance = null;
         }
         break;
+      case 'claude':
+        if (SidebarManager.claudeInstance === this) {
+          SidebarManager.claudeInstance = null;
+        }
+        break;
+      case 'arena':
+        if (SidebarManager.arenaInstance === this) {
+          SidebarManager.arenaInstance = null;
+        }
+        break;
       case 'grok':
         if (SidebarManager.grokInstance === this) {
           SidebarManager.grokInstance = null;
@@ -640,6 +684,16 @@ export class SidebarManager extends BaseSidebarManager {
       case 'deepseek':
         if (SidebarManager.deepseekInstance === this) {
           SidebarManager.deepseekInstance = null;
+        }
+        break;
+      case 'kimi':
+        if (SidebarManager.kimiInstance === this) {
+          SidebarManager.kimiInstance = null;
+        }
+        break;
+      case 'qwen':
+        if (SidebarManager.qwenInstance === this) {
+          SidebarManager.qwenInstance = null;
         }
         break;
       case 'kagi':

@@ -69,24 +69,25 @@ constructor() {
     // Check if remote config is enabled
     if (!REMOTE_CONFIG_ENABLED) {
       logger.debug('[FirebaseRemoteConfigAPI] Remote Config is DISABLED - using defaults only');
-      this.projectConfig = { projectId: '', apiKey: '', appId: '' };
+    this.projectConfig = { projectId: '', apiKey: '', appId: '' };
       this.minimumFetchInterval = 0; // No fetching
       return;
     }
 
     // Get configuration from environment/build time
+    const runtimeEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
     const isDevelopment = !chrome.runtime.getManifest().update_url;
     
     this.projectConfig = {
         projectId: isDevelopment 
-            ? (process.env.FIREBASE_PROJECT_ID_DEV || '')
-            : (process.env.FIREBASE_PROJECT_ID_PROD || ''),
+            ? (runtimeEnv.FIREBASE_PROJECT_ID_DEV || '')
+            : (runtimeEnv.FIREBASE_PROJECT_ID_PROD || ''),
         apiKey: isDevelopment 
-            ? (process.env.FIREBASE_API_KEY_DEV || '')
-            : (process.env.FIREBASE_API_KEY_PROD || ''),
+            ? (runtimeEnv.FIREBASE_API_KEY_DEV || '')
+            : (runtimeEnv.FIREBASE_API_KEY_PROD || ''),
         appId: isDevelopment 
-            ? (process.env.FIREBASE_APP_ID_DEV || '')
-            : (process.env.FIREBASE_APP_ID_PROD || '')
+            ? (runtimeEnv.FIREBASE_APP_ID_DEV || '')
+            : (runtimeEnv.FIREBASE_APP_ID_PROD || '')
     };
 
     // Set fetch interval based on environment

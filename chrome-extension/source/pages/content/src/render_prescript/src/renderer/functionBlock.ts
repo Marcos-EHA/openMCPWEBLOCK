@@ -1,6 +1,9 @@
+import type { ParamValueElement } from '../core/types';
 import { CONFIG } from '../core/config';
+import { freshAutoExecutionToken, isFreshAutoExecutionAllowed } from './freshAutoExecution';
 import { containsFunctionCalls, extractLanguageTag } from '../parser/index';
 import { safelySetContent } from '../utils/index';
+import { applyThemeClass } from '../utils/themeDetector';
 import {
   addRawXmlToggle,
   addExecuteButton,
@@ -8,11 +11,22 @@ import {
   smoothlyUpdateBlockContent,
   extractFunctionParameters,
 } from './components';
-import { applyThemeClass } from '../utils/themeDetector';
-import { getPreviousExecution, getPreviousExecutionLegacy, generateContentSignature } from '../mcpexecute/storage';
-import type { ParamValueElement } from '../core/types';
+import {
+  getPreviousExecution,
+  getPreviousExecutionLegacy,
+  generateContentSignature,
+  getScopeKey,
+  buildLogicalCallKey,
+  getExecutionClaim,
+  claimExecutionAtomic,
+  releaseUnstartedExecutionClaim,
+  isTerminalStatus,
+  findDraftClaim,
+} from '../mcpexecute/storage';
 import { extractJSONFunctionInfo, extractJSONParameters } from '../parser/jsonFunctionParser';
+import { findAutoExecutionTarget } from './autoExecutionTarget';
 import { createLogger } from '@extension/shared/lib/logger';
+import { recordExecutionDiagnostic } from '@extension/shared/lib/execution-diagnostics';
 
 // Define custom property for tracking scroll state
 
@@ -577,46 +591,52 @@ export const executionTracker: ExecutionTracker = {
   executedFunctions: new Set<string>(),
 
   isFunctionExecuted(callId: string, contentSignature: string, functionName?: string): boolean {
-    logger.debug(`isFunctionExecuted called with: callId='${callId}', signature='${contentSignature}', funcName='${functionName || 'undefined'}'`,
-    );
+    const scopeKey = getScopeKey();
+    const effectiveName = functionName || 'unknown';
+    const logicalCallKey = buildLogicalCallKey(scopeKey, effectiveName, callId, contentSignature);
 
-    let effectiveFunctionName = functionName;
+    logger.debug(`isFunctionExecuted: logicalCallKey='${logicalCallKey}'`);
 
-    if (typeof effectiveFunctionName === 'undefined' || effectiveFunctionName === null) {
-      let functionNameFromMemory = '';
-      for (const key of this.executedFunctions) {
-        const parts = key.split(':');
-        if (parts.length === 3 && parts[1] === callId && parts[2] === contentSignature) {
-          functionNameFromMemory = parts[0];
-          break;
-        }
-      }
-      if (functionNameFromMemory) {
-        effectiveFunctionName = functionNameFromMemory;
-        logger.debug(`Found functionName='${effectiveFunctionName}' from executedFunctions set`);
+    // Check in-memory execution set
+    if (this.executedFunctions.has(logicalCallKey)) {
+      return true;
+    }
+
+    // Check canonical claims
+    const claim = getExecutionClaim(logicalCallKey);
+    if (claim && (isTerminalStatus(claim.status) || claim.status === 'unknown' || claim.status === 'running')) {
+      return true;
+    }
+
+    // Check ambiguous draft conflict in conversations
+    if (scopeKey.startsWith('chatgpt:c:')) {
+      const draftClaim = findDraftClaim(effectiveName, callId, contentSignature);
+      if (draftClaim) {
+        logger.debug(`isFunctionExecuted: Draft conflict detected for ${logicalCallKey}, blocking auto-execution.`);
+        return true;
       }
     }
 
-    if (typeof effectiveFunctionName === 'string') {
-      const key = `${effectiveFunctionName}:${callId}:${contentSignature}`;
-      const inMemory = this.executedFunctions.has(key);
-      const inStorage = getPreviousExecution(effectiveFunctionName, callId, contentSignature) !== null;
-      logger.debug(`isFunctionExecuted (Standard Check): Key='${key}', inMemory=${inMemory}, inStorage=${inStorage}`,
-      );
-      return inMemory || inStorage;
+    // Legacy fallback check
+    if (typeof functionName === 'string') {
+      const legacyKey = `${functionName}:${callId}:${contentSignature}`;
+      if (this.executedFunctions.has(legacyKey)) return true;
+      return getPreviousExecution(functionName, callId, contentSignature) !== null;
     } else {
-      const key = `${callId}:${contentSignature}`;
-      const inMemory = this.executedFunctions.has(key) || this.executedFunctions.has(`:${callId}:${contentSignature}`);
-      const inStorage = getPreviousExecutionLegacy(callId, contentSignature) !== null;
-      logger.debug(`isFunctionExecuted (Legacy Check): Key='${key}', inMemory=${inMemory}, inStorage=${inStorage}`,
-      );
-      return inMemory || inStorage;
+      const legacyKey = `${callId}:${contentSignature}`;
+      if (this.executedFunctions.has(legacyKey)) return true;
+      return getPreviousExecutionLegacy(callId, contentSignature) !== null;
     }
   },
 
   markFunctionExecuted(callId: string, contentSignature: string, functionName?: string): void {
-    const key = functionName ? `${functionName}:${callId}:${contentSignature}` : `${callId}:${contentSignature}`;
-    this.executedFunctions.add(key);
+    const scopeKey = getScopeKey();
+    const effectiveName = functionName || 'unknown';
+    const logicalCallKey = buildLogicalCallKey(scopeKey, effectiveName, callId, contentSignature);
+    this.executedFunctions.add(logicalCallKey);
+
+    const legacyKey = functionName ? `${functionName}:${callId}:${contentSignature}` : `${callId}:${contentSignature}`;
+    this.executedFunctions.add(legacyKey);
   },
 
   isBlockExecuted(blockId: string): boolean {
@@ -1068,6 +1088,12 @@ const AutoExecutionUtils = {
   setupOptimizedAutoExecution: (blockId: string, functionDetails: any): void => {
   const setupAutoExecution = () => {
       const attempts = executionTracker.incrementAttempts(blockId);
+      recordExecutionDiagnostic('AUTO_EXECUTION_ATTEMPT', {
+        callId: String(functionDetails.callId),
+        instanceId: getScopeKey(),
+        toolName: functionDetails.functionName,
+        attempt: attempts,
+      });
 
       if (attempts > MAX_AUTO_EXECUTE_ATTEMPTS) {
         logger.debug(`Auto-execute: Giving up on block ${blockId} after ${attempts - 1} attempts`);
@@ -1086,6 +1112,12 @@ const AutoExecutionUtils = {
       PerformanceUtils.setManagedTimeout(
         `auto-exec-${blockId}-${attempts}`,
         () => {
+          recordExecutionDiagnostic('AUTO_EXECUTION_TIMER_FIRED', {
+            callId: String(functionDetails.callId),
+            instanceId: getScopeKey(),
+            toolName: functionDetails.functionName,
+            attempt: attempts,
+          });
           let currentBlock = document.querySelector<HTMLDivElement>(`.function-block[data-block-id="${blockId}"]`);
 
           if (!currentBlock) {
@@ -1093,44 +1125,228 @@ const AutoExecutionUtils = {
             currentBlock = AutoExecutionUtils.findReplacementBlock(functionDetails);
           }
 
+          currentBlock = AutoExecutionUtils.findExecutableBlock(functionDetails, currentBlock);
+
           if (!currentBlock) {
             logger.debug(
-              `Auto-execute: Block ${blockId} not found (attempt ${attempts}/${MAX_AUTO_EXECUTE_ATTEMPTS})`,
+              `Auto-execute: No visible, enabled matching block found (attempt ${attempts}/${MAX_AUTO_EXECUTE_ATTEMPTS})`,
             );
+            recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+              callId: String(functionDetails.callId),
+              instanceId: getScopeKey(),
+              toolName: functionDetails.functionName,
+              reason: 'executable_block_not_visible_or_ready',
+            });
             if (attempts < MAX_AUTO_EXECUTE_ATTEMPTS) {
               setupAutoExecution();
             } else {
-              logger.debug(`Auto-execute: Giving up on block ${blockId} - not found in DOM`);
+              logger.debug(`Auto-execute: Giving up on block ${blockId} - no visible, enabled matching control`);
               executionTracker.cleanupBlock(blockId);
             }
             return;
           }
 
+          const executeButton = currentBlock.querySelector<HTMLButtonElement>('.execute-button');
+          if (!executeButton || !executeButton.isConnected || executeButton.disabled) {
+            recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+              callId: String(functionDetails.callId),
+              instanceId: getScopeKey(),
+              toolName: functionDetails.functionName,
+              reason: executeButton?.disabled ? 'execute_button_busy' : 'execute_button_missing',
+            });
+            if (attempts < MAX_AUTO_EXECUTE_ATTEMPTS && !executeButton?.disabled) {
+              setupAutoExecution();
+            } else {
+              executionTracker.cleanupBlock(blockId);
+            }
+            return;
+          }
+
+          if (!isFreshAutoExecutionAllowed(functionDetails.freshToken) || !getAutomationState().autoExecute) {
+            recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+              callId: String(functionDetails.callId),
+              instanceId: getScopeKey(),
+              toolName: functionDetails.functionName,
+              reason: 'fresh_turn_ended_before_dispatch',
+            });
+            executionTracker.cleanupBlock(blockId);
+            return;
+          }
+          const scopeKey = getScopeKey();
+          const logicalCallKey = buildLogicalCallKey(
+            scopeKey,
+            functionDetails.functionName,
+            functionDetails.callId,
+            functionDetails.contentSignature,
+          );
+
+          // 1. Check existing claim in canonical storage
+          const existingClaim = getExecutionClaim(logicalCallKey);
+          if (existingClaim && (isTerminalStatus(existingClaim.status) || existingClaim.status === 'unknown' || existingClaim.status === 'running')) {
+            recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+              callId: String(functionDetails.callId),
+              instanceId: scopeKey,
+              toolName: functionDetails.functionName,
+              reason: 'existing_execution_claim',
+              claimStatus: existingClaim.status,
+            });
+            logger.debug(`Auto-execute: Function already executed or in-flight (${existingClaim.status}) for ${logicalCallKey}, skipping.`);
+            executionTracker.cleanupBlock(blockId);
+            return;
+          }
+
+          // 2. Check draft conflict if inside a conversation
+          if (scopeKey.startsWith('chatgpt:c:')) {
+            const draftClaim = findDraftClaim(
+              functionDetails.functionName,
+              functionDetails.callId,
+              functionDetails.contentSignature,
+            );
+            if (draftClaim) {
+              recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+                callId: String(functionDetails.callId),
+                instanceId: scopeKey,
+                toolName: functionDetails.functionName,
+                reason: 'draft_claim_conflict',
+              });
+              logger.debug(`Auto-execute: Ambiguous draft conflict detected for ${logicalCallKey}. Auto-execution blocked.`);
+              executionTracker.cleanupBlock(blockId);
+              return;
+            }
+          }
+
+          // 3. Fallback check for legacy storage
           const finalCheckExecuted = getPreviousExecution(
             functionDetails.functionName,
             functionDetails.callId,
             functionDetails.contentSignature,
           );
           if (finalCheckExecuted) {
-            logger.debug(`Auto-execute: Function already executed, skipping.`);
+            recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+              callId: String(functionDetails.callId),
+              instanceId: scopeKey,
+              toolName: functionDetails.functionName,
+              reason: 'legacy_execution_record',
+            });
+            logger.debug(`Auto-execute: Function already executed in legacy storage, skipping.`);
             executionTracker.cleanupBlock(blockId);
             return;
           }
 
-          const executeButton = currentBlock.querySelector<HTMLButtonElement>('.execute-button');
-          if (executeButton) {
+          // 4. Opportunistic check with Service Worker using deterministic address ${scopeKey}:${callId}
+          const persistentClient = (window as any).mcpClient;
+          const deterministicAddress = `${scopeKey}:${functionDetails.callId}`;
+
+          void (async () => {
+            if (persistentClient && typeof persistentClient.getExecution === 'function') {
+              try {
+                const persistentExecution = await persistentClient.getExecution(deterministicAddress, {
+                  callId: String(functionDetails.callId),
+                  scopeKey,
+                  byAddress: true,
+                });
+                recordExecutionDiagnostic('AUTO_EXECUTION_PERSISTENT_CHECK_RESULT', {
+                  callId: String(functionDetails.callId),
+                  instanceId: scopeKey,
+                  toolName: functionDetails.functionName,
+                  success: Boolean(persistentExecution),
+                  executionStatus: persistentExecution?.status,
+                });
+                if (persistentExecution && (persistentExecution.status === 'success' || persistentExecution.status === 'running')) {
+                  recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+                    callId: String(functionDetails.callId),
+                    instanceId: scopeKey,
+                    toolName: functionDetails.functionName,
+                    reason: 'persistent_execution_exists',
+                    executionStatus: persistentExecution.status,
+                  });
+                  logger.debug(`Auto-execute: Persistent execution already exists at ${deterministicAddress} (${persistentExecution.status}), skipping duplicate execution.`);
+                  executionTracker.cleanupBlock(blockId);
+                  return;
+                }
+              } catch (persistentCheckError) {
+                logger.debug(`Auto-execute: Persistent execution opportunistic check skipped for ${deterministicAddress}:`, persistentCheckError);
+              }
+            }
+
+            // 5. ATOMIC CLAIM: acquire exclusive cross-tab claim using Web Locks before executing
+            recordExecutionDiagnostic('AUTO_EXECUTION_CLAIM_REQUEST', {
+              callId: String(functionDetails.callId),
+              instanceId: scopeKey,
+              toolName: functionDetails.functionName,
+              success: typeof navigator !== 'undefined' &&
+                'locks' in navigator &&
+                typeof navigator.locks?.request === 'function',
+            });
+            const claimResult = await claimExecutionAtomic(logicalCallKey, {
+              scopeKey,
+              functionName: functionDetails.functionName,
+              callId: String(functionDetails.callId),
+              contentSignature: functionDetails.contentSignature,
+              params: functionDetails.params,
+            });
+            recordExecutionDiagnostic('AUTO_EXECUTION_CLAIM_RESULT', {
+              callId: String(functionDetails.callId),
+              instanceId: scopeKey,
+              toolName: functionDetails.functionName,
+              success: claimResult.granted,
+              reason: claimResult.reason,
+            });
+
+            if (!claimResult.granted) {
+              recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+                callId: String(functionDetails.callId),
+                instanceId: scopeKey,
+                toolName: functionDetails.functionName,
+                reason: claimResult.reason,
+              });
+              logger.debug(`Auto-execute: Claim not granted (${claimResult.reason}) for ${logicalCallKey}, skipping execution.`);
+              executionTracker.cleanupBlock(blockId);
+              return;
+            }
+
+            const buttonStillExecutable =
+              isFreshAutoExecutionAllowed(functionDetails.freshToken) &&
+              getAutomationState().autoExecute === true &&
+              executeButton.isConnected &&
+              !executeButton.disabled &&
+              currentBlock.getBoundingClientRect().width > 0 &&
+              currentBlock.getBoundingClientRect().height > 0;
+            if (!buttonStillExecutable) {
+              const claim = claimResult.claim;
+              const released =
+                claim && (await releaseUnstartedExecutionClaim(logicalCallKey, claim.timestamp));
+              if (!released) {
+                logger.error(
+                  `[FunctionBlockRenderer] Could not release stale pre-dispatch claim for ${logicalCallKey}`,
+                );
+                executionTracker.cleanupBlock(blockId);
+                return;
+              }
+
+              recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+                callId: String(functionDetails.callId),
+                instanceId: scopeKey,
+                toolName: functionDetails.functionName,
+                reason: 'execute_target_unavailable_before_dispatch',
+              });
+              if (attempts < MAX_AUTO_EXECUTE_ATTEMPTS) {
+                setupAutoExecution();
+              } else {
+                executionTracker.cleanupBlock(blockId);
+              }
+              return;
+            }
+
+            recordExecutionDiagnostic('AUTO_EXECUTION_TRIGGERED', {
+              callId: String(functionDetails.callId),
+              instanceId: scopeKey,
+              toolName: functionDetails.functionName,
+            });
             logger.debug(`Auto-execute: Executing function ${functionDetails.functionName}`);
             executeButton.click();
             executionTracker.cleanupBlock(blockId);
-          } else {
-            logger.debug(`Auto-execute: Execute button not found (attempt ${attempts}/${MAX_AUTO_EXECUTE_ATTEMPTS})`);
-            if (attempts < MAX_AUTO_EXECUTE_ATTEMPTS) {
-              setupAutoExecution();
-            } else {
-              logger.debug(`Auto-execute: Giving up on block ${blockId} - button not found`);
-              executionTracker.cleanupBlock(blockId);
-            }
-          }
+          })();
         },
         autoExecuteDelay + 500, // Add base delay to the configured delay
       );
@@ -1140,28 +1356,84 @@ const AutoExecutionUtils = {
   },
 
   findReplacementBlock: (functionDetails: any): HTMLDivElement | null => {
-    const potentialBlocks = document.querySelectorAll<HTMLDivElement>('.function-block');
+    const potentialBlocks = Array.from(document.querySelectorAll<HTMLDivElement>('.function-block'));
     for (const block of potentialBlocks) {
       const preElement = block.querySelector('pre');
       if (!preElement?.textContent) continue;
 
-      const match = REGEX_CACHE.invokeMatch.exec(preElement.textContent);
-      REGEX_CACHE.invokeMatch.lastIndex = 0;
+      const text = preElement.textContent;
+      let matchName: string | null = null;
+      let matchCallId: string | null = null;
 
-      if (match && match[1] === functionDetails.functionName && match[2] === functionDetails.callId) {
-        const alreadyExecuted = getPreviousExecution(
+      // Support JSONL format
+      if (text.includes('"type"') && text.includes('function_call_start')) {
+        const jsonInfo = extractJSONFunctionInfo(text);
+        matchName = jsonInfo.functionName;
+        matchCallId = jsonInfo.callId;
+      } else {
+        // Fallback to XML format
+        const match = REGEX_CACHE.invokeMatch.exec(text);
+        REGEX_CACHE.invokeMatch.lastIndex = 0;
+        if (match) {
+          matchName = match[1];
+          matchCallId = match[2];
+        }
+      }
+
+      if (matchName === functionDetails.functionName && String(matchCallId) === String(functionDetails.callId)) {
+        const scopeKey = getScopeKey();
+        const logicalCallKey = buildLogicalCallKey(
+          scopeKey,
           functionDetails.functionName,
           functionDetails.callId,
           functionDetails.contentSignature,
         );
+        const claim = getExecutionClaim(logicalCallKey);
 
-        if (!alreadyExecuted) {
+        if (!claim || (!isTerminalStatus(claim.status) && claim.status !== 'unknown')) {
           logger.debug(`Auto-execute: Found replacement block, attempting execution.`);
           return block;
         }
       }
     }
     return null;
+  },
+
+  findExecutableBlock: (
+    functionDetails: any,
+    preferredBlock: HTMLDivElement | null,
+  ): HTMLDivElement | null => {
+    const blocks = Array.from(
+      new Set([
+        ...(preferredBlock ? [preferredBlock] : []),
+        ...Array.from(document.querySelectorAll<HTMLDivElement>('.function-block')),
+      ]),
+    );
+    const candidates = blocks.map(block => ({
+      target: block,
+      functionName: block.querySelector('.function-name-text')?.textContent?.trim() || null,
+      callId: block.querySelector('.call-id')?.textContent?.trim() || null,
+      contentSignature: block.dataset.contentSignature || null,
+      hasExecuteButton: Boolean(block.querySelector<HTMLButtonElement>('.execute-button')?.isConnected),
+      isVisible: (() => {
+        const bounds = block.getBoundingClientRect();
+        const style = getComputedStyle(block);
+        return bounds.width > 0 &&
+          bounds.height > 0 &&
+          style.display !== 'none' &&
+          style.visibility !== 'hidden';
+      })(),
+      executeButtonEnabled: (() => {
+        const button = block.querySelector<HTMLButtonElement>('.execute-button');
+        return Boolean(button?.isConnected && !button.disabled);
+      })(),
+    }));
+
+    return findAutoExecutionTarget(candidates, {
+      functionName: functionDetails.functionName,
+      callId: String(functionDetails.callId),
+      contentSignature: functionDetails.contentSignature,
+    });
   },
 };
 
@@ -1221,7 +1493,10 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   }
 
   const existingFunctionBlock = document.querySelector(`.function-block[data-block-id="${blockId}"]`);
-  if (existingFunctionBlock && existingFunctionBlock.classList.contains('function-complete')) {
+  if (
+    existingFunctionBlock?.classList.contains('function-complete') &&
+    existingFunctionBlock.querySelector('.execute-button')
+  ) {
     if (CONFIG.debug) logger.debug(`Skipping render for completed block ${blockId}`);
     return false;
   }
@@ -1273,6 +1548,15 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
     callId = jsonInfo.callId || `block-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
     description = jsonInfo.description;
     partialParameters = extractJSONParameters(rawContent);
+    recordExecutionDiagnostic('JSONL_PARSER_OUTPUT', {
+      callId,
+      instanceId: getScopeKey(),
+      toolName: functionName,
+      executionIdPresent: false,
+      executionKeyPresent: false,
+      commandPresent: Object.prototype.hasOwnProperty.call(partialParameters, 'command'),
+      argumentKeys: Object.keys(partialParameters),
+    });
   } else {
     const parsed = CacheUtils.parseContentEfficiently(block, rawContent);
     functionName = parsed.functionName;
@@ -1465,6 +1749,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   let contentSignature: string | null = null;
   if (functionInfo.isComplete && completeParameters) {
     contentSignature = generateContentSignature(functionName, completeParameters);
+    blockDiv.dataset.contentSignature = contentSignature;
   }
 
   // Replace original element on new render
@@ -1508,19 +1793,56 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
       // Setup auto-execution
       const automationState = getAutomationState();
       const autoExecuteEnabled = automationState.autoExecute;
-      if (contentSignature && !executionTracker.isFunctionExecuted(callId, contentSignature, functionName)) {
+      const alreadyExecuted =
+        !!contentSignature && executionTracker.isFunctionExecuted(callId, contentSignature, functionName);
+      recordExecutionDiagnostic('AUTO_EXECUTION_CHECK', {
+        callId: String(callId),
+        instanceId: getScopeKey(),
+        toolName: functionName,
+        autoExecuteEnabled,
+        contentSignaturePresent: !!contentSignature,
+        alreadyExecuted,
+      });
+      if (contentSignature && !alreadyExecuted) {
         if (autoExecuteEnabled !== true) {
+          recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+            callId: String(callId),
+            instanceId: getScopeKey(),
+            toolName: functionName,
+            reason: 'disabled_by_settings',
+          });
           logger.debug(`Auto-execution disabled by user settings for block ${blockId} (${functionName})`);
           return true;
         }
 
         if (executionTracker.isBlockExecuted(blockId) === true) {
+          recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+            callId: String(callId),
+            instanceId: getScopeKey(),
+            toolName: functionName,
+            reason: 'block_already_executed',
+          });
           logger.debug(`Auto-execution skipped: Block ${blockId} (${functionName}) has already been processed`);
           return true;
         }
 
+        const freshToken = freshAutoExecutionToken(block, JSON.stringify([functionName, String(callId), contentSignature]));
+        if (!freshToken) {
+          recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
+            callId: String(callId),
+            instanceId: getScopeKey(),
+            toolName: functionName,
+            reason: 'historical_or_unproven_response',
+          });
+          return true;
+        }
         executionTracker.markFunctionExecuted(callId, contentSignature, functionName);
-        executionTracker.markBlockExecuted(blockId);
+        executionTracker.markBlockExecuted(blockId); // Fresh current-turn call only.
+        recordExecutionDiagnostic('AUTO_EXECUTION_SCHEDULED', {
+          callId: String(callId),
+          instanceId: getScopeKey(),
+          toolName: functionName,
+        });
 
         logger.debug(`Setting up auto-execution for block ${blockId} (${functionName})`);
 
@@ -1529,6 +1851,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
           callId,
           contentSignature,
           params: completeParameters || {},
+          freshToken,
         };
 
         AutoExecutionUtils.setupOptimizedAutoExecution(blockId, functionDetails);
