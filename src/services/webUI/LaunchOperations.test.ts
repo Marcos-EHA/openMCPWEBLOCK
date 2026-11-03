@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { LaunchOperations } from './LaunchOperations.js'
+import { LaunchOperations, UnknownLaunchOutcomeError } from './LaunchOperations.js'
 import { WebUIServer } from './WebUIServer.js'
 
 const directories: string[] = []
@@ -52,20 +52,71 @@ describe('recoverable launch operations', () => {
     expect(restored.list()[0]).not.toHaveProperty('request')
   })
 
-  test('restart converts unfinished work to unknown and prevents another launch', async () => {
+  test('restart converts unfinished work to unknown and blocks only the same launch scope', async () => {
     const path = directory()
     const operations = new LaunchOperations(path)
+    const masterRequest = {
+      platformId: 'master', target: 'master' as const, purpose: 'user' as const, count: 1,
+    }
     let finish!: () => void
-    operations.start('test-launch-request-0003', request, async () => {
+    operations.start('test-launch-request-0003', masterRequest, async () => {
       await new Promise<void>(resolve => { finish = resolve })
     })
     await tick()
     const restored = new LaunchOperations(path)
     expect(restored.get('test-launch-request-0003')?.status).toBe('unknown')
     let calls = 0
-    expect(() => restored.start('test-launch-request-0004', request, async () => { calls++ }))
+    restored.start('test-launch-request-local-0001', {
+      platformId: 'antigravity', target: 'local', purpose: 'user', count: 1,
+    }, async () => { calls++ })
+    await tick()
+    expect(calls).toBe(1)
+    expect(() => restored.start('test-launch-request-0004', masterRequest, async () => { calls++ }))
       .toThrow('unconfirmed outcome')
-    expect(calls).toBe(0)
+    expect(calls).toBe(1)
+    finish()
+    await tick()
+  })
+
+  test('unconfirmed Master launches block only the account sessions they may have opened', async () => {
+    const path = directory()
+    const operations = new LaunchOperations(path)
+    let finish!: () => void
+    const uncertainMasterRequest = {
+      platformId: 'master',
+      target: 'master' as const,
+      purpose: 'user' as const,
+      count: 2,
+      masterSessionSourceIds: ['account-a', 'account-b'],
+    }
+    operations.start('test-master-launch-unknown-01', uncertainMasterRequest, async () => {
+      await new Promise<void>(resolve => { finish = resolve })
+    })
+    await tick()
+
+    const restored = new LaunchOperations(path)
+    expect(restored.get('test-master-launch-unknown-01')).toMatchObject({
+      status: 'unknown',
+      masterSessionSourceIds: ['account-a', 'account-b'],
+    })
+    let calls = 0
+    restored.start('test-master-launch-distinct-01', {
+      platformId: 'master',
+      target: 'master',
+      purpose: 'user',
+      count: 1,
+      masterSessionSourceIds: ['account-c'],
+    }, async () => { calls++ })
+    await tick()
+    expect(calls).toBe(1)
+    expect(() => restored.start('test-master-launch-overlap-01', {
+      platformId: 'master',
+      target: 'master',
+      purpose: 'user',
+      count: 1,
+      masterSessionSourceIds: ['account-b'],
+    }, async () => { calls++ })).toThrow('unconfirmed outcome')
+    expect(calls).toBe(1)
     finish()
     await tick()
   })
@@ -107,6 +158,54 @@ describe('recoverable launch operations', () => {
     })
   })
 
+  test('persists an unconfirmed launch as unknown and blocks same-scope retries', async () => {
+    const path = directory()
+    const operations = new LaunchOperations(path)
+    operations.start('test-launch-unknown-0001', request, async () => {
+      throw new UnknownLaunchOutcomeError('Inspect the existing Relay before retrying.')
+    })
+    await tick()
+    const restored = new LaunchOperations(path)
+    expect(restored.get('test-launch-unknown-0001')).toMatchObject({
+      status: 'unknown',
+      error: 'Inspect the existing Relay before retrying.',
+    })
+    expect(() => restored.start('test-launch-unknown-0002', request, async () => {}))
+      .toThrow('unconfirmed outcome')
+    expect(restored.reconcileUnknown('test-launch-unknown-0001')).toMatchObject({
+      status: 'reconciled',
+    })
+    restored.start('test-launch-unknown-0003', request, async () => {})
+    await tick()
+    expect(restored.get('test-launch-unknown-0003')?.status).toBe('succeeded')
+  })
+
+  test('migrates older handshake timeouts out of the misleading failed status', () => {
+    const path = directory()
+    const id = 'test-legacy-handshake-01'
+    writeFileSync(join(path, id + '.json'), JSON.stringify({
+      id,
+      status: 'failed',
+      createdAt: Date.now(),
+      finishedAt: Date.now(),
+      target: 'relay',
+      platformId: 'chatgpt',
+      error: 'Error: SA setup failed. Details: WebPromptDeliveryUnconfirmedError: Timeout waiting for response. Delivery is unconfirmed.',
+      request: { platformId: 'chatgpt', purpose: 'agent', count: 1 },
+    }))
+
+    const restored = new LaunchOperations(path)
+    expect(restored.get(id)).toMatchObject({
+      status: 'unknown',
+      purpose: 'agent',
+      error: expect.stringContaining('ACK de inicio no confirmado'),
+    })
+    expect(restored.get(id)?.error).not.toContain('SA setup failed')
+    expect(JSON.parse(readFileSync(join(path, id + '.json'), 'utf8')).status).toBe('unknown')
+    expect(() => restored.start('test-legacy-handshake-02', request, async () => {}))
+      .toThrow('unconfirmed outcome')
+  })
+
   test('HTTP acknowledges before completion and exposes protected recoverable status', async () => {
     const server = new WebUIServer(0, '127.0.0.1', directory())
     servers.push(server)
@@ -142,5 +241,42 @@ describe('recoverable launch operations', () => {
     }
     const completed = await fetch(url + '/api/launch-operations?id=' + id, { headers })
     expect((await completed.json()).operation.status).toBe('succeeded')
+  })
+
+  test('HTTP reconciliation requires same-origin confirmation and releases the launch scope', async () => {
+    const server = new WebUIServer(0, '127.0.0.1', directory())
+    servers.push(server)
+    server.setHandlers({ onLaunch: async () => {
+      throw new UnknownLaunchOutcomeError('Inspect the Relay.')
+    } })
+    await server.start()
+    const url = 'http://127.0.0.1:' + server.getListeningPort()
+    const headers = { Origin: url, 'Content-Type': 'application/json' }
+    const requestId = 'test-http-unknown-001'
+    const accepted = await fetch(url + '/api/launch?async=1', {
+      method: 'POST', headers,
+      body: JSON.stringify({ ...request, requestId }),
+      signal: AbortSignal.timeout(3000),
+    })
+    expect(accepted.status).toBe(202)
+    await tick()
+
+    const crossOrigin = await fetch(url + '/api/launch-operations/reconcile', {
+      method: 'POST',
+      headers: { ...headers, Origin: 'http://other.invalid' },
+      body: JSON.stringify({ operationId: requestId, inspected: true }),
+    })
+    expect(crossOrigin.status).toBe(403)
+    const unconfirmed = await fetch(url + '/api/launch-operations/reconcile', {
+      method: 'POST', headers,
+      body: JSON.stringify({ operationId: requestId, inspected: false }),
+    })
+    expect(unconfirmed.status).toBe(400)
+    const reconciled = await fetch(url + '/api/launch-operations/reconcile', {
+      method: 'POST', headers,
+      body: JSON.stringify({ operationId: requestId, inspected: true }),
+    })
+    expect(reconciled.status).toBe(200)
+    expect((await reconciled.json()).operation.status).toBe('reconciled')
   })
 })

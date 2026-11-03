@@ -14,24 +14,51 @@
  * Workers learn about them via the collaborative startup prompt.
  */
 
+import { randomUUID } from 'node:crypto'
 import { collaborationStore } from './CollaborationStore.js'
 import type { SimpleTool } from '../mcpServer/ToolAdapter.js'
 
 // ─── Worker identity resolution ─────────────────────────────────
 
+export interface CollaborationWorkerContext {
+  workerId: string
+  workerPlatform: string
+  taskId: string
+}
+
+const activeWorkerCapabilities = new Map<string, CollaborationWorkerContext>()
+
+export function createWorkerCollaborationCapability(context: CollaborationWorkerContext): string {
+  const token = randomUUID()
+  activeWorkerCapabilities.set(token, context)
+  return token
+}
+
+export function revokeWorkerCollaborationCapability(token: string): void {
+  activeWorkerCapabilities.delete(token)
+}
+
 /**
- * Extracts workerId and platform from execution context.
- * In multi-agent mode, each instance has a unique agentId and platform.
- * Falls back to 'unknown' if not in multi-agent context.
+ * The coordinated worker route uses an unguessable, short-lived capability.
+ * Legacy non-coordinated callers retain their explicit identity arguments.
  */
 function resolveWorkerIdentity(args: Record<string, unknown>): {
   workerId: string
   workerPlatform: string
+  taskId?: string
 } {
-  return {
-    workerId: typeof args.worker_id === 'string' ? args.worker_id : 'unknown',
-    workerPlatform: typeof args.worker_platform === 'string' ? args.worker_platform : 'unknown',
+  if (typeof args.worker_token === 'string') {
+    const context = activeWorkerCapabilities.get(args.worker_token)
+    if (!context) throw new Error('Worker collaboration capability is invalid or expired.')
+    return context
   }
+
+  const workerId = typeof args.worker_id === 'string' ? args.worker_id.trim() : ''
+  const workerPlatform = typeof args.worker_platform === 'string' ? args.worker_platform.trim() : ''
+  if (!workerId || !workerPlatform) {
+    throw new Error('Provide worker_token for a coordinated assignment or both legacy worker_id and worker_platform.')
+  }
+  return { workerId, workerPlatform }
 }
 
 // ─── Tool definitions ───────────────────────────────────────────
@@ -67,17 +94,21 @@ export function getCollaborationTools(): SimpleTool[] {
           },
           worker_id: {
             type: 'string',
-            description: 'Your worker identifier (provided in your assignment)',
+            description: 'Legacy callers only. Coordinated assignments use worker_token; do not supply an identity.',
           },
           worker_platform: {
             type: 'string',
-            description: 'Your platform name (e.g., chatgpt, claude, gemini)',
+            description: 'Legacy callers only. Coordinated assignments use worker_token; do not supply a platform.',
+          },
+          worker_token: {
+            type: 'string',
+            description: 'Short-lived capability token included in a coordinated worker assignment.',
           },
         },
-        required: ['topic', 'finding', 'confidence', 'worker_id', 'worker_platform'],
+        required: ['topic', 'finding', 'confidence'],
       },
       execute: async (args: Record<string, unknown>): Promise<string> => {
-        const { workerId, workerPlatform } = resolveWorkerIdentity(args)
+        const { workerId, workerPlatform, taskId } = resolveWorkerIdentity(args)
         const topic = String(args.topic ?? '')
         const finding = String(args.finding ?? '')
         const confidence = (args.confidence as 'alta' | 'media' | 'baja') ?? 'media'
@@ -92,6 +123,7 @@ export function getCollaborationTools(): SimpleTool[] {
         }
 
         const entry = collaborationStore.addFinding({
+          taskId,
           workerId,
           workerPlatform,
           topic,
@@ -134,17 +166,21 @@ export function getCollaborationTools(): SimpleTool[] {
           },
           worker_id: {
             type: 'string',
-            description: 'Your worker identifier (provided in your assignment)',
+            description: 'Legacy callers only. Coordinated assignments use worker_token; do not supply an identity.',
           },
           worker_platform: {
             type: 'string',
-            description: 'Your platform name (e.g., chatgpt, claude, gemini)',
+            description: 'Legacy callers only. Coordinated assignments use worker_token; do not supply a platform.',
+          },
+          worker_token: {
+            type: 'string',
+            description: 'Short-lived capability token included in a coordinated worker assignment.',
           },
         },
-        required: ['need', 'reason', 'worker_id', 'worker_platform'],
+        required: ['need', 'reason'],
       },
       execute: async (args: Record<string, unknown>): Promise<string> => {
-        const { workerId, workerPlatform } = resolveWorkerIdentity(args)
+        const { workerId, workerPlatform, taskId } = resolveWorkerIdentity(args)
         const need = String(args.need ?? '')
         const reason = String(args.reason ?? '')
         const callId = typeof args.call_id === 'string' ? args.call_id : `auto-${Date.now()}`
@@ -157,7 +193,9 @@ export function getCollaborationTools(): SimpleTool[] {
         }
 
         // Check if there are already findings that match the request
-        const allFindings = collaborationStore.getFindings()
+        const allFindings = taskId
+          ? collaborationStore.getFindings(taskId)
+          : collaborationStore.getFindings().filter(finding => finding.taskId === undefined)
         const needLower = need.toLowerCase()
         const relevantFindings = allFindings.filter(f =>
           f.workerId !== workerId && (
@@ -170,6 +208,7 @@ export function getCollaborationTools(): SimpleTool[] {
         if (relevantFindings.length > 0) {
           // Immediately fulfill from existing findings
           const entry = collaborationStore.addRequest({
+            taskId,
             workerId,
             workerPlatform,
             need,
@@ -183,11 +222,7 @@ export function getCollaborationTools(): SimpleTool[] {
             finding: f.finding,
             confidence: f.confidence,
           }))
-          collaborationStore.fulfillRequest(
-            entry.id,
-            'orchestrator-auto',
-            JSON.stringify(fulfillData),
-          )
+          collaborationStore.fulfillRequest(entry.id, 'orchestrator-auto', JSON.stringify(fulfillData))
 
           return JSON.stringify({
             success: true,
@@ -200,6 +235,7 @@ export function getCollaborationTools(): SimpleTool[] {
 
         // No matching findings yet — register as pending
         const entry = collaborationStore.addRequest({
+          taskId,
           workerId,
           workerPlatform,
           need,
@@ -236,17 +272,21 @@ export function getCollaborationTools(): SimpleTool[] {
           },
           worker_id: {
             type: 'string',
-            description: 'Your worker identifier (provided in your assignment)',
+            description: 'Legacy callers only. Coordinated assignments use worker_token; do not supply an identity.',
           },
           worker_platform: {
             type: 'string',
-            description: 'Your platform name (e.g., chatgpt, claude, gemini)',
+            description: 'Legacy callers only. Coordinated assignments use worker_token; do not supply a platform.',
+          },
+          worker_token: {
+            type: 'string',
+            description: 'Short-lived capability token included in a coordinated worker assignment.',
           },
         },
-        required: ['description', 'severity', 'worker_id', 'worker_platform'],
+        required: ['description', 'severity'],
       },
       execute: async (args: Record<string, unknown>): Promise<string> => {
-        const { workerId, workerPlatform } = resolveWorkerIdentity(args)
+        const { workerId, workerPlatform, taskId } = resolveWorkerIdentity(args)
         const description = String(args.description ?? '')
         const severity = (args.severity as 'alta' | 'media' | 'baja') ?? 'media'
         const callId = typeof args.call_id === 'string' ? args.call_id : `auto-${Date.now()}`
@@ -259,6 +299,7 @@ export function getCollaborationTools(): SimpleTool[] {
         }
 
         const entry = collaborationStore.addIssue({
+          taskId,
           workerId,
           workerPlatform,
           description,

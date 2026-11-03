@@ -12,6 +12,7 @@ import {
   ensureSAExtensionLoaded,
   findSAExtensionId,
   findExistingSAExtensionContext,
+  inspectConversationFlowSurface,
   waitForPlatformPageTarget,
   getInstanceIdentity,
   shouldStartChromeMinimized,
@@ -19,11 +20,12 @@ import {
 } from './ChromeCDP.js'
 
 interface FakeChromeOptions {
-  contexts?: Array<{ id: number; name: string; origin: string }>
-  evaluate?: (expression: string) => unknown
+  contexts?: Array<{ id: number; name: string; origin: string; frameId?: string }>
+  evaluate?: (expression: string, contextId?: number) => unknown
   loadedExtensionId?: string
   initialServiceWorkerId?: string
   serviceWorkerManifestName?: string
+  serviceWorkerManifest?: Record<string, unknown>
   serviceWorkerIdentity?: Record<string, unknown> | null
 }
 
@@ -97,7 +99,7 @@ async function startFakeChrome(
             params: {
               context: {
                 ...context,
-                auxData: { isDefault: false, frameId: 'test-page' },
+                auxData: { isDefault: false, frameId: context.frameId ?? 'test-page' },
               },
             },
           }))
@@ -105,6 +107,8 @@ async function startFakeChrome(
       }
       const result = message.method === 'Page.captureScreenshot'
         ? { data: '/9j/2Q==' }
+        : message.method === 'Page.getFrameTree'
+          ? { frameTree: { frame: { id: 'arena-main' } } }
         : message.method === 'Target.getTargets'
           ? {
             targetInfos: [
@@ -134,12 +138,14 @@ async function startFakeChrome(
                     ? JSON.stringify({
                       id: loadedExtensionId ?? options.initialServiceWorkerId,
                       name: options.serviceWorkerManifestName ?? 'MCP SuperAssistant',
+                      ...options.serviceWorkerManifest,
                     })
                     : (JSON.parse(raw.toString()) as { params?: { expression?: string } })
                       .params?.expression?.includes("chrome.storage.local.get('mcp:instance-identity')")
                       ? JSON.stringify(options.serviceWorkerIdentity ?? null)
                     : options.evaluate?.(
                       (JSON.parse(raw.toString()) as { params?: { expression?: string } }).params?.expression ?? '',
+                      (JSON.parse(raw.toString()) as { params?: { contextId?: number } }).params?.contextId,
                     ) ?? null,
                 },
               }
@@ -177,6 +183,41 @@ async function startFakeChrome(
     },
   }
 }
+
+describe('Relay conversation flow inspection', () => {
+  test('uses the connected platform tab to inspect structural conversation signals', async () => {
+    const chrome = await startFakeChrome(
+      [{ id: 'platform', url: 'https://chatgpt.com/' }],
+      {
+        evaluate: () => ({
+          preElementCount: 2,
+          codeElementCount: 1,
+          completeFunctionCallCandidateCount: 1,
+          renderedFunctionCallCount: 1,
+          executableFunctionCallCount: 1,
+          unrenderedFunctionCallCount: 0,
+          candidateTags: ['PRE'],
+        }),
+      },
+    )
+    try {
+      const result = await inspectConversationFlowSurface(chrome.port, 'chatgpt')
+      expect(result).toEqual({
+        available: true,
+        platformTabCount: 1,
+        preElementCount: 2,
+        codeElementCount: 1,
+        completeFunctionCallCandidateCount: 1,
+        renderedFunctionCallCount: 1,
+        executableFunctionCallCount: 1,
+        unrenderedFunctionCallCount: 0,
+        candidateTags: ['PRE'],
+      })
+    } finally {
+      await chrome.close()
+    }
+  })
+})
 
 describe('CDP execution-context inspection', () => {
   test('discovers locally loaded SuperAssistant by its manifest when Chrome gives it a dynamic ID', async () => {
@@ -269,6 +310,68 @@ describe('CDP execution-context inspection', () => {
     }
   })
 
+  test('Arena reuses the SuperAssistant context from the main frame, not an iframe', async () => {
+    const evaluatedContexts: number[] = []
+    const chrome = await startFakeChrome(
+      [{ id: 'platform', url: 'https://arena.ai/text/direct?model_a=max' }],
+      {
+        contexts: [
+          {
+            id: 41,
+            name: 'MCP SuperAssistant',
+            origin: 'chrome-extension://aklgcdphknfhpmhdplmkgmjemojchcea',
+            frameId: 'arena-recaptcha',
+          },
+          {
+            id: 42,
+            name: 'MCP SuperAssistant',
+            origin: 'chrome-extension://aklgcdphknfhpmhdplmkgmjemojchcea',
+            frameId: 'arena-main',
+          },
+        ],
+        evaluate: (_expression, contextId) => {
+          if (contextId !== undefined) evaluatedContexts.push(contextId)
+          return contextId === 42 ? { available: true } : { available: false }
+        },
+      },
+    )
+    try {
+      await expect(findExistingSAExtensionContext(chrome.port, 'arena')).resolves.toEqual({
+        extensionId: 'aklgcdphknfhpmhdplmkgmjemojchcea',
+        requiresPageReload: false,
+      })
+      expect(evaluatedContexts).toEqual([42])
+      expect(chrome.methods).toContain('Page.getFrameTree')
+    } finally {
+      await chrome.close()
+    }
+  })
+
+  test('Arena forces a reload when SuperAssistant is only present in an iframe', async () => {
+    const chrome = await startFakeChrome(
+      [{ id: 'platform', url: 'https://arena.ai/text/direct?model_a=max' }],
+      {
+        contexts: [{
+          id: 41,
+          name: 'MCP SuperAssistant',
+          origin: 'chrome-extension://aklgcdphknfhpmhdplmkgmjemojchcea',
+          frameId: 'arena-recaptcha',
+        }],
+        evaluate: () => ({ available: true }),
+      },
+    )
+    try {
+      await expect(findExistingSAExtensionContext(chrome.port, 'arena')).resolves.toEqual({
+        extensionId: 'aklgcdphknfhpmhdplmkgmjemojchcea',
+        requiresPageReload: true,
+      })
+      expect(chrome.methods).not.toContain('Runtime.evaluate')
+      expect(chrome.methods).toContain('Page.getFrameTree')
+    } finally {
+      await chrome.close()
+    }
+  })
+
   test('requests a page reload for an installed but invalidated SuperAssistant context', async () => {
     const chrome = await startFakeChrome(
       [{ id: 'platform', url: 'https://chatgpt.com/' }],
@@ -328,6 +431,56 @@ describe('CDP execution-context inspection', () => {
     }
   })
 
+  test('selects Arena Direct Chat over an earlier Arena tab on another route', async () => {
+    const chrome = await startFakeChrome([
+      { id: 'arena-home', url: 'https://arena.ai/' },
+      { id: 'arena-direct', url: 'https://arena.ai/text/direct?model_a=max' },
+    ])
+    try {
+      await expect(waitForPlatformPageTarget(chrome.port, 'arena'))
+        .resolves.toMatchObject({ id: 'arena-direct' })
+    } finally {
+      await chrome.close()
+    }
+  })
+
+  test('selects a saved Arena conversation route for SuperAssistant setup', async () => {
+    const chrome = await startFakeChrome([
+      { id: 'arena-home', url: 'https://arena.ai/' },
+      { id: 'arena-conversation', url: 'https://arena.ai/c/conversation-id' },
+    ])
+    try {
+      await expect(waitForPlatformPageTarget(chrome.port, 'arena'))
+        .resolves.toMatchObject({ id: 'arena-conversation' })
+    } finally {
+      await chrome.close()
+    }
+  })
+
+  test('does not mistake an Arena page outside Direct Chat for the platform target', async () => {
+    const chrome = await startFakeChrome([
+      { id: 'arena-home', url: 'https://arena.ai/' },
+    ])
+    try {
+      await expect(waitForPlatformPageTarget(chrome.port, 'arena', 40, 10))
+        .rejects.toThrow('observed page routes: arena.ai/')
+    } finally {
+      await chrome.close()
+    }
+  })
+
+  test('does not mistake an Arena Battle route for a saved conversation', async () => {
+    const chrome = await startFakeChrome([
+      { id: 'arena-battle', url: 'https://arena.ai/battle' },
+    ])
+    try {
+      await expect(waitForPlatformPageTarget(chrome.port, 'arena', 40, 10))
+        .rejects.toThrow('observed page routes: arena.ai/battle')
+    } finally {
+      await chrome.close()
+    }
+  })
+
   test('requests a page reload after loading SuperAssistant into a new Chrome profile', async () => {
     const chrome = await startFakeChrome(
       [{ id: 'platform', url: 'https://chatgpt.com/' }],
@@ -347,6 +500,110 @@ describe('CDP execution-context inspection', () => {
         requiresPageReload: true,
       })
       expect(chrome.methods).toContain('Extensions.loadUnpacked')
+    } finally {
+      if (previousSAPath === undefined) delete process.env.OPENMCP_SA_PATH
+      else process.env.OPENMCP_SA_PATH = previousSAPath
+      rmSync(extensionDir, { recursive: true, force: true })
+      await chrome.close()
+    }
+  })
+
+  test('loads the Arena-compatible local extension instead of reusing an older service worker', async () => {
+    const chrome = await startFakeChrome(
+      [{ id: 'platform', url: 'https://arena.ai/text/direct?model_a=max' }],
+      {
+        initialServiceWorkerId: 'aklgcdphknfhpmhdplmkgmjemojchcea',
+        serviceWorkerManifestName: 'MCP SuperAssistant',
+        serviceWorkerManifest: { content_scripts: [] },
+        contexts: [],
+        loadedExtensionId: 'local-arena-extension',
+      },
+    )
+    const extensionDir = mkdtempSync(join(tmpdir(), 'openmcp-chrome-extension-test-'))
+    const previousSAPath = process.env.OPENMCP_SA_PATH
+    writeFileSync(join(extensionDir, 'manifest.json'), JSON.stringify({
+      content_scripts: [{
+        matches: ['*://arena.ai/text/direct*', '*://arena.ai/c/*'],
+      }],
+    }))
+    process.env.OPENMCP_SA_PATH = extensionDir
+    try {
+      const context = await ensureSAExtensionLoaded(chrome.port, 'arena')
+      expect(context).toEqual({
+        extensionId: 'local-arena-extension',
+        requiresPageReload: true,
+      })
+      expect(chrome.methods).toContain('Extensions.loadUnpacked')
+    } finally {
+      if (previousSAPath === undefined) delete process.env.OPENMCP_SA_PATH
+      else process.env.OPENMCP_SA_PATH = previousSAPath
+      rmSync(extensionDir, { recursive: true, force: true })
+      await chrome.close()
+    }
+  })
+
+  test('reuses an active extension when its manifest supports Arena Direct Chat and conversations', async () => {
+    const chrome = await startFakeChrome(
+      [{ id: 'platform', url: 'https://arena.ai/text/direct?model_a=max' }],
+      {
+        initialServiceWorkerId: 'aklgcdphknfhpmhdplmkgmjemojchcea',
+        serviceWorkerManifestName: 'MCP SuperAssistant',
+        serviceWorkerManifest: {
+          content_scripts: [{
+            matches: ['*://arena.ai/text/direct*', '*://arena.ai/c/*'],
+          }],
+        },
+        contexts: [],
+      },
+    )
+    try {
+      const context = await ensureSAExtensionLoaded(chrome.port, 'arena')
+      expect(context).toEqual({
+        extensionId: 'aklgcdphknfhpmhdplmkgmjemojchcea',
+        requiresPageReload: true,
+      })
+      expect(chrome.methods).not.toContain('Extensions.loadUnpacked')
+    } finally {
+      await chrome.close()
+    }
+  })
+
+  test('rejects a local extension bundle without Arena Direct Chat support', async () => {
+    const chrome = await startFakeChrome(
+      [{ id: 'platform', url: 'https://arena.ai/text/direct?model_a=max' }],
+      { contexts: [], loadedExtensionId: 'local-extension' },
+    )
+    const extensionDir = mkdtempSync(join(tmpdir(), 'openmcp-chrome-extension-test-'))
+    const previousSAPath = process.env.OPENMCP_SA_PATH
+    writeFileSync(join(extensionDir, 'manifest.json'), JSON.stringify({ content_scripts: [] }))
+    process.env.OPENMCP_SA_PATH = extensionDir
+    try {
+      await expect(ensureSAExtensionLoaded(chrome.port, 'arena'))
+        .rejects.toThrow('does not include the Arena Direct Chat content script')
+      expect(chrome.methods).not.toContain('Extensions.loadUnpacked')
+    } finally {
+      if (previousSAPath === undefined) delete process.env.OPENMCP_SA_PATH
+      else process.env.OPENMCP_SA_PATH = previousSAPath
+      rmSync(extensionDir, { recursive: true, force: true })
+      await chrome.close()
+    }
+  })
+
+  test('rejects a local extension that injects on Direct Chat but not conversations', async () => {
+    const chrome = await startFakeChrome(
+      [{ id: 'platform', url: 'https://arena.ai/text/direct?model_a=max' }],
+      { contexts: [], loadedExtensionId: 'local-extension' },
+    )
+    const extensionDir = mkdtempSync(join(tmpdir(), 'openmcp-chrome-extension-test-'))
+    const previousSAPath = process.env.OPENMCP_SA_PATH
+    writeFileSync(join(extensionDir, 'manifest.json'), JSON.stringify({
+      content_scripts: [{ matches: ['*://arena.ai/text/direct*'] }],
+    }))
+    process.env.OPENMCP_SA_PATH = extensionDir
+    try {
+      await expect(ensureSAExtensionLoaded(chrome.port, 'arena'))
+        .rejects.toThrow('does not include the Arena Direct Chat content script')
+      expect(chrome.methods).not.toContain('Extensions.loadUnpacked')
     } finally {
       if (previousSAPath === undefined) delete process.env.OPENMCP_SA_PATH
       else process.env.OPENMCP_SA_PATH = previousSAPath

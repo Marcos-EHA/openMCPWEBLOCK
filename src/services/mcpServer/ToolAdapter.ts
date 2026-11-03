@@ -106,8 +106,8 @@ function getToolDescription(tool: Tool): string {
     WebSearch: 'Search the web and return results.',
     WebFetch: 'Fetch content from a URL and return it.',
     // Notebooks & todos
-    TodoRead: 'Read the current todo/task list.',
-    TodoWrite: 'Update the todo/task list.',
+    TodoRead: 'Read a standalone TODO.md scratch list. Use workspace_canvas_get_register for shared project work.',
+    TodoWrite: 'Update a standalone TODO.md scratch list; do not mirror the shared project Canvas register here.',
     NotebookRead: 'Read a Jupyter notebook.',
     NotebookEdit: 'Edit cells in a Jupyter notebook.',
     // Task management
@@ -605,22 +605,22 @@ export function getOpenWeblockCoreTools(): SimpleTool[] {
     },
     {
       name: 'TodoRead',
-      description: 'Read the project todo/task list.',
+      description: 'Read a standalone TODO.md scratch list. Use workspace_canvas_get_register for shared project tasks.',
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Path to todo file (defaults to TODO.md)' },
+          path: { type: 'string', description: 'Path to standalone scratch TODO file (defaults to TODO.md).' },
         },
       },
       execute: todoReadExec,
     },
     {
       name: 'TodoWrite',
-      description: 'Update the project todo/task list.',
+      description: 'Update a standalone TODO.md scratch list; do not mirror the shared project Canvas register here.',
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Path to todo file' },
+          path: { type: 'string', description: 'Path to standalone scratch TODO file.' },
           content: { type: 'string', description: 'New todo content' },
         },
         required: ['content'],

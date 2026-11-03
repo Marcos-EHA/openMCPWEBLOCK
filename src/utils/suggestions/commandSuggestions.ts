@@ -261,6 +261,13 @@ function findMatchedAlias(
 type McpSuggestionMetadata = {
   mcpSubcommand: string
   executeOnAccept: boolean
+  inputValue?: string
+}
+
+export type MasterSessionSuggestionSource = {
+  id: string
+  name: string
+  platformId: string
 }
 
 const MCP_SUBCOMMANDS: Array<{
@@ -271,15 +278,21 @@ const MCP_SUBCOMMANDS: Array<{
 }> = [
   { input: 'status', description: 'Ver estado del puente MCP y de los agentes Web Relay', executeOnAccept: true },
   { input: 'ask <tarea>', insertInput: 'ask', description: 'Delegar una tarea al coordinador y a las workers Web Relay', executeOnAccept: false },
-  { input: 'sentinel', description: 'Abrir la consola y configuraciÃ³n de Sentinel', executeOnAccept: true },
+  { input: 'sentinel', description: 'Abrir la consola y configuración de Sentinel', executeOnAccept: true },
   { input: 'recover', description: 'Reconectar instancias Web Relay ya abiertas', executeOnAccept: true },
   { input: 'lienzo', description: 'Activar o desactivar el panel de colaboracion TUI', executeOnAccept: true },
   { input: 'workspace', description: 'Iniciar la web UI del workspace en :3007', executeOnAccept: true },
   { input: 'workspace stop', description: 'Detener la web UI', executeOnAccept: true },
   { input: 'set-mode api', description: 'Usar herramientas MCP/API', executeOnAccept: true },
   { input: 'set-mode web', description: 'Configurar y lanzar instancias ChatGPT Web', executeOnAccept: true },
-  { input: 'set-mode auto', description: 'Seleccionar automÃ¡ticamente el modo de ejecuciÃ³n', executeOnAccept: true },
-  { input: 'master-session', description: 'Listar estado de las fuentes de sesiÃ³n Master', executeOnAccept: true },
+  { input: 'set-mode auto', description: 'Seleccionar automáticamente el modo de ejecución', executeOnAccept: true },
+  { input: 'master-session', description: 'Listar estado de las fuentes de sesión Master', executeOnAccept: true },
+  {
+    input: 'master-session remove <id>',
+    insertInput: 'master-session remove',
+    description: 'Elige una fuente por nombre/ID para quitarla; conserva su perfil de Chrome',
+    executeOnAccept: false,
+  },
   {
     input: 'master-session add --platform claude [nombre]',
     insertInput: 'master-session add --platform claude',
@@ -299,6 +312,18 @@ const MCP_SUBCOMMANDS: Array<{
     executeOnAccept: false,
   },
   {
+    input: 'master-session add --platform kimi [nombre]',
+    insertInput: 'master-session add --platform kimi',
+    description: 'Crear un perfil Master Kimi; el nombre es opcional',
+    executeOnAccept: false,
+  },
+  {
+    input: 'master-session add --platform arena [nombre]',
+    insertInput: 'master-session add --platform arena',
+    description: 'Crear un perfil Master Arena.ai; el nombre es opcional',
+    executeOnAccept: false,
+  },
+  {
     input: 'master-session add [nombre]',
     insertInput: 'master-session add',
     description: 'Crear un perfil Master ChatGPT; el nombre es opcional',
@@ -313,22 +338,55 @@ const MCP_SUBCOMMANDS: Array<{
   {
     input: 'master-session status <id>',
     insertInput: 'master-session status',
-    description: 'Consultar el estado de autenticaciÃ³n de una fuente Master',
+    description: 'Consultar el estado de autenticación de una fuente Master',
     executeOnAccept: false,
   },
   { input: 'enable', description: 'Activar todos los servidores MCP', executeOnAccept: true },
-  { input: 'enable <servidor>', insertInput: 'enable', description: 'Activar un servidor MCP especÃ­fico', executeOnAccept: false },
+  { input: 'enable <servidor>', insertInput: 'enable', description: 'Activar un servidor MCP específico', executeOnAccept: false },
   { input: 'disable', description: 'Desactivar todos los servidores MCP', executeOnAccept: true },
-  { input: 'disable <servidor>', insertInput: 'disable', description: 'Desactivar un servidor MCP especÃ­fico', executeOnAccept: false },
-  { input: 'reconnect <servidor>', insertInput: 'reconnect', description: 'Reconectar un servidor MCP especÃ­fico', executeOnAccept: false },
-  { input: 'no-redirect', description: 'Abrir la configuraciÃ³n MCP completa', executeOnAccept: true },
+  { input: 'disable <servidor>', insertInput: 'disable', description: 'Desactivar un servidor MCP específico', executeOnAccept: false },
+  { input: 'reconnect <servidor>', insertInput: 'reconnect', description: 'Reconectar un servidor MCP específico', executeOnAccept: false },
+  { input: 'no-redirect', description: 'Abrir la configuración MCP completa', executeOnAccept: true },
 ]
 
-function generateMcpSubcommandSuggestions(input: string): SuggestionItem[] | null {
+function generateMcpSubcommandSuggestions(
+  input: string,
+  masterSessionSources?: MasterSessionSuggestionSource[],
+): SuggestionItem[] | null {
   const match = /^mcp(?:\s+(.*))?$/i.exec(input.slice(1))
   if (!match) return null
 
   const rawQuery = match[1] ?? ''
+  const removeMatch = /^master-session\s+remove(?:\s+(.*))?$/i.exec(rawQuery)
+  if (removeMatch && masterSessionSources) {
+    const sourceQuery = (removeMatch[1] ?? '').trim().toLocaleLowerCase()
+    const removableSources = masterSessionSources
+      .filter(source => source.id !== 'loco-verde')
+      .filter(source =>
+        !sourceQuery ||
+        source.id.toLocaleLowerCase().startsWith(sourceQuery) ||
+        source.name.toLocaleLowerCase().startsWith(sourceQuery),
+      )
+    if (removableSources.length === 0) {
+      return [{
+        id: 'mcp-master-session-remove:none',
+        displayText: 'No hay fuentes Master eliminables',
+        description: 'La fuente predeterminada loco-verde está protegida',
+      }]
+    }
+
+    return removableSources.map(source => ({
+        id: `mcp-master-session-remove:${source.id}`,
+        displayText: `${source.name} (${source.id})`,
+        description: `Quitar fuente ${source.platformId}; conserva su perfil de Chrome`,
+        metadata: {
+          mcpSubcommand: `master-session remove ${source.id}`,
+          executeOnAccept: true,
+          inputValue: `/mcp master-session remove ${source.id} `,
+        } satisfies McpSuggestionMetadata,
+      }))
+  }
+
   const query = rawQuery.trimStart().toLowerCase()
   if (
     query &&
@@ -414,13 +472,14 @@ function ensureUniqueSuggestionIds(items: SuggestionItem[]): SuggestionItem[] {
 export function generateCommandSuggestions(
   input: string,
   commands: Command[],
+  masterSessionSources?: MasterSessionSuggestionSource[],
 ): SuggestionItem[] {
   // Only process command input
   if (!isCommandInput(input)) {
     return []
   }
 
-  const mcpSuggestions = generateMcpSubcommandSuggestions(input)
+  const mcpSuggestions = generateMcpSubcommandSuggestions(input, masterSessionSources)
   if (mcpSuggestions !== null) {
     return mcpSuggestions
   }
@@ -638,11 +697,16 @@ export function applyCommandSuggestion(
   setCursorOffset: (offset: number) => void,
   onSubmit: (value: string, isSubmittingSlashCommand?: boolean) => void,
 ): void {
-  if (typeof suggestion !== 'string' && suggestion.id.startsWith('mcp-subcommand:')) {
+  if (
+    typeof suggestion !== 'string' &&
+    (suggestion.id.startsWith('mcp-subcommand:') ||
+      suggestion.id.startsWith('mcp-master-session-remove:'))
+  ) {
     const metadata = suggestion.metadata as McpSuggestionMetadata | undefined
     if (!metadata || typeof metadata.mcpSubcommand !== 'string') return
 
-    const newInput = `/mcp ${metadata.mcpSubcommand}${metadata.executeOnAccept ? '' : ' '}`
+    const newInput = metadata.inputValue ??
+      `/mcp ${metadata.mcpSubcommand}${metadata.executeOnAccept ? '' : ' '}`
     onInputChange(newInput)
     setCursorOffset(newInput.length)
     if (shouldExecute && metadata.executeOnAccept) {

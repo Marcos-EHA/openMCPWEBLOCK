@@ -14,9 +14,16 @@ describe('MCP subcommand suggestions', () => {
     expect(suggestions.map(item => item.displayText)).toContain('/mcp recover')
     expect(suggestions.map(item => item.displayText)).toContain('/mcp set-mode web')
     expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session')
+    expect(suggestions.find(item => item.displayText === '/mcp master-session')?.description)
+      .toBe('Listar estado de las fuentes de sesión Master')
+    expect(suggestions.find(item => item.displayText === '/mcp master-session status <id>')?.description)
+      .toBe('Consultar el estado de autenticación de una fuente Master')
     expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session add --platform claude [nombre]')
     expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session add --platform zai [nombre]')
     expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session add --platform chatx [nombre]')
+    expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session add --platform kimi [nombre]')
+    expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session add --platform arena [nombre]')
+    expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session remove <id>')
     expect(suggestions.map(item => item.displayText)).not.toContain('/mcp')
     expect(suggestions.every(item => Boolean(item.description))).toBe(true)
   })
@@ -27,6 +34,51 @@ describe('MCP subcommand suggestions', () => {
     expect(suggestions.map(item => item.displayText)).toEqual(['/mcp set-mode web'])
   })
 
+  test('shows Master Session removal in the visible suggestions while typing its name', () => {
+    const suggestions = generateCommandSuggestions('/mcp mas', [])
+
+    expect(suggestions.slice(0, 5).map(item => item.displayText))
+      .toContain('/mcp master-session remove <id>')
+    expect(generateCommandSuggestions('/mcp master-session rem', []).map(item => item.displayText))
+      .toEqual(['/mcp master-session remove <id>'])
+  })
+
+  test('lists registered Master Sessions and inserts the selected source ID', () => {
+    const sources = [
+      { id: 'loco-verde', name: 'Loco Verde', platformId: 'chatgpt' },
+      { id: 'edu', name: 'Edu', platformId: 'claude' },
+      { id: 'work-chatgpt', name: 'Work ChatGPT', platformId: 'chatgpt' },
+    ]
+    const suggestions = generateCommandSuggestions('/mcp master-session remove ', [], sources)
+    const eduSuggestion = suggestions.find(item => item.id === 'mcp-master-session-remove:edu')
+    const filtered = generateCommandSuggestions('/mcp master-session remove E', [], sources)
+
+    expect(suggestions.map(item => item.displayText)).toEqual([
+      'Edu (edu)',
+      'Work ChatGPT (work-chatgpt)',
+    ])
+    expect(filtered.map(item => item.displayText)).toEqual(['Edu (edu)'])
+    expect(eduSuggestion).toBeDefined()
+
+    const changes: string[] = []
+    const submitted: Array<[string, boolean | undefined]> = []
+    applyCommandSuggestion(
+      eduSuggestion!,
+      true,
+      [],
+      value => changes.push(value),
+      () => {},
+      (value, isSlashCommand) => submitted.push([value, isSlashCommand]),
+    )
+    expect(changes).toEqual([])
+    expect(submitted).toEqual([['/mcp master-session remove edu ', true]])
+    expect(generateCommandSuggestions(
+      '/mcp master-session remove ',
+      [],
+      [sources[0]!],
+    ).map(item => item.displayText)).toEqual(['No hay fuentes Master eliminables'])
+  })
+
   test('shows Claude Master Session creation when completing the nested subcommand', () => {
     const suggestions = generateCommandSuggestions('/mcp master-session ', [])
     expect(suggestions.map(item => item.displayText))
@@ -35,6 +87,10 @@ describe('MCP subcommand suggestions', () => {
       .toContain('/mcp master-session add --platform zai [nombre]')
     expect(suggestions.map(item => item.displayText))
       .toContain('/mcp master-session add --platform chatx [nombre]')
+    expect(suggestions.map(item => item.displayText))
+      .toContain('/mcp master-session add --platform arena [nombre]')
+    expect(suggestions.map(item => item.displayText))
+      .toContain('/mcp master-session remove <id>')
   })
 
   test('filters Z.ai Master Session creation by platform while completing its command', () => {

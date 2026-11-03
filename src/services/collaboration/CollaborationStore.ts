@@ -23,6 +23,7 @@ export type FindingConfidence = 'alta' | 'media' | 'baja'
 export interface CollaborationFinding {
   id: string
   type: 'finding'
+  taskId?: string
   workerId: string
   workerPlatform: string
   topic: string
@@ -36,6 +37,7 @@ export interface CollaborationFinding {
 export interface CollaborationRequest {
   id: string
   type: 'request'
+  taskId?: string
   workerId: string
   workerPlatform: string
   need: string
@@ -50,6 +52,7 @@ export interface CollaborationRequest {
 export interface CollaborationIssue {
   id: string
   type: 'issue'
+  taskId?: string
   workerId: string
   workerPlatform: string
   description: string
@@ -63,6 +66,7 @@ export interface CollaborationIssue {
 export interface OrchestratorEvaluation {
   id: string
   type: 'orchestrator_evaluation'
+  taskId?: string
   evaluation: string
   action?: string
   relatedFindings: string[]
@@ -72,6 +76,7 @@ export interface OrchestratorEvaluation {
 export interface SentinelObservation {
   id: string
   type: 'sentinel_observation'
+  taskId?: string
   observation: string
   action?: string
   workersLaunched?: string[]
@@ -100,6 +105,7 @@ class CollaborationStoreImpl {
   // ─── Write Operations ───────────────────────────────────────────
 
   addFinding(params: {
+    taskId?: string
     workerId: string
     workerPlatform: string
     topic: string
@@ -111,6 +117,7 @@ class CollaborationStoreImpl {
     const entry: CollaborationFinding = {
       id: `finding-${++nextEntryId}`,
       type: 'finding',
+      ...(params.taskId ? { taskId: params.taskId } : {}),
       workerId: params.workerId,
       workerPlatform: params.workerPlatform,
       topic: params.topic,
@@ -125,6 +132,7 @@ class CollaborationStoreImpl {
   }
 
   addRequest(params: {
+    taskId?: string
     workerId: string
     workerPlatform: string
     need: string
@@ -134,6 +142,7 @@ class CollaborationStoreImpl {
     const entry: CollaborationRequest = {
       id: `request-${++nextEntryId}`,
       type: 'request',
+      ...(params.taskId ? { taskId: params.taskId } : {}),
       workerId: params.workerId,
       workerPlatform: params.workerPlatform,
       need: params.need,
@@ -147,6 +156,7 @@ class CollaborationStoreImpl {
   }
 
   addIssue(params: {
+    taskId?: string
     workerId: string
     workerPlatform: string
     description: string
@@ -156,6 +166,7 @@ class CollaborationStoreImpl {
     const entry: CollaborationIssue = {
       id: `issue-${++nextEntryId}`,
       type: 'issue',
+      ...(params.taskId ? { taskId: params.taskId } : {}),
       workerId: params.workerId,
       workerPlatform: params.workerPlatform,
       description: params.description,
@@ -169,6 +180,7 @@ class CollaborationStoreImpl {
   }
 
   addOrchestratorEvaluation(params: {
+    taskId?: string
     evaluation: string
     action?: string
     relatedFindings?: string[]
@@ -176,6 +188,7 @@ class CollaborationStoreImpl {
     const entry: OrchestratorEvaluation = {
       id: `orch-eval-${++nextEntryId}`,
       type: 'orchestrator_evaluation',
+      ...(params.taskId ? { taskId: params.taskId } : {}),
       evaluation: params.evaluation,
       action: params.action,
       relatedFindings: params.relatedFindings ?? [],
@@ -186,6 +199,7 @@ class CollaborationStoreImpl {
   }
 
   addSentinelObservation(params: {
+    taskId?: string
     observation: string
     action?: string
     workersLaunched?: string[]
@@ -193,6 +207,7 @@ class CollaborationStoreImpl {
     const entry: SentinelObservation = {
       id: `sentinel-obs-${++nextEntryId}`,
       type: 'sentinel_observation',
+      ...(params.taskId ? { taskId: params.taskId } : {}),
       observation: params.observation,
       action: params.action,
       workersLaunched: params.workersLaunched,
@@ -247,55 +262,89 @@ class CollaborationStoreImpl {
     return this.topicIndex.get(topic.toLowerCase()) ?? []
   }
 
-  getFindings(): CollaborationFinding[] {
-    return this.getByType('finding')
+  getFindings(taskId?: string): CollaborationFinding[] {
+    const findings = this.getByType('finding')
+    return taskId ? findings.filter(finding => finding.taskId === taskId) : findings
   }
 
-  getPendingRequests(): CollaborationRequest[] {
-    return this.getByType('request').filter(r => r.status === 'pending')
+  getPendingRequests(taskId?: string): CollaborationRequest[] {
+    return this.getByType('request').filter(request =>
+      request.status === 'pending' && (!taskId || request.taskId === taskId),
+    )
   }
 
-  getOpenIssues(): CollaborationIssue[] {
-    return this.getByType('issue').filter(i => i.status === 'open')
+  getOpenIssues(taskId?: string): CollaborationIssue[] {
+    return this.getByType('issue').filter(issue =>
+      issue.status === 'open' && (!taskId || issue.taskId === taskId),
+    )
+  }
+
+  getTaskEntries(taskId: string): CollaborationEntry[] {
+    return this.entries.filter(entry =>
+      'taskId' in entry && entry.taskId === taskId,
+    )
   }
 
   /** Topics covered with high-confidence findings from multiple workers */
-  getConvergence(): Array<{ topic: string; findings: CollaborationFinding[]; workerCount: number }> {
-    const byTopic = new Map<string, CollaborationFinding[]>()
+  getConvergence(): Array<{ taskId?: string; topic: string; findings: CollaborationFinding[]; workerCount: number }> {
+    const byTopic = new Map<string, { taskId?: string; topic: string; findings: CollaborationFinding[] }>()
     for (const finding of this.getFindings()) {
-      const key = finding.topic.toLowerCase()
-      if (!byTopic.has(key)) byTopic.set(key, [])
-      byTopic.get(key)!.push(finding)
+      const key = `${finding.taskId ?? 'unscoped'}\u0000${finding.topic.toLowerCase()}`
+      if (!byTopic.has(key)) {
+        byTopic.set(key, {
+          ...(finding.taskId ? { taskId: finding.taskId } : {}),
+          topic: finding.topic,
+          findings: [],
+        })
+      }
+      byTopic.get(key)!.findings.push(finding)
     }
 
-    const convergence: Array<{ topic: string; findings: CollaborationFinding[]; workerCount: number }> = []
-    for (const [topic, findings] of byTopic) {
+    const convergence: Array<{ taskId?: string; topic: string; findings: CollaborationFinding[]; workerCount: number }> = []
+    for (const group of byTopic.values()) {
+      const { topic, findings } = group
       const uniqueWorkers = new Set(findings.map(f => f.workerId))
       if (uniqueWorkers.size >= 2) {
-        convergence.push({ topic, findings, workerCount: uniqueWorkers.size })
+        convergence.push({
+          ...(group.taskId ? { taskId: group.taskId } : {}),
+          topic,
+          findings,
+          workerCount: uniqueWorkers.size,
+        })
       }
     }
     return convergence.sort((a, b) => b.workerCount - a.workerCount)
   }
 
   /** Topics where workers report different findings */
-  getDivergence(): Array<{ topic: string; findings: CollaborationFinding[] }> {
-    const byTopic = new Map<string, CollaborationFinding[]>()
+  getDivergence(): Array<{ taskId?: string; topic: string; findings: CollaborationFinding[] }> {
+    const byTopic = new Map<string, { taskId?: string; topic: string; findings: CollaborationFinding[] }>()
     for (const finding of this.getFindings()) {
-      const key = finding.topic.toLowerCase()
-      if (!byTopic.has(key)) byTopic.set(key, [])
-      byTopic.get(key)!.push(finding)
+      const key = `${finding.taskId ?? 'unscoped'}\u0000${finding.topic.toLowerCase()}`
+      if (!byTopic.has(key)) {
+        byTopic.set(key, {
+          ...(finding.taskId ? { taskId: finding.taskId } : {}),
+          topic: finding.topic,
+          findings: [],
+        })
+      }
+      byTopic.get(key)!.findings.push(finding)
     }
 
-    const divergence: Array<{ topic: string; findings: CollaborationFinding[] }> = []
-    for (const [topic, findings] of byTopic) {
+    const divergence: Array<{ taskId?: string; topic: string; findings: CollaborationFinding[] }> = []
+    for (const group of byTopic.values()) {
+      const { topic, findings } = group
       const uniqueWorkers = new Set(findings.map(f => f.workerId))
       // At least 2 different workers reported on same topic
       if (uniqueWorkers.size >= 2) {
         // Check if findings differ meaningfully (different content)
         const uniqueFindings = new Set(findings.map(f => f.finding.toLowerCase().trim()))
         if (uniqueFindings.size > 1) {
-          divergence.push({ topic, findings })
+          divergence.push({
+            ...(group.taskId ? { taskId: group.taskId } : {}),
+            topic,
+            findings,
+          })
         }
       }
     }
@@ -321,7 +370,7 @@ class CollaborationStoreImpl {
       openIssues: issues.filter(i => i.status === 'open').length,
       orchestratorEvaluations: orchestratorEvals.length,
       sentinelObservations: sentinelObs.length,
-      activeWorkers: uniqueWorkers.size,
+      contributingWorkers: uniqueWorkers.size,
       convergenceTopics: this.getConvergence().length,
       divergenceTopics: this.getDivergence().length,
       lastUpdate: this.entries.length > 0
@@ -387,7 +436,7 @@ export interface CollaborationSnapshot {
   openIssues: number
   orchestratorEvaluations: number
   sentinelObservations: number
-  activeWorkers: number
+  contributingWorkers: number
   convergenceTopics: number
   divergenceTopics: number
   lastUpdate: number

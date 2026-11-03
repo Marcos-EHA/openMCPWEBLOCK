@@ -1,0 +1,1 @@
+{"id":"467f34c0-b6ca-4815-9c25-b3d252be02e4","status":"succeeded","createdAt":1793317695560,"target":"relay","platformId":"kimi","request":{"type":"launch","target":"relay","platformId":"kimi","purpose":"user","count":1,"instances":[{"sessionMode":"clean"}]},"finishedAt":1793317725670}

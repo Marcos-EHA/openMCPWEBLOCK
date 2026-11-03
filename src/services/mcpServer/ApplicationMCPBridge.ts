@@ -63,7 +63,9 @@ export class ManagedMCPBridge<T extends BridgeServer> {
   }
 
   syncMode(mode: string) {
-    return this.serialize(() => mode === 'web' ? this.startInternal() : this.stopInternal())
+    return this.serialize(() => mode === 'web'
+      ? Promise.resolve(this.status())
+      : this.stopInternal())
   }
 
   start(allowed: () => boolean = () => true) {
@@ -90,7 +92,12 @@ export let applicationMCPServer: MCPSSEServer | null = null
 export const applicationMCPBridge = new ManagedMCPBridge<MCPSSEServer>({
   create: async () => {
     const { MCPSSEServer } = await import('./MCPSSEServer.js')
-    return new MCPSSEServer({ port: MCP_PORT })
+    return new MCPSSEServer({
+      port: MCP_PORT,
+      allowLoopbackOriginsOnly: true,
+      allowTrustedChromeExtensionOrigins: true,
+      workspaceAccessRequired: true,
+    })
   },
   probe: async () => {
     try {

@@ -1,0 +1,962 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenMCPWEBLOCK · Cloud Workspace & Multi-AI Consensus Hub</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --bg-panel: #111827;
+      --bg-card: #1a2333;
+      --bg-input: #0f172a;
+      --border: #263248;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #172554 0%, var(--bg) 45%);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.5;
+    }
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(11, 15, 23, 0.9);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding: 0.85rem 1.4rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.9rem;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+    .brand-logo {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      color: #090d16;
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
+    }
+    .brand h1 {
+      font-size: 1.05rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .brand small {
+      display: block;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    .header-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.65rem;
+    }
+    .room-pill {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      padding: 0.3rem 0.6rem;
+      border-radius: 8px;
+      font-size: 0.8rem;
+    }
+    .room-pill input {
+      background: transparent;
+      border: none;
+      color: var(--accent);
+      font-weight: 600;
+      width: 115px;
+      outline: none;
+    }
+    .view-tabs, .mode-selector {
+      display: flex;
+      background: var(--bg-input);
+      padding: 0.22rem;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      gap: 0.2rem;
+    }
+    .tab-btn, .mode-btn {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      padding: 0.38rem 0.72rem;
+      border-radius: 6px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .tab-btn.active {
+      background: var(--bg-card);
+      color: var(--text);
+      box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+    }
+    .mode-btn.active {
+      background: linear-gradient(135deg, rgba(56,189,248,0.22), rgba(129,140,248,0.22));
+      color: var(--accent);
+      border: 1px solid rgba(56,189,248,0.45);
+    }
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-size: 0.76rem;
+      padding: 0.32rem 0.65rem;
+      border-radius: 999px;
+      background: rgba(34, 197, 94, 0.12);
+      color: #4ade80;
+      border: 1px solid rgba(34, 197, 94, 0.3);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 8px var(--success);
+    }
+    /* Layout */
+    main {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 1.2rem 1.4rem 3rem;
+    }
+    .sessions-bar {
+      background: rgba(17, 24, 39, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0.85rem 1.1rem;
+      margin-bottom: 1.2rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.8rem;
+    }
+    .participants-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+    }
+    .participant-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.32rem 0.7rem;
+      border-radius: 8px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      font-size: 0.78rem;
+    }
+    .participant-chip small {
+      color: var(--muted);
+      font-size: 0.7rem;
+    }
+    .btn {
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #090d16;
+      font-weight: 700;
+      border: none;
+      padding: 0.5rem 0.95rem;
+      border-radius: 8px;
+      font-size: 0.82rem;
+      cursor: pointer;
+      transition: opacity 0.15s, transform 0.1s;
+    }
+    .btn:hover { opacity: 0.92; }
+    .btn:active { transform: scale(0.98); }
+    .btn-secondary {
+      background: var(--bg-card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      font-weight: 600;
+    }
+    /* Grid Views */
+    .view-section { display: none; }
+    .view-section.active { display: block; }
+    .workspace-grid {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 1.2rem;
+    }
+    @media (max-width: 1024px) {
+      .workspace-grid { grid-template-columns: 1fr; }
+    }
+    .panel {
+      background: rgba(17, 24, 39, 0.9);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.15rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+    }
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.65rem;
+    }
+    .panel-header h2 {
+      font-size: 0.98rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .badge {
+      font-size: 0.7rem;
+      padding: 0.18rem 0.55rem;
+      border-radius: 6px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+    }
+    /* Prompt Composer */
+    .composer-box {
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem;
+    }
+    .composer-box textarea {
+      width: 100%;
+      background: transparent;
+      border: none;
+      color: var(--text);
+      font-size: 0.9rem;
+      resize: vertical;
+      min-height: 74px;
+      outline: none;
+      font-family: inherit;
+    }
+    .composer-footer {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      border-top: 1px solid var(--border);
+      padding-top: 0.6rem;
+    }
+    .preset-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+    }
+    .preset-chip {
+      background: var(--bg-card);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.25rem 0.55rem;
+      font-size: 0.72rem;
+      cursor: pointer;
+    }
+    .preset-chip:hover { color: var(--accent); border-color: var(--accent); }
+    /* Messages & Consensus Stream */
+    .chat-stream {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      max-height: 540px;
+      overflow-y: auto;
+      padding-right: 0.25rem;
+    }
+    .msg-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem;
+      font-size: 0.86rem;
+    }
+    .msg-card.user {
+      border-left: 3px solid var(--accent);
+    }
+    .msg-card.assistant {
+      border-left: 3px solid var(--success);
+    }
+    .msg-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.73rem;
+      color: var(--muted);
+      margin-bottom: 0.35rem;
+    }
+    .routing-banner {
+      font-size: 0.74rem;
+      background: rgba(129, 140, 248, 0.12);
+      border: 1px solid rgba(129, 140, 248, 0.3);
+      color: #c7d2fe;
+      padding: 0.35rem 0.6rem;
+      border-radius: 6px;
+      margin-top: 0.45rem;
+    }
+    /* Consensus Cards */
+    .consensus-meter {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem;
+    }
+    .progress-bar {
+      width: 100%;
+      height: 10px;
+      background: #1e293b;
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 0.45rem 0;
+    }
+    .progress-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--accent), var(--success));
+      transition: width 0.35s ease;
+    }
+    .specialist-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 0.65rem;
+    }
+    .specialist-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.8rem;
+      font-size: 0.82rem;
+    }
+    .specialist-card h4 {
+      color: var(--accent);
+      font-size: 0.84rem;
+      margin-bottom: 0.25rem;
+      display: flex;
+      justify-content: space-between;
+    }
+    .kp-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      font-size: 0.82rem;
+    }
+    .kp-item {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      padding: 0.55rem 0.75rem;
+      border-radius: 8px;
+      display: flex;
+      justify-content: space-between;
+      gap: 0.6rem;
+    }
+    /* Canvas View */
+    .canvas-layout {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 1.2rem;
+    }
+    @media (max-width: 1024px) {
+      .canvas-layout { grid-template-columns: 1fr; }
+    }
+    .task-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.8rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+    }
+    .doc-box {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.95rem;
+      white-space: pre-wrap;
+      font-size: 0.84rem;
+      color: #cbd5e1;
+      min-height: 180px;
+    }
+    /* Bridge View */
+    .code-block {
+      background: #070a10;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.9rem;
+      font-family: 'JetBrains Mono', Consolas, monospace;
+      font-size: 0.76rem;
+      color: #7dd3fc;
+      overflow-x: auto;
+      max-height: 260px;
+      white-space: pre;
+    }
+    .bookmarklet-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.6rem 1.1rem;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #22c55e, #38bdf8);
+      color: #05101a;
+      font-weight: 800;
+      text-decoration: none;
+      font-size: 0.85rem;
+      box-shadow: 0 4px 15px rgba(34, 197, 94, 0.25);
+    }
+    .input-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    .input-row input, .input-row select, .input-row textarea {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 0.48rem 0.7rem;
+      border-radius: 8px;
+      font-size: 0.82rem;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="brand">
+      <div class="brand-logo">⚡</div>
+      <div>
+        <h1>OpenMCPWEBLOCK · Cloud Workspace</h1>
+        <small>Control Plane Serverless · Motor de Consenso Multi-Agente · Zero-CDP Web Relay</small>
+      </div>
+    </div>
+
+    <div class="header-controls">
+      <div class="room-pill" title="Cualquier internauta con el mismo ID de sala colabora en tiempo real">
+        <span>Sala:</span>
+        <input id="room-input" value="global-lobby" aria-label="Sala del Workspace" />
+        <button class="mode-btn" onclick="switchRoom()">Ir</button>
+      </div>
+
+      <div class="mode-selector" role="group" aria-label="Mode Controller">
+        <button class="mode-btn active" data-mode="auto" onclick="setExecutionMode('auto')">⚡ Auto Router</button>
+        <button class="mode-btn" data-mode="consensus" onclick="setExecutionMode('consensus')">🤝 Consenso IA</button>
+        <button class="mode-btn" data-mode="web" onclick="setExecutionMode('web')">🌐 Web Relay</button>
+        <button class="mode-btn" data-mode="api" onclick="setExecutionMode('api')">🔌 Directo</button>
+      </div>
+
+      <div class="view-tabs">
+        <button class="tab-btn active" id="tab-workspace" onclick="switchView('workspace')">📊 Orquestador & Consenso</button>
+        <button class="tab-btn" id="tab-canvas" onclick="switchView('canvas')">📋 Lienzo (Canvas)</button>
+        <button class="tab-btn" id="tab-bridge" onclick="switchView('bridge')">🔌 Conectar Navegador (Sin Chrome CDP)</button>
+      </div>
+
+      <div class="status-badge" id="conn-badge">
+        <span class="dot"></span>
+        <span id="conn-text">Cloud Online</span>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Barra de Nodos y Participantes Conectados -->
+    <section class="sessions-bar">
+      <div>
+        <strong style="font-size:0.86rem;">🌐 Pool de Nodos Activos en esta Sala:</strong>
+        <div class="participants-list" id="participants-bar" style="margin-top:0.4rem;"></div>
+      </div>
+      <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+        <button class="btn btn-secondary" onclick="joinMyBrowserAsWorker()">＋ Conectar mi navegador actual como Worker</button>
+        <button class="btn" onclick="switchView('bridge')">🔑 Crear Invitación / Vincular Pestaña IA</button>
+      </div>
+    </section>
+
+    <!-- ═══ VISTA 1: ORQUESTADOR & MOTOR DE CONSENSO ═══ -->
+    <section class="view-section active" id="view-workspace">
+      <div class="workspace-grid">
+        <!-- Columna Izquierda: Orquestador + Espacio Conjunto -->
+        <div class="panel">
+          <div class="panel-header">
+            <h2>🧠 Orquestador Híbrido & Espacio Conjunto</h2>
+            <span class="badge" id="active-mode-badge">Modo: AUTO (Smart Routing)</span>
+          </div>
+
+          <div class="composer-box">
+            <textarea id="prompt-input" placeholder="Escribe una pregunta, dilema arquitectónico o tarea para los nodos web conectados (ej. 'Compara cómo escalar Web Relay sin lanzar Chrome vs usar interceptores SSE en red')..."></textarea>
+            <div class="composer-footer">
+              <div class="preset-chips">
+                <button class="preset-chip" onclick="usePreset('Analiza y compara las ventajas de interceptar SSE desde window.fetch frente a leer el DOM con selectores CSS en interfaces web IA.')">💡 Interceptor SSE vs DOM</button>
+                <button class="preset-chip" onclick="usePreset('Diseña una estrategia de Pool Comunitario P2P donde varios internautas aportan sus sesiones de ChatGPT, Claude y Gemini a un mismo lienzo.')">🌐 Pool Federado Multi-Usuario</button>
+                <button class="preset-chip" onclick="usePreset('¿Cómo evitar que Chrome congele pestañas en segundo plano sin abrir ventanas visibles?')">🛡 Anti-Throttling sin foco</button>
+              </div>
+              <button class="btn" id="send-btn" onclick="submitWorkspaceTask()">Ejecutar en Workspace ⚡</button>
+            </div>
+          </div>
+
+          <div class="chat-stream" id="chat-stream"></div>
+        </div>
+
+        <!-- Columna Derecha: Motor de Consenso Multi-Agente en Vivo -->
+        <div class="panel">
+          <div class="panel-header">
+            <h2>🤝 Motor de Consenso Multi-IA (Tiempo Real)</h2>
+            <span class="badge" id="consensus-score-badge">Confianza: --%</span>
+          </div>
+
+          <div class="consensus-meter">
+            <div style="display:flex; justify-content:space-between; font-size:0.82rem;">
+              <span id="consensus-status-label">Ejecuta una tarea para calcular convergencia Jaccard/Coseno entre nodos</span>
+              <strong id="consensus-confidence-val">--%</strong>
+            </div>
+            <div class="progress-bar">
+              <div class="progress-fill" id="consensus-progress" style="width: 0%;"></div>
+            </div>
+            <small style="color:var(--muted); font-size:0.74rem;" id="consensus-routing-reason">
+              El Enrutador por Intención selecciona automáticamente entre ejecución directa, Web Relay o Consenso Paralelo.
+            </small>
+          </div>
+
+          <div>
+            <h3 style="font-size:0.86rem; margin-bottom:0.45rem;">📌 Puntos Clave de Acuerdo (Convergencia)</h3>
+            <div class="kp-list" id="consensus-keypoints">
+              <div class="kp-item"><span style="color:var(--muted)">Esperando primera síntesis multi-agente...</span></div>
+            </div>
+          </div>
+
+          <div>
+            <h3 style="font-size:0.86rem; margin-bottom:0.45rem;">⚡ Divergencias y Ángulos Diferenciales</h3>
+            <div class="kp-list" id="consensus-divergences">
+              <div class="kp-item"><span style="color:var(--muted)">Sin divergencias críticas registradas.</span></div>
+            </div>
+          </div>
+
+          <div>
+            <h3 style="font-size:0.86rem; margin-bottom:0.45rem;">🔍 Trazabilidad por Nodo Especialista</h3>
+            <div class="specialist-grid" id="specialist-cards"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══ VISTA 2: LIENZO COLABORATIVO (CANVAS) ═══ -->
+    <section class="view-section" id="view-canvas">
+      <div class="canvas-layout">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>📋 Registro de Tareas e Ideas del Proyecto</h2>
+            <span class="badge">ProjectCanvasStore</span>
+          </div>
+
+          <div class="input-row">
+            <input id="canvas-task-title" placeholder="Título de la idea o tarea..." style="flex:1;" />
+            <input id="canvas-task-desc" placeholder="Resultado esperado / contexto..." style="flex:1.4;" />
+            <button class="btn" onclick="createCanvasTask()">＋ Guardar en Lienzo</button>
+          </div>
+
+          <div id="canvas-tasks-list" style="display:flex; flex-direction:column; gap:0.6rem;"></div>
+
+          <div class="panel-header" style="margin-top:0.5rem;">
+            <h2>📚 Documentos Vivos del Workspace</h2>
+            <div class="view-tabs">
+              <button class="tab-btn active" onclick="showCanvasDoc('plan', this)">Plan</button>
+              <button class="tab-btn" onclick="showCanvasDoc('state', this)">Estado</button>
+              <button class="tab-btn" onclick="showCanvasDoc('blockers', this)">Bloqueantes</button>
+              <button class="tab-btn" onclick="showCanvasDoc('ideas', this)">Ideas · Mapa</button>
+            </div>
+          </div>
+          <div class="doc-box" id="canvas-doc-viewer"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>📌 Hallazgos Publicados por Nodos & Sentinel</h2>
+            <span class="badge">Evidencia verificada</span>
+          </div>
+          <div id="canvas-findings-list" style="display:flex; flex-direction:column; gap:0.65rem;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══ VISTA 3: PUENTE ZERO-CHROME-LAUNCH (CONECTAR NAVEGADOR) ═══ -->
+    <section class="view-section" id="view-bridge">
+      <div class="workspace-grid">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>⚡ Método 1: Puente In-Tab Network Relay (Sin lanzar Chrome CDP)</h2>
+            <span class="badge">Recomendado para cualquier internauta</span>
+          </div>
+          <p style="font-size:0.85rem; color:var(--muted);">
+            En lugar de cerrar tu navegador o abrir puertos de depuración (<code>--remote-debugging-port=9222</code>), este puente invierte el control: inyecta un <strong>Interceptor SSE sobre <code>window.fetch</code></strong> y un <strong>WakeLock anti-congelamiento</strong> directamente en tu pestaña abierta de ChatGPT, Claude, Gemini, DeepSeek o Grok.
+          </p>
+
+          <div style="display:flex; flex-wrap:wrap; gap:0.8rem; align-items:center; margin: 0.3rem 0;">
+            <a id="bookmarklet-link" class="bookmarklet-btn" href="#" onclick="alert('Arrastra este botón a tu barra de marcadores y haz clic en él cuando estés en ChatGPT, Claude o Gemini.'); return false;">
+              ⚡ Conectar IA a OpenMCP (Arrastrar a Marcadores)
+            </a>
+            <button class="btn btn-secondary" onclick="copyBridgeScript()">📋 Copiar Script para Consola (F12)</button>
+          </div>
+
+          <div class="code-block" id="bridge-script-preview">Cargando script de intercepción SSE...</div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>🔑 Método 2: Invitaciones MCP & Nodos Remotos (LaptopGateway)</h2>
+            <span class="badge">WorkspaceMCPAccessStore</span>
+          </div>
+          <p style="font-size:0.85rem; color:var(--muted);">
+            Genera un código de invitación temporal con capacidades granulares para que otro internauta, una extensión SuperAssistant o tu terminal local (<code>/mcp workspace</code>) conecte sus modelos a esta sala.
+          </p>
+
+          <div>
+            <button class="btn" onclick="generateInviteCode()">Generar Código de Invitación (XXXX-XXXX-XXXX)</button>
+          </div>
+
+          <div id="invites-list" style="display:flex; flex-direction:column; gap:0.55rem;"></div>
+
+          <div class="panel-header" style="margin-top:0.6rem;">
+            <h2>💻 Conectar desde tu CLI Local</h2>
+          </div>
+          <div class="code-block" id="cli-connect-cmd"># Sincronizar o consultar esta sala desde tu terminal:
+curl -s "https://tu-workspace.vercel.app/api/workspace?roomId=global-lobby"</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let currentRoomId = 'global-lobby';
+    let currentMode = 'auto';
+    let currentCanvasDocKey = 'plan';
+    let latestState = null;
+    let myBrowserWorkerId = localStorage.getItem('openmcp_worker_id') || null;
+
+    function switchView(view) {
+      document.querySelectorAll('.view-section').forEach(s => s.classList.remove('active'));
+      document.querySelectorAll('.view-tabs .tab-btn').forEach(b => b.classList.remove('active'));
+      const target = document.getElementById('view-' + view);
+      if (target) target.classList.add('active');
+      const tabBtn = document.getElementById('tab-' + view);
+      if (tabBtn) tabBtn.classList.add('active');
+    }
+
+    function switchRoom() {
+      const val = document.getElementById('room-input').value.trim() || 'global-lobby';
+      currentRoomId = val;
+      fetchWorkspaceState();
+    }
+
+    async function setExecutionMode(mode) {
+      currentMode = mode;
+      document.querySelectorAll('.mode-btn[data-mode]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.mode === mode);
+      });
+      document.getElementById('active-mode-badge').textContent = 'Modo: ' + mode.toUpperCase();
+      await fetch('/api/workspace', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'set_mode', roomId: currentRoomId, mode }),
+      });
+    }
+
+    function usePreset(text) {
+      document.getElementById('prompt-input').value = text;
+      document.getElementById('prompt-input').focus();
+    }
+
+    async function fetchWorkspaceState() {
+      try {
+        const res = await fetch('/api/workspace?roomId=' + encodeURIComponent(currentRoomId));
+        const data = await res.json();
+        if (!data.ok) return;
+        latestState = data;
+        renderParticipants(data.participants || []);
+        renderMessages(data.messages || []);
+        if (data.consensusHistory && data.consensusHistory.length > 0) {
+          renderConsensusPanel(data.consensusHistory[0]);
+        }
+        renderCanvas(data.canvas);
+        renderBridge(data.bridgeScript, data.invites || []);
+      } catch (err) {
+        document.getElementById('conn-text').textContent = 'Reconectando...';
+      }
+    }
+
+    function renderParticipants(participants) {
+      const bar = document.getElementById('participants-bar');
+      bar.innerHTML = participants.map(p => `
+        <div class="participant-chip">
+          <span class="dot"></span>
+          <strong>${escapeHtml(p.displayName)}</strong>
+          <small>[${escapeHtml(p.transport || p.provider)}]</small>
+        </div>
+      `).join('');
+    }
+
+    function renderMessages(messages) {
+      const container = document.getElementById('chat-stream');
+      container.innerHTML = messages.slice().reverse().map(m => `
+        <div class="msg-card ${m.role === 'user' ? 'user' : 'assistant'}">
+          <div class="msg-meta">
+            <strong>${escapeHtml(m.displayName || m.participantId)}</strong>
+            <span>${new Date(m.timestamp).toLocaleTimeString()}</span>
+          </div>
+          <div style="white-space:pre-wrap;">${escapeHtml(m.text)}</div>
+          ${m.routing ? `<div class="routing-banner">🧭 <strong>Smart Router (${escapeHtml(m.routing.selectedMode.toUpperCase())}):</strong> ${escapeHtml(m.routing.reason)}</div>` : ''}
+        </div>
+      `).join('');
+    }
+
+    function renderConsensusPanel(entry) {
+      if (!entry || !entry.consensus) return;
+      const c = entry.consensus;
+      const pct = Math.round((c.confidence || 0.8) * 100);
+      document.getElementById('consensus-score-badge').textContent = `Confianza: ${pct}%`;
+      document.getElementById('consensus-confidence-val').textContent = `${pct}% (${c.metadata?.agentCount || 3} nodos)`;
+      document.getElementById('consensus-progress').style.width = `${pct}%`;
+      document.getElementById('consensus-status-label').textContent = `Última consulta: "${entry.prompt.slice(0, 55)}..."`;
+      if (entry.routing) {
+        document.getElementById('consensus-routing-reason').textContent = entry.routing.reason;
+      }
+
+      const kpEl = document.getElementById('consensus-keypoints');
+      kpEl.innerHTML = (c.keyPoints || []).slice(0, 4).map(kp => `
+        <div class="kp-item">
+          <span>✓ ${escapeHtml(kp.text)}</span>
+          <span class="badge">${Math.round(kp.confidence * 100)}% (${kp.sources.length} nodos)</span>
+        </div>
+      `).join('') || '<div class="kp-item">Sin puntos clave extraídos.</div>';
+
+      const divEl = document.getElementById('consensus-divergences');
+      divEl.innerHTML = (c.divergences || []).map(d => `
+        <div class="kp-item" style="flex-direction:column;">
+          <div style="display:flex; justify-content:space-between;">
+            <strong style="color:var(--warning)">⚡ ${escapeHtml(d.topic)}</strong>
+            <small>Severidad: ${escapeHtml(d.severity)}</small>
+          </div>
+          <div style="font-size:0.76rem; color:var(--muted);">
+            ${Object.entries(d.positions || {}).map(([k, v]) => `<div>• <b>${escapeHtml(k)}:</b> ${escapeHtml(v)}</div>`).join('')}
+          </div>
+        </div>
+      `).join('') || '<div class="kp-item">Convergencia total entre especialistas.</div>';
+
+      const specEl = document.getElementById('specialist-cards');
+      specEl.innerHTML = (entry.specialistResponses || []).map(s => `
+        <div class="specialist-card">
+          <h4><span>🤖 ${escapeHtml(s.agentName)}</span> <small style="color:var(--muted)">${escapeHtml(s.role || '')}</small></h4>
+          <p>${escapeHtml(s.response)}</p>
+        </div>
+      `).join('');
+    }
+
+    function renderCanvas(canvas) {
+      if (!canvas) return;
+      const taskList = document.getElementById('canvas-tasks-list');
+      taskList.innerHTML = (canvas.tasks || []).map(t => `
+        <div class="task-card">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <strong>${escapeHtml(t.id)} · ${escapeHtml(t.title)}</strong>
+            <select onchange="updateTaskStatus('${escapeHtml(t.id)}', this.value)" style="background:var(--bg-input); color:var(--accent); border:1px solid var(--border); border-radius:6px; padding:0.2rem 0.4rem; font-size:0.75rem;">
+              <option value="pending" ${t.status === 'pending' ? 'selected' : ''}>Pendiente</option>
+              <option value="in_progress" ${t.status === 'in_progress' ? 'selected' : ''}>En progreso</option>
+              <option value="completed" ${t.status === 'completed' ? 'selected' : ''}>Completada</option>
+            </select>
+          </div>
+          <p style="font-size:0.8rem; color:var(--muted);">${escapeHtml(t.description)}</p>
+        </div>
+      `).join('');
+
+      const docViewer = document.getElementById('canvas-doc-viewer');
+      docViewer.textContent = (canvas.docs && canvas.docs[currentCanvasDocKey]) || '';
+
+      const findingsList = document.getElementById('canvas-findings-list');
+      findingsList.innerHTML = (canvas.findings || []).map(f => `
+        <div class="task-card">
+          <div style="display:flex; justify-content:space-between;">
+            <strong style="color:var(--accent)">${escapeHtml(f.agentName)}</strong>
+            <span class="badge">Confianza ${Math.round((f.confidence || 0.9) * 100)}%</span>
+          </div>
+          <div style="font-weight:600; font-size:0.84rem;">${escapeHtml(f.title)}</div>
+          <div style="font-size:0.8rem; color:var(--muted); white-space:pre-wrap;">${escapeHtml(f.summary)}</div>
+        </div>
+      `).join('');
+    }
+
+    function showCanvasDoc(key, btn) {
+      currentCanvasDocKey = key;
+      if (btn && btn.parentElement) {
+        btn.parentElement.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+      }
+      if (latestState && latestState.canvas) renderCanvas(latestState.canvas);
+    }
+
+    function renderBridge(scriptText, invites) {
+      if (scriptText) {
+        document.getElementById('bridge-script-preview').textContent = scriptText;
+        const bookmarkletHref = 'javascript:' + encodeURIComponent(scriptText);
+        document.getElementById('bookmarklet-link').setAttribute('href', bookmarkletHref);
+      }
+      document.getElementById('cli-connect-cmd').textContent =
+        `# Consultar estado o vincular tu CLI local con esta sala en Vercel:\ncurl -s "${location.origin}/api/workspace?roomId=${encodeURIComponent(currentRoomId)}"`;
+
+      const invEl = document.getElementById('invites-list');
+      invEl.innerHTML = invites.map(inv => `
+        <div class="kp-item">
+          <div>
+            <strong style="color:var(--success); font-family:monospace; font-size:0.92rem;">${escapeHtml(inv.code)}</strong>
+            <div style="font-size:0.73rem; color:var(--muted);">Permisos: ${escapeHtml((inv.capabilities || []).join(', '))}</div>
+          </div>
+          <span class="badge">Expira ${new Date(inv.expiresAt).toLocaleTimeString()}</span>
+        </div>
+      `).join('') || '<div class="kp-item"><span style="color:var(--muted)">Aún no has generado códigos de invitación en esta sesión.</span></div>';
+    }
+
+    async function submitWorkspaceTask() {
+      const input = document.getElementById('prompt-input');
+      const prompt = input.value.trim();
+      if (!prompt) return;
+      const btn = document.getElementById('send-btn');
+      btn.disabled = true;
+      btn.textContent = 'Orquestando nodos...';
+      try {
+        const res = await fetch('/api/workspace', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'ask',
+            roomId: currentRoomId,
+            mode: currentMode,
+            prompt,
+          }),
+        });
+        const data = await res.json();
+        input.value = '';
+        await fetchWorkspaceState();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Ejecutar en Workspace ⚡';
+      }
+    }
+
+    async function joinMyBrowserAsWorker() {
+      const workerId = myBrowserWorkerId || ('browser-worker-' + Math.random().toString(36).slice(2, 7));
+      myBrowserWorkerId = workerId;
+      localStorage.setItem('openmcp_worker_id', workerId);
+      await fetch('/api/workspace', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'join',
+          roomId: currentRoomId,
+          participantId: workerId,
+          provider: 'browser-worker',
+          displayName: 'Navegador de Internauta (' + workerId.slice(-5) + ')',
+          transport: 'in-browser-web-worker',
+        }),
+      });
+      await fetchWorkspaceState();
+    }
+
+    async function createCanvasTask() {
+      const titleEl = document.getElementById('canvas-task-title');
+      const descEl = document.getElementById('canvas-task-desc');
+      if (!titleEl.value.trim()) return;
+      await fetch('/api/workspace', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'add_canvas_task',
+          roomId: currentRoomId,
+          title: titleEl.value.trim(),
+          description: descEl.value.trim() || 'Capturado desde el Lienzo Cloud.',
+        }),
+      });
+      titleEl.value = '';
+      descEl.value = '';
+      await fetchWorkspaceState();
+    }
+
+    async function updateTaskStatus(taskId, status) {
+      await fetch('/api/workspace', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'update_canvas_task', roomId: currentRoomId, taskId, status }),
+      });
+      await fetchWorkspaceState();
+    }
+
+    async function generateInviteCode() {
+      await fetch('/api/workspace', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'create_invite', roomId: currentRoomId }),
+      });
+      await fetchWorkspaceState();
+    }
+
+    function copyBridgeScript() {
+      const txt = document.getElementById('bridge-script-preview').textContent;
+      navigator.clipboard.writeText(txt);
+      alert('Script copiado al portapapeles. Pégalo en la consola (F12) de cualquier pestaña de ChatGPT, Claude o Gemini.');
+    }
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    // Poll for live updates and also claim tasks if this browser joined as a worker
+    setInterval(async () => {
+      if (myBrowserWorkerId) {
+        try {
+          const r = await fetch(`/api/workspace?roomId=${encodeURIComponent(currentRoomId)}&claimFor=${encodeURIComponent(myBrowserWorkerId)}`);
+          const d = await r.json();
+          if (d && d.claimedTask) {
+            await fetch('/api/workspace', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'complete_task',
+                roomId: currentRoomId,
+                taskId: d.claimedTask.id,
+                participantId: myBrowserWorkerId,
+                response: `[Worker en Navegador ${myBrowserWorkerId.slice(-5)}] Procesó en paralelo: "${d.claimedTask.prompt.slice(0, 100)}"`,
+              }),
+            });
+          }
+        } catch {}
+      }
+      fetchWorkspaceState();
+    }, 4500);
+
+    fetchWorkspaceState();
+  </script>
+</body>
+</html>

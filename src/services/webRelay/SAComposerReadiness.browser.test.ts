@@ -2,7 +2,11 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import puppeteer, { type Browser, type Page } from 'puppeteer-core'
-import { SA_COMPOSER_BUTTON_SELECTOR, SA_COMPOSER_READINESS_SCRIPT } from './SAComposerReadiness.js'
+import {
+  isSACompactComposerReady,
+  SA_COMPOSER_BUTTON_SELECTOR,
+  SA_COMPOSER_READINESS_SCRIPT,
+} from './SAComposerReadiness.js'
 
 let browser: Browser | undefined
 let page: Page
@@ -32,6 +36,19 @@ function composer(attributes: string, style = '') {
 }
 
 describe('SuperAssistant composer readiness', () => {
+  test('requires Arena compact control to be inside its composer', () => {
+    expect(isSACompactComposerReady('arena', {
+      visible: true,
+      compact: true,
+      insideComposer: false,
+    })).toBe(false)
+    expect(isSACompactComposerReady('arena', {
+      visible: true,
+      compact: true,
+      insideComposer: true,
+    })).toBe(true)
+  })
+
   test('finds the stable identifier independently of translated labels', async () => {
     expect(await inspect(composer('data-testid="mcp-settings-button" aria-label="Parametres"')))
       .toMatchObject({ buttonPresent: true, compact: true, insideComposer: true, visible: true })

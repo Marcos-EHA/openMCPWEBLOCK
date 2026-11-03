@@ -268,7 +268,8 @@ export class SidebarPlugin implements AdapterPlugin {
     if (hostname === 'app.chathub.gg' || hostname.endsWith('.chathub.gg')) return 'chathub';
     if (hostname.includes('openrouter.ai')) return 'openrouter';
     if (hostname.includes('chat.deepseek.com')) return 'deepseek';
-    if (hostname === 'www.kimi.com' || hostname.endsWith('.kimi.com')) return 'kimi';
+    if (hostname === 'kimi.ai' || hostname.endsWith('.kimi.ai') ||
+      hostname === 'kimi.com' || hostname.endsWith('.kimi.com')) return 'kimi';
     if (hostname === 'chat.qwen.ai' || hostname.endsWith('.qwen.ai')) return 'qwen';
     if (hostname.includes('kagi.com')) return 'kagi';
     if (hostname.includes('t3.chat')) return 't3chat';

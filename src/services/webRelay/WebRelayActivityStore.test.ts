@@ -98,4 +98,38 @@ describe('WebRelayActivityStore', () => {
     expect(task?.agents.map(agent => agent.status)).toEqual(['idle', 'idle'])
     expect(task?.error).toContain('plan JSON')
   })
+
+  test('shows dependency-blocked workers without marking them as executed', () => {
+    const taskId = startWebRelayActivity('Respeta las dependencias', 'chatgpt', agents)
+    applyWebRelayActivityEvent(taskId, {
+      type: 'worker-blocked',
+      agentId: 'worker',
+      dependencies: ['prerequisite'],
+      reason: 'No se ejecutó porque prerequisite falló.',
+    })
+
+    const [task] = getWebRelayActivitySnapshot()
+    expect(task?.agents[1]).toMatchObject({
+      status: 'blocked',
+      stage: 'Bloqueado por dependencia',
+      error: 'No se ejecutó porque prerequisite falló.',
+    })
+  })
+
+  test('keeps an unconfirmed delivery distinct from failure and success', () => {
+    const taskId = startWebRelayActivity('No repitas si no se confirma', 'chatgpt', agents)
+    applyWebRelayActivityEvent(taskId, {
+      type: 'worker-uncertain',
+      agentId: 'worker',
+      error: 'Inspecciona la conversación antes de decidir si reintentas.',
+    })
+    finishWebRelayActivity(taskId, { partial: true })
+
+    const [task] = getWebRelayActivitySnapshot()
+    expect(task?.status).toBe('partial')
+    expect(task?.agents[1]).toMatchObject({
+      status: 'uncertain',
+      stage: 'Entrega sin confirmar; inspecciona la conversación antes de reintentar',
+    })
+  })
 })

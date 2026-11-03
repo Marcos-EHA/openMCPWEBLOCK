@@ -184,6 +184,14 @@ export const WEBSITE_CONFIGS: Array<{
       },
     },
     {
+      urlPattern: 'kimi.ai',
+      config: {
+        targetSelectors: ['pre'],
+        streamingContainerSelectors: ['pre'],
+        function_result_selector: ['div[class*="user-content"]'],
+      },
+    },
+    {
       urlPattern: 'kimi.com',
       config: {
         targetSelectors: ['pre'],

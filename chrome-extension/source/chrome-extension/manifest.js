@@ -27,6 +27,8 @@ const manifest = {
     version: packageJson.version,
     description: 'MCP SuperAssistant',
     host_permissions: [
+        'http://localhost/*',
+        'http://127.0.0.1/*',
         '*://*.perplexity.ai/*',
         '*://*.chat.openai.com/*',
         '*://*.chatgpt.com/*',
@@ -45,6 +47,7 @@ const manifest = {
         '*://*.github.com/*',
         '*://*.copilot.github.com/*',
         '*://*.kimi.com/*',
+        '*://*.kimi.ai/*',
         '*://*.chat.z.ai/*',
         '*://*.chat.qwen.ai/*',
         '*://chatx.ai/*',
@@ -91,9 +94,9 @@ const manifest = {
             js: ['content/index.iife.js'],
             run_at: 'document_idle',
         },
-        // Arena Direct Chat integration; do not inject into Battle or Side by Side routes.
+        // Arena Direct Chat and conversation routes; do not inject into Battle or Side by Side.
         {
-            matches: ['*://arena.ai/text/direct*'],
+            matches: ['*://arena.ai/text/direct*', '*://arena.ai/c/*'],
             js: ['content/index.iife.js'],
             run_at: 'document_idle',
         },
@@ -159,7 +162,7 @@ const manifest = {
         },
         // Specific content script for Kimi
         {
-            matches: ['*://*.kimi.com/*'],
+            matches: ['*://*.kimi.com/*', '*://*.kimi.ai/*'],
             js: ['content/index.iife.js'],
             run_at: 'document_idle',
         },

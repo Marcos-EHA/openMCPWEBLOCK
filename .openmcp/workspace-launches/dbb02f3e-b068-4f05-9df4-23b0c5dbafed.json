@@ -1,0 +1,1 @@
+{"id":"dbb02f3e-b068-4f05-9df4-23b0c5dbafed","status":"succeeded","createdAt":1793652416349,"target":"master","platformId":"master","request":{"type":"launch","target":"master","platformId":"master","masterSessionSourceIds":["cesar2007"],"prepareSuperAssistant":true,"registerAsWorkspaceWorker":false},"finishedAt":1793652439138}

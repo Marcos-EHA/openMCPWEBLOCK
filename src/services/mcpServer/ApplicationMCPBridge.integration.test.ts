@@ -5,7 +5,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { ManagedMCPBridge } from './ApplicationMCPBridge.js'
 import { MCPSSEServer } from './MCPSSEServer.js'
 
-it('starts MCP in Web without a browser and releases its port when switching to API', async () => {
+it('keeps MCP stopped on Web mode change until explicit start and releases its port on API mode', async () => {
   const probe = createServer()
   await new Promise<void>((resolve, reject) => {
     probe.once('error', reject)
@@ -21,7 +21,9 @@ it('starts MCP in Web without a browser and releases its port when switching to 
   })
   const client = new Client({ name: 'mode-switch-test', version: '1.0.0' })
   try {
-    expect((await bridge.syncMode('web')).state).toBe('owned')
+    expect((await bridge.syncMode('web')).state).toBe('stopped')
+    await expect(fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(100) })).rejects.toThrow()
+    expect((await bridge.start()).state).toBe('owned')
     const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(2000) })
     expect(response.ok).toBe(true)
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`)))

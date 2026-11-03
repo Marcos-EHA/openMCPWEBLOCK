@@ -3,7 +3,7 @@ import type { AdapterCapability, PluginContext } from '../plugin-types';
 import { createLogger } from '@extension/shared/lib/logger';
 
 /**
- * Kimi Adapter for Kimi Chat (kimi.com)
+ * Kimi Adapter for Kimi Chat (kimi.ai and kimi.com)
  *
  * This adapter provides specialized functionality for interacting with Kimi's
  * chat interface, including text insertion, form submission, and file attachment capabilities.
@@ -17,7 +17,7 @@ const logger = createLogger('KimiAdapter');
 export class KimiAdapter extends BaseAdapterPlugin {
   readonly name = 'KimiAdapter';
   readonly version = '2.0.0'; // Incremented for new architecture
-  readonly hostnames = ['kimi.com'];
+  readonly hostnames = ['kimi.ai', 'kimi.com'];
   readonly capabilities: AdapterCapability[] = [
     'text-insertion',
     'form-submission',
@@ -770,7 +770,7 @@ export class KimiAdapter extends BaseAdapterPlugin {
     // Check hostname first
     const isKimiHost = this.hostnames.some(hostname => {
       if (typeof hostname === 'string') {
-        return currentHost.includes(hostname);
+        return currentHost === hostname || currentHost.endsWith(`.${hostname}`);
       }
       // hostname is RegExp if it's not a string
       return (hostname as RegExp).test(currentHost);
@@ -783,8 +783,7 @@ export class KimiAdapter extends BaseAdapterPlugin {
 
     // Check if we're on a supported Kimi page
     const supportedPatterns = [
-      /^https?:\/\/(?:www\.)?kimi\.com\/.*/,  // Main chat pages
-      /^https?:\/\/(?:www\.)?kimi\.com$/      // Base chat page
+      /^https?:\/\/(?:www\.)?kimi\.(?:ai|com)(?:\/.*)?$/i,
     ];
 
     const isSupported = supportedPatterns.some(pattern => pattern.test(currentUrl));

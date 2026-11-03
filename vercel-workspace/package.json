@@ -1,0 +1,7 @@
+{
+  "name": "openmcpweblock-cloud-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenMCPWEBLOCK Cloud Workspace & Multi-AI Consensus Control Plane"
+}

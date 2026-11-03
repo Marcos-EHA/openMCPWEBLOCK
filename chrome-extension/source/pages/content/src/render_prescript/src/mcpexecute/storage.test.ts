@@ -152,6 +152,14 @@ describe('INV 19: scope is platform-aware and degrades explicitly, never fakes s
     expect(S.hasStableConversationScope()).toBe(false);
   });
 
+  test('Kimi.ai resolves to Kimi draft scope without inventing a conversation id', () => {
+    LOC.hostname = 'www.kimi.ai';
+    LOC.pathname = '/';
+    const scope = S.getScopeKey();
+    expect(scope.startsWith('kimi:draft:')).toBe(true);
+    expect(S.hasStableConversationScope()).toBe(false);
+  });
+
   test('Qwen without a verified conversation pattern degrades to draft scope', () => {
     LOC.hostname = 'chat.qwen.ai';
     LOC.pathname = '/';

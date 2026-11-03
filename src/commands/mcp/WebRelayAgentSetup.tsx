@@ -12,7 +12,12 @@ import { getMasterSessionSource, listMasterSessionSources } from '../../services
 import { openMasterSessionSource } from '../../services/webRelay/session/MasterSessionController.js'
 import { closeMasterSession, SessionBroker } from '../../services/webRelay/session/SessionBroker.js'
 import { verifyChatGPTAuth } from '../../services/webRelay/session/ChatGPTAuthVerifier.js'
-import { getMinimumRelayCount, isWebCoordinatorRole, selectStartupReadyRelays } from '../../services/webRelay/launchPolicy.js'
+import {
+  getMinimumRelayCount,
+  hasRequiredLaunchRoles,
+  isWebCoordinatorRole,
+  selectStartupReadyRelays,
+} from '../../services/webRelay/launchPolicy.js'
 import {
   closeChromeBeforeProfileCopy,
   listChromeProfileSources,
@@ -303,13 +308,17 @@ export function WebRelayAgentSetup({
         if (startupCleanupFailures.length > 0) {
           failures.push(`Failed Relay cleanup: ${startupCleanupFailures.join('; ')}`)
         }
-        const minimumReadyAgents = getMinimumRelayCount(purpose, launchCoordinator)
+        const requiresWorker = agentCount > 0
+        const minimumReadyAgents = getMinimumRelayCount(purpose, launchCoordinator, requiresWorker)
         const hasCoordinator = !launchCoordinator || readyStates.some(agent => isWebCoordinatorRole(agent.role))
-        if (readyStates.length < minimumReadyAgents || !hasCoordinator) {
+        const hasWorker = !requiresWorker || readyStates.some(agent => agent.role?.startsWith('worker-'))
+        if (readyStates.length < minimumReadyAgents ||
+          !hasRequiredLaunchRoles(readyStates, launchCoordinator, requiresWorker)) {
           throw new Error(
             `${readyStates.length}/${launchCount} instances passed startup; ` +
             `${minimumReadyAgents} are required.` +
-            `${hasCoordinator ? '' : ' The Web coordinator Relay did not pass startup.'} ` +
+            `${hasCoordinator ? '' : ' The Web coordinator Relay did not pass startup.'}` +
+            `${hasWorker ? '' : ' No Web worker passed startup.'} ` +
             failures.join('\n'),
           )
         }
@@ -413,10 +422,16 @@ export function WebRelayAgentSetup({
         }
         if (cancelled) return
 
-        const minimumPreparedAgents = getMinimumRelayCount(purpose, launchCoordinator)
+        const requiresWorker = agentCount > 0
+        const minimumPreparedAgents = getMinimumRelayCount(purpose, launchCoordinator, requiresWorker)
         const hasPreparedCoordinator = !launchCoordinator ||
           preparedAgents.some(agent => isWebCoordinatorRole(agent.role))
-        if (preparedAgents.length < minimumPreparedAgents || !hasPreparedCoordinator) {
+        const hasPreparedWorker = !requiresWorker ||
+          preparedAgents.some(agent => agent.role?.startsWith('worker-'))
+        if (
+          preparedAgents.length < minimumPreparedAgents ||
+          !hasRequiredLaunchRoles(preparedAgents, launchCoordinator, requiresWorker)
+        ) {
           const cleanupFailures = await stopAttemptedAgents(
             actions,
             preparedAgents.map(agent => agent.agentId),
@@ -428,7 +443,8 @@ export function WebRelayAgentSetup({
           throw new Error(
             `${preparedAgents.length}/${launchCount} instances passed SuperAssistant preparation; ` +
             `${minimumPreparedAgents} are required.` +
-            `${hasPreparedCoordinator ? '' : ' The Web coordinator Relay did not pass SuperAssistant preparation.'} ` +
+            `${hasPreparedCoordinator ? '' : ' The Web coordinator Relay did not pass SuperAssistant preparation.'}` +
+            `${hasPreparedWorker ? '' : ' No Web worker passed SuperAssistant preparation.'} ` +
             failureDetails.join('\n'),
           )
         }
@@ -647,14 +663,16 @@ export function WebRelayAgentSetup({
 
   if (step === 'count') {
     const launchCoordinator = purpose === 'agent' && orchestratorBrain === 'web'
-    const minimumCount = 1
     const requestedCoordinatorCount = launchCoordinator ? coordinatorCount : 0
+    const minimumCount = purpose === 'user' ? 1 : 0
     const maximumWorkerCount = MAX_WEB_RELAY_AGENTS - requestedCoordinatorCount
     return (
       <Box flexDirection="column">
         <Text bold color="cyan">
           {purpose === 'agent'
-            ? launchCoordinator ? 'Prepare Web coordinator + workers' : 'Prepare workers for API coordinator'
+            ? launchCoordinator
+              ? 'Prepare Web coordinator + workers'
+              : agentCount === 0 ? 'Prepare API coordinator only' : 'Prepare workers for API coordinator'
             : `Prepare manual ${platform.name} windows`}
         </Text>
         <Text>
@@ -680,6 +698,8 @@ export function WebRelayAgentSetup({
             ? purpose === 'agent'
               ? launchCoordinator
                 ? 'The Web orchestrator candidates are extra Relays. They share the selected coordinator session; choose each worker session separately.'
+              : agentCount === 0
+                ? 'The API coordinator can be used directly without launching Relay windows.'
                 : 'The API coordinator plans and reviews without using a Relay. Every launched Relay is a worker; choose a session for each.'
               : 'User instances are for manual use only; choose Guest or a named Master Session source for each.'
             : purpose === 'agent'
@@ -711,11 +731,18 @@ export function WebRelayAgentSetup({
               value: count,
             }
           })}
-          defaultValue={minimumCount}
+          defaultValue={Math.max(1, minimumCount)}
           visibleOptionCount={7}
           onChange={(count: number) => {
             setError(null)
             setAgentCount(count)
+            if (count === 0 && !launchCoordinator) {
+              setSessionModes([])
+              setMasterSessionSourceIds([])
+              setChromeProfileDirectories([])
+              setStep('starting')
+              return
+            }
             if (chromeProfilePreset) {
               setCoordinatorSessionMode('chrome-profile')
               setSessionModes([])

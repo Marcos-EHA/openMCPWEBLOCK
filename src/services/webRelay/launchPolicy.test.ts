@@ -1,7 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import type { AgentState } from './orchestration/types.js'
 import {
+  APPROX_PROCESS_MEMORY_BYTES,
+  MIN_FREE_MEMORY_RESERVE_BYTES,
+  assessLaunchMemory,
   getMinimumRelayCount,
+  hasRequiredLaunchRoles,
   isWebCoordinatorRole,
   resolveRelayLaunchCoordination,
   selectConfiguredReadyRelays,
@@ -23,6 +27,23 @@ function makeAgent(overrides: Partial<AgentState> = {}): AgentState {
 }
 
 describe('Web Relay launch policy', () => {
+  test('treats memory as an estimate and flags launches that cross the reserve threshold', () => {
+    expect(assessLaunchMemory(MIN_FREE_MEMORY_RESERVE_BYTES, 0).lowMemory).toBe(false)
+    expect(assessLaunchMemory(
+      MIN_FREE_MEMORY_RESERVE_BYTES + APPROX_PROCESS_MEMORY_BYTES * 2,
+      2,
+    ).lowMemory).toBe(false)
+    expect(assessLaunchMemory(
+      MIN_FREE_MEMORY_RESERVE_BYTES + APPROX_PROCESS_MEMORY_BYTES * 2 - 1,
+      2,
+    )).toMatchObject({
+      instanceCount: 2,
+      estimatedBytes: APPROX_PROCESS_MEMORY_BYTES * 2,
+      lowMemory: true,
+    })
+    expect(() => assessLaunchMemory(-1, 1)).toThrow()
+  })
+
   test('recognizes the primary and numbered Web coordinator candidate roles', () => {
     expect(isWebCoordinatorRole('primary')).toBe(true)
     expect(isWebCoordinatorRole('orchestrator-2')).toBe(true)
@@ -50,10 +71,28 @@ describe('Web Relay launch policy', () => {
     ])).toEqual([])
   })
 
-  test('requires a coordinator and worker only when launching a coordinator', () => {
+  test('requires workers only when the launch requests workers', () => {
     expect(getMinimumRelayCount('agent')).toBe(2)
     expect(getMinimumRelayCount('agent', false)).toBe(1)
+    expect(getMinimumRelayCount('agent', false, false)).toBe(0)
     expect(getMinimumRelayCount('user')).toBe(1)
+  })
+
+  test('requires a Web coordinator and only requires a worker when requested', () => {
+    const coordinator = makeAgent({ agentId: 'primary', role: 'primary' })
+    const worker = makeAgent({ agentId: 'worker', role: 'worker-1' })
+    const secondCoordinator = makeAgent({ agentId: 'orchestrator-2', role: 'orchestrator-2' })
+    const manual = makeAgent({ agentId: 'manual-1', role: 'manual-user-1' })
+
+    expect(hasRequiredLaunchRoles([coordinator, worker], true)).toBe(true)
+    expect(hasRequiredLaunchRoles([coordinator], true, false)).toBe(true)
+    expect(hasRequiredLaunchRoles([coordinator, secondCoordinator], true)).toBe(false)
+    expect(hasRequiredLaunchRoles([coordinator, secondCoordinator], true, false)).toBe(true)
+    expect(hasRequiredLaunchRoles([coordinator, manual], true)).toBe(false)
+    expect(hasRequiredLaunchRoles([worker], true)).toBe(false)
+    expect(hasRequiredLaunchRoles([coordinator, secondCoordinator], false)).toBe(true)
+    expect(getMinimumRelayCount('agent', true, false)).toBe(1)
+    expect(getMinimumRelayCount('agent', true, true)).toBe(2)
   })
 
   test('requires an API or Web orchestrator in Agent conversations', () => {

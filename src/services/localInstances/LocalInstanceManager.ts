@@ -16,8 +16,8 @@ import { spawn, type ChildProcess, execFile } from 'child_process'
 import { randomUUID } from 'crypto'
 import { readFileSync, writeFileSync, existsSync } from 'fs'
 import { join } from 'path'
-import { detectLocalPlatform, waitForRunningLocalProcess } from './LocalInstanceDetector.js'
-import { getLocalPlatformById, type LocalPlatform } from '../../utils/localPlatforms.js'
+import { detectLocalPlatform, findRunningLocalProcess, waitForRunningLocalProcess, type RunningProcess } from './LocalInstanceDetector.js'
+import { getLocalPlatformById, LOCAL_PLATFORMS, type DetectedLocalPlatform, type LocalPlatform } from '../../utils/localPlatforms.js'
 
 const APP_PROCESS_RETRY_DELAYS_MS = [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000]
 const MSIX_PROCESS_RETRY_DELAYS_MS = [1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500]
@@ -68,6 +68,14 @@ export class LocalInstanceManager {
   private instances = new Map<string, LocalInstance>()
   private processes = new Map<string, ChildProcess>()
   private listeners = new Set<(event: LocalInstanceEvent) => void>()
+  private launches = new Map<string, Promise<LocalInstance>>()
+
+  constructor(
+    private readonly findRunningProcess: (platform: LocalPlatform) => Promise<RunningProcess | undefined> =
+      findRunningLocalProcess,
+    private readonly detectPlatform: (platform: LocalPlatform) => Promise<DetectedLocalPlatform> =
+      detectLocalPlatform,
+  ) {}
 
   subscribe(listener: (event: LocalInstanceEvent) => void): () => void {
     this.listeners.add(listener)
@@ -86,6 +94,63 @@ export class LocalInstanceManager {
 
   getInstance(id: string): LocalInstance | undefined {
     return this.instances.get(id)
+  }
+
+  async discoverRunningInstances(): Promise<LocalInstance[]> {
+    const detectablePlatforms = LOCAL_PLATFORMS.filter(platform =>
+      platform.id === 'antigravity' || platform.id === 'vscode',
+    )
+    const runningProcesses = await Promise.all(detectablePlatforms.map(async platform => ({
+      platform,
+      running: await this.findRunningProcess(platform),
+    })))
+
+    for (const { platform, running } of runningProcesses) {
+      const tracked = [...this.instances.values()].find(instance =>
+        instance.platformId === platform.id &&
+        (instance.status === 'ready' || instance.status === 'starting'),
+      )
+      if (tracked) {
+        if (!running) {
+          if (tracked.status === 'ready') {
+            tracked.status = 'stopped'
+            tracked.stoppedAt = Date.now()
+            this.emit({ type: 'instance-updated', instance: { ...tracked } })
+          }
+          continue
+        }
+        const changed = tracked.status !== 'ready' || tracked.pid !== running.pid
+        tracked.pid = running.pid
+        tracked.status = 'ready'
+        tracked.startedAt ??= Date.now()
+        tracked.error = undefined
+        if (changed) this.emit({ type: 'instance-updated', instance: { ...tracked } })
+        continue
+      }
+      if (!running) continue
+
+      const previouslyFailed = [...this.instances.values()].find(instance =>
+        instance.platformId === platform.id && instance.status === 'error',
+      )
+      if (previouslyFailed) {
+        previouslyFailed.pid = running.pid
+        previouslyFailed.status = 'ready'
+        previouslyFailed.startedAt ??= Date.now()
+        previouslyFailed.error = undefined
+        previouslyFailed.attached = true
+        this.emit({ type: 'instance-updated', instance: { ...previouslyFailed } })
+        continue
+      }
+
+      const instance = this.createInstance(platform, {})
+      instance.pid = running.pid
+      instance.status = 'ready'
+      instance.startedAt = Date.now()
+      instance.attached = true
+      this.instances.set(instance.id, instance)
+      this.emit({ type: 'instance-created', instance: { ...instance } })
+    }
+    return this.listInstances()
   }
 
   /**
@@ -128,25 +193,55 @@ export class LocalInstanceManager {
       extraArgs?: string[]
     } = {},
   ): Promise<LocalInstance> {
-    if (this.instances.size >= MAX_INSTANCES) {
-      throw new Error(`Maximum of ${MAX_INSTANCES} local instances reached. Stop an existing instance first.`)
-    }
+    const inFlight = this.launches.get(platformId)
+    if (inFlight) return inFlight
 
+    const launch = this.launchInternal(platformId, options)
+    this.launches.set(platformId, launch)
+    try {
+      return await launch
+    } finally {
+      if (this.launches.get(platformId) === launch) this.launches.delete(platformId)
+    }
+  }
+
+  private async launchInternal(
+    platformId: string,
+    options: {
+      workingDirectory?: string
+      registerAsWorker?: boolean
+      extraArgs?: string[]
+    },
+  ): Promise<LocalInstance> {
     const platform = getLocalPlatformById(platformId)
     if (!platform) {
       throw new Error(`Unknown local platform: "${platformId}". Available: antigravity, claude-desktop, vscode, claude-code.`)
     }
 
-    // Check if we already track an instance of this platform that is alive
     const existing = [...this.instances.values()].find(
       instance => instance.platformId === platformId &&
         (instance.status === 'ready' || instance.status === 'starting'),
     )
     if (existing) {
-      return existing
+      if (existing.status === 'starting') return existing
+      const runningProcess = await this.findRunningProcess(platform)
+      if (runningProcess) {
+        existing.pid = runningProcess.pid
+        return existing
+      }
+      existing.status = 'stopped'
+      existing.stoppedAt = Date.now()
+      this.emit({ type: 'instance-updated', instance: { ...existing } })
     }
 
-    const detected = await detectLocalPlatform(platform)
+    const activeInstances = [...this.instances.values()].filter(instance =>
+      instance.status === 'created' || instance.status === 'starting' || instance.status === 'ready',
+    )
+    if (activeInstances.length >= MAX_INSTANCES) {
+      throw new Error(`Maximum of ${MAX_INSTANCES} local instances reached. Stop an existing instance first.`)
+    }
+
+    const detected = await this.detectPlatform(platform)
     if (!detected.installed) {
       const instance = this.createInstance(platform, options)
       instance.status = 'not-installed'
@@ -157,8 +252,7 @@ export class LocalInstanceManager {
     }
 
     // ── Key: detect if the app is already running and ATTACH (no re-login) ──
-    const { findRunningLocalProcess } = await import('./LocalInstanceDetector.js')
-    const runningProcess = await findRunningLocalProcess(platform)
+    const runningProcess = await this.findRunningProcess(platform)
 
     if (runningProcess) {
       // App is already open with the user's session → just register it
@@ -349,7 +443,6 @@ export class LocalInstanceManager {
     instance.pid = running.pid
     instance.startedAt = Date.now()
     instance.status = 'ready'
-    instance.attached = true
     this.emit({ type: 'instance-updated', instance })
   }
 
@@ -402,7 +495,6 @@ export class LocalInstanceManager {
       instance.pid = running.pid
       instance.startedAt = Date.now()
       instance.status = 'ready'
-      instance.attached = true
       this.emit({ type: 'instance-updated', instance })
       return
     }

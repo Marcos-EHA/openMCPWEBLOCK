@@ -10,7 +10,7 @@
  * Interaction methods per platform:
  * - claude-code:     CLI pipe (`claude -p "..." --output-format text`)
  * - claude-desktop:  MCP-based task polling (already registered as MCP client)
- * - vscode:          Terminal command injection / extension bridge
+ * - vscode:          Workspace MCP task handoff (not direct chat control)
  * - antigravity:     direct CDP interaction with an explicitly selected chat
  *
  * Design: each dispatch is async and resolves with the response text.
@@ -21,6 +21,7 @@
 import { execFile } from 'child_process'
 import { getLocalInstanceManager, type LocalInstance } from './LocalInstanceManager.js'
 import { getLocalPlatformById } from '../../utils/localPlatforms.js'
+import type { WorkspaceParticipants } from '../collaboration/WorkspaceParticipants.js'
 
 export interface LocalPromptResult {
   ok: boolean
@@ -31,6 +32,7 @@ export interface LocalPromptResult {
   conversationId?: string
   responseStatus?: 'received' | 'pending'
   verificationError?: string
+  taskId?: string
   /** Milliseconds the interaction took */
   durationMs: number
 }
@@ -69,16 +71,18 @@ export async function sendLocalPrompt(
       return sendViaClaudeCodeCLI(instance, prompt, start)
 
     case 'claude-desktop':
-      // Claude Desktop receives tasks via MCP polling; the task stays pending
-      // until the app claims it via workspace_claim_tasks tool.
       return {
-        ok: true,
-        response: `[Prompt enviado como tarea pendiente a Claude Desktop]\nClaude Desktop necesita tener el servidor MCP de OpenMCPWEBLOCK configurado (http://localhost:3006/mcp) y reclamar tareas vía workspace_claim_tasks.\nSi Claude Desktop ya tiene MCP configurado, la tarea aparecerá automáticamente.`,
+        ok: false,
+        error: 'Claude Desktop no acepta envíos directos desde este puente. Encola la tarea para un participante MCP conectado desde Workspace.',
         durationMs: Date.now() - start,
       }
 
     case 'vscode':
-      return sendViaVSCodeBridge(instance, prompt, start)
+      return {
+        ok: false,
+        error: 'VS Code no acepta envíos directos desde este puente. Encola la tarea para un participante MCP conectado desde Workspace.',
+        durationMs: Date.now() - start,
+      }
 
     case 'antigravity':
       if (!conversationId) {
@@ -163,30 +167,51 @@ async function sendViaClaudeCodeCLI(
   })
 }
 
-/**
- * Send a prompt to VS Code via task-based bridge.
- *
- * VS Code doesn't have a CLI prompt mode like Claude Code.
- * The prompt is registered as a pending workspace task that can be claimed
- * by an MCP-connected extension (Copilot, Cline, Continue, etc.).
- *
- * The user sees clear feedback about what happened and what they need.
- */
-async function sendViaVSCodeBridge(
-  instance: LocalInstance,
+/** Queue work only for a live MCP participant; local process detection is not a connection. */
+export function queueLocalWorkspacePrompt(
+  participants: WorkspaceParticipants,
+  platformId: 'vscode' | 'claude-desktop',
   prompt: string,
-  startTime: number,
-): Promise<LocalPromptResult> {
-  // The prompt is dispatched as a workspace task.
-  // An MCP extension in VS Code must call workspace_claim_tasks to pick it up.
-  const truncatedPrompt = prompt.length > 100 ? prompt.slice(0, 100) + '...' : prompt
-  return {
-    ok: true,
-    response: `[Prompt registrado como tarea del Workspace para VS Code]\n` +
-      `Prompt: "${truncatedPrompt}"\n` +
-      `Para que VS Code procese este prompt, necesitas una extensión MCP conectada a http://localhost:3006/mcp que reclame tareas (workspace_claim_tasks).\n` +
-      `Extensiones compatibles: GitHub Copilot (con MCP), Cline, Continue, o cualquier extensión que soporte MCP.`,
-    durationMs: Date.now() - startTime,
+): LocalPromptResult {
+  const startedAt = Date.now()
+  const matches = participants.listParticipants().filter(participant => {
+    if (participant.status === 'offline' || participant.id.startsWith('local-')) return false
+    const identity = `${participant.id} ${participant.provider} ${participant.displayName}`.toLowerCase()
+    return platformId === 'vscode'
+      ? /vscode|vs code|visual studio code/.test(identity)
+      : /claude[- ]desktop/.test(identity)
+  })
+  if (matches.length === 0) {
+    return {
+      ok: false,
+      error: `No hay un participante MCP ${platformId === 'vscode' ? 'de VS Code' : 'de Claude Desktop'} conectado. ` +
+        'Conecta la extensión/cliente al servidor MCP del Workspace y regístralo con workspace_join; detectar el proceso de la aplicación no crea esa conexión.',
+      durationMs: Date.now() - startedAt,
+    }
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      error: `Hay ${matches.length} participantes MCP compatibles. Elige uno en Destino IDE para evitar enviar la tarea a la instancia equivocada.`,
+      durationMs: Date.now() - startedAt,
+    }
+  }
+  try {
+    const task = participants.assignTask(matches[0].id, prompt)
+    return {
+      ok: true,
+      delivery: 'submitted',
+      responseStatus: 'pending',
+      taskId: task.id,
+      verificationError: `Tarea encolada para ${matches[0].displayName}; espera a que la reclame y complete vía MCP.`,
+      durationMs: Date.now() - startedAt,
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+      durationMs: Date.now() - startedAt,
+    }
   }
 }
 

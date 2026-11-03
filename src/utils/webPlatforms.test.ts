@@ -109,7 +109,7 @@ describe('Kimi and Qwen web platform registration', () => {
     const kimi = getWebPlatformById('kimi')
     const qwen = getWebPlatformById('qwen')
 
-    expect(kimi?.url).toBe('https://www.kimi.com/')
+    expect(kimi?.url).toBe('https://www.kimi.ai/')
     expect(kimi?.description).toContain('choose an available model')
     expect(qwen?.url).toBe('https://chat.qwen.ai/')
     expect(qwen?.description).toContain('choose a model available')

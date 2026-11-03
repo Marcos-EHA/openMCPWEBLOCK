@@ -158,7 +158,8 @@ const PLATFORM_SCOPE_RULES: PlatformScopeRule[] = [
   },
   {
     platformId: 'kimi',
-    matches: h => h.includes('kimi.com'),
+    matches: h => h === 'kimi.ai' || h.endsWith('.kimi.ai') ||
+      h === 'kimi.com' || h.endsWith('.kimi.com'),
     conversation: null,
   },
   {

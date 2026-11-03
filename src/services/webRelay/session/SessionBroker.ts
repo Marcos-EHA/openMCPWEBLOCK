@@ -22,6 +22,7 @@ import {
   getMasterSessionSource,
   type MasterSessionSource,
 } from './MasterSessionRegistry.js'
+import { isArenaDirectChatPath } from '../ArenaRoutes.js'
 
 export interface SessionCookieParam {
   name: string
@@ -57,7 +58,17 @@ export interface MasterSessionStatus {
   hasValidSession: boolean
   authenticationState: 'authenticated' | 'loginRequired' | 'unverified'
   cookieCount: number
+  canConverse?: boolean
   reason?: string
+}
+
+export function isMasterSessionReadyForConversation(
+  source: MasterSessionSource,
+  status: Pick<MasterSessionStatus, 'active' | 'debugPort' | 'hasValidSession' | 'canConverse'>,
+): boolean {
+  return status.active &&
+    status.debugPort !== null &&
+    (status.hasValidSession || (source.platformId === 'arena' && status.canConverse === true))
 }
 
 const DEFAULT_MASTER_SESSION_SOURCE = 'loco-verde'
@@ -73,9 +84,11 @@ const ALLOWED_COOKIE_DOMAINS_BY_PLATFORM = {
   claude: ['claude.ai'],
   zai: ['z.ai'],
   chatx: ['chatx.ai'],
+  kimi: ['kimi.ai'],
+  arena: ['arena.ai'],
 } as const
 
-type MasterSessionPlatformId = 'chatgpt' | 'claude' | 'zai' | 'chatx'
+type MasterSessionPlatformId = 'chatgpt' | 'claude' | 'zai' | 'chatx' | 'kimi' | 'arena'
 
 /**
  * Returns true if the domain belongs to ChatGPT / OpenAI.
@@ -109,6 +122,14 @@ export function findChromePath(): string {
   const winX86 = 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe'
   if (fs.existsSync(defaultWin)) return defaultWin
   if (fs.existsSync(winX86)) return winX86
+  const perUserChrome = path.join(
+    process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || '', 'AppData', 'Local'),
+    'Google',
+    'Chrome',
+    'Application',
+    'chrome.exe',
+  )
+  if (fs.existsSync(perUserChrome)) return perUserChrome
   return 'chrome'
 }
 
@@ -135,7 +156,9 @@ export function classifyCookiesForPlatform(
       continue
     }
 
-    if (platformId === 'claude' && cookie.name === 'sessionKey') {
+    if ((platformId === 'claude' && cookie.name === 'sessionKey') ||
+      (platformId === 'kimi' && /(?:session|auth|token)/i.test(cookie.name) &&
+        !/csrf/i.test(cookie.name))) {
       sessionCookies.push(cookie)
     } else if (cookie.name.includes('csrf-token')) {
       csrfCookies.push(cookie)
@@ -375,8 +398,14 @@ export async function hasRestorableMasterPage(
   return targets.some(target => {
     if (target.type !== 'page' || typeof target.url !== 'string') return false
     try {
-      const hostname = new URL(target.url).hostname
-      return hostname === platformUrl.hostname || hostname.endsWith(`.${platformUrl.hostname}`)
+      const pageUrl = new URL(target.url)
+      const hostnameMatches =
+        pageUrl.hostname === platformUrl.hostname ||
+        pageUrl.hostname.endsWith(`.${platformUrl.hostname}`)
+      const routeMatches = platformId === 'arena'
+        ? isArenaDirectChatPath(pageUrl.pathname)
+        : platformUrl.pathname === '/' || pageUrl.pathname === platformUrl.pathname
+      return hostnameMatches && routeMatches
     } catch {
       return false
     }
@@ -477,6 +506,8 @@ function getWebPlatformUrl(platformId: MasterSessionPlatformId): string {
   if (platformId === 'claude') return 'https://claude.ai/'
   if (platformId === 'zai') return 'https://chat.z.ai/'
   if (platformId === 'chatx') return 'https://chatx.ai/es/gpt'
+  if (platformId === 'kimi') return 'https://www.kimi.ai/'
+  if (platformId === 'arena') return 'https://arena.ai/text/direct?model_a=max'
   return 'https://chatgpt.com/'
 }
 
@@ -489,12 +520,14 @@ export function buildMasterSessionLaunchArgs(
     `--remote-debugging-port=${source.debugPort}`,
     `--user-data-dir=${masterDir}`,
     '--profile-directory=Default',
+    '--enable-unsafe-extension-debugging',
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-background-mode',
     '--disable-background-timer-throttling',
     ...(restorePreviousSession
       ? ['--restore-last-session']
-      : ['--new-window', getWebPlatformUrl(source.platformId)]),
+      : ['--new-window', 'about:blank']),
   ]
 }
 
@@ -569,6 +602,58 @@ export class SessionBroker {
     }
 
     const source = getMasterSessionSource(sourceId)
+    if (source.platformId === 'arena') {
+      try {
+        const wsUrl = await getPageWsUrl(activePort, 'arena.ai')
+        const result = await sendCdpCommand<{ result?: { value?: boolean } }>(
+          wsUrl,
+          'Runtime.evaluate',
+          {
+            expression: `(() => {
+              const input = document.querySelector(
+                'form textarea[name="message"]'
+              );
+              if (location.hostname !== 'arena.ai' ||
+                  !(/^\\/c\\/[^/]+$/.test(location.pathname.replace(/\\/+$/, '')) ||
+                    location.pathname.replace(/\\/+$/, '') === '/text/direct') ||
+                  !(input instanceof HTMLTextAreaElement) || input.disabled || input.readOnly) {
+                return false;
+              }
+              const bounds = input.getBoundingClientRect();
+              const style = getComputedStyle(input);
+              return bounds.width > 0 && bounds.height > 0 &&
+                style.display !== 'none' && style.visibility !== 'hidden';
+            })()`,
+            returnByValue: true,
+          },
+        )
+        const canConverse = result?.result?.value === true
+        return {
+          active: true,
+          debugPort: activePort,
+          profileDir,
+          hasValidSession: false,
+          authenticationState: 'unverified',
+          cookieCount: 0,
+          canConverse,
+          reason: canConverse
+            ? 'Arena Direct Chat is available; account authentication is not verified.'
+            : 'Arena Direct Chat composer is not ready; open the Direct Chat page in the Master window.',
+        }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        return {
+          active: true,
+          debugPort: activePort,
+          profileDir,
+          hasValidSession: false,
+          authenticationState: 'unverified',
+          cookieCount: 0,
+          canConverse: false,
+          reason: `Could not check Arena Direct Chat readiness: ${detail}`,
+        }
+      }
+    }
     if (source.platformId === 'chatx') {
       try {
         const { verifyChatXAuth } = await import('./ChatXAuthVerifier.js')
@@ -620,6 +705,32 @@ export class SessionBroker {
           reason: `Could not verify Z.ai session: ${msg}`,
         }
       }
+      if (source.platformId === 'kimi') {
+        try {
+          const { verifyKimiAuth } = await import('./KimiAuthVerifier.js')
+          const result = await verifyKimiAuth(activePort)
+          return {
+            active: true,
+            debugPort: activePort,
+            profileDir,
+            hasValidSession: result.hasValidSession,
+            authenticationState: result.status,
+            cookieCount: result.cookieCount,
+            reason: result.reason,
+          }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err)
+          return {
+            active: true,
+            debugPort: activePort,
+            profileDir,
+            hasValidSession: false,
+            authenticationState: 'unverified',
+            cookieCount: 0,
+            reason: `Could not verify Kimi session: ${msg}`,
+          }
+        }
+      }
     }
 
     try {
@@ -665,7 +776,9 @@ export class SessionBroker {
       source.platformId === 'claude' ? 'claude.ai'
         : source.platformId === 'chatx' ? 'chatx.ai'
           : source.platformId === 'zai' ? 'chat.z.ai'
-            : 'chatgpt.com',
+            : source.platformId === 'kimi' ? 'kimi.ai'
+              : source.platformId === 'arena' ? 'arena.ai'
+              : 'chatgpt.com',
     )
 
     await sendCdpCommand(wsUrl, 'Network.enable')
@@ -677,6 +790,10 @@ export class SessionBroker {
             ? ['https://chat.z.ai']
             : getMasterSessionSource(sourceId).platformId === 'chatx'
               ? ['https://chatx.ai']
+              : getMasterSessionSource(sourceId).platformId === 'kimi'
+                ? ['https://www.kimi.ai']
+                : getMasterSessionSource(sourceId).platformId === 'arena'
+                  ? ['https://arena.ai']
               : ['https://chatgpt.com', 'https://openai.com', 'https://auth.openai.com', 'https://auth0.openai.com']),
       ],
     })
@@ -696,12 +813,18 @@ export class SessionBroker {
   ): Promise<SessionTransferResult> {
     const source = getMasterSessionSource(sourceId)
     if (source.platformId === 'zai' || platformId === 'zai' ||
-      source.platformId === 'chatx' || platformId === 'chatx') {
+      source.platformId === 'chatx' || platformId === 'chatx' ||
+      source.platformId === 'kimi' || platformId === 'kimi' ||
+      source.platformId === 'arena' || platformId === 'arena') {
       return {
         ok: false,
         count: 0,
         hasSessionToken: false,
-        reason: `${source.platformId === 'chatx' || platformId === 'chatx' ? 'ChatX' : 'Z.ai'} Master Session authentication transfer is not supported or verified.`,
+        reason: source.platformId === 'arena' || platformId === 'arena'
+          ? 'Arena.ai Master Session authentication transfer is not supported or verified.'
+          : source.platformId === 'kimi' || platformId === 'kimi'
+          ? 'Kimi Master Session authentication transfer is not supported or verified.'
+          : `${source.platformId === 'chatx' || platformId === 'chatx' ? 'ChatX' : 'Z.ai'} Master Session authentication transfer is not supported or verified.`,
       }
     }
     if (source.platformId !== platformId) {
@@ -789,7 +912,7 @@ export class SessionBroker {
     relayPort: number,
     platformId: MasterSessionPlatformId = 'chatgpt',
   ): Promise<{ ok: boolean; count: number; hasSessionToken: boolean }> {
-    if (platformId === 'zai' || platformId === 'chatx') {
+    if (platformId === 'zai' || platformId === 'chatx' || platformId === 'kimi') {
       return { ok: false, count: 0, hasSessionToken: false }
     }
     try {

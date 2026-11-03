@@ -8,6 +8,7 @@ export type WorkspaceInstanceLaunchStatus =
   | 'preparing'
   | 'restarting'
   | 'ready'
+  | 'unknown'
   | 'stopped'
   | 'failed'
 
@@ -34,7 +35,7 @@ function isLaunchEvent(value: unknown): value is WorkspaceInstanceLaunchEvent {
   const event = value as Partial<WorkspaceInstanceLaunchEvent>
   return typeof event.id === 'string' &&
     typeof event.instanceId === 'string' &&
-    ['starting', 'preparing', 'restarting', 'ready', 'stopped', 'failed'].includes(event.status ?? '') &&
+    ['starting', 'preparing', 'restarting', 'ready', 'unknown', 'stopped', 'failed'].includes(event.status ?? '') &&
     typeof event.detail === 'string' &&
     Number.isSafeInteger(event.timestamp)
 }
@@ -106,6 +107,7 @@ export class WorkspaceInstanceLaunchHistoryStore {
     await mkdir(dirname(this.filePath), { recursive: true })
     try {
       const contents = await readFile(this.filePath, 'utf8')
+      let migratedUnconfirmedStartup = false
       for (const line of contents.split('\n').filter(Boolean)) {
         let parsed: unknown
         try {
@@ -114,9 +116,21 @@ export class WorkspaceInstanceLaunchHistoryStore {
           throw new Error(`Invalid persisted instance launch event: ${String(error)}`)
         }
         if (!isLaunchEvent(parsed)) throw new Error('Invalid persisted instance launch event shape.')
+        if (parsed.status === 'failed' &&
+          parsed.detail.includes('WebPromptDeliveryUnconfirmedError:') &&
+          parsed.detail.includes('Delivery is unconfirmed')) {
+          const originalDetail = parsed.detail.match(/WebPromptDeliveryUnconfirmedError:\s*(.+?)(?:\r?\n|$)/)?.[1]
+          parsed.status = 'unknown'
+          parsed.detail = [
+            'ACK de inicio no confirmado; este evento antiguo se había clasificado incorrectamente como fallo de preparación de SuperAssistant.',
+            originalDetail,
+          ].filter(Boolean).join(' ')
+          migratedUnconfirmedStartup = true
+        }
         this.events.push(parsed)
       }
       this.events = this.events.slice(-MAX_EVENTS)
+      if (migratedUnconfirmedStartup) await this.persist()
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }

@@ -1,0 +1,1 @@
+{"id":"77030b36-8431-4e86-88cc-8a9d8bd236c3","status":"succeeded","createdAt":1793603463380,"target":"master","platformId":"master","request":{"type":"launch","target":"master","platformId":"master","masterSessionSourceIds":["geralh"],"prepareSuperAssistant":true,"registerAsWorkspaceWorker":false},"finishedAt":1793603473555}

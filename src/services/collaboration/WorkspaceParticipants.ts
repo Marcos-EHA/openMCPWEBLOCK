@@ -2,11 +2,14 @@ import { randomUUID } from 'crypto'
 
 export type WorkspaceParticipantStatus = 'online' | 'busy' | 'idle' | 'offline'
 export type WorkspaceTaskStatus = 'pending' | 'claimed' | 'completed' | 'failed'
+export type WorkspaceParticipantOrigin = 'mcp-self-registered' | 'workspace-managed-local'
 
 export interface WorkspaceParticipant {
   id: string
   provider: string
   displayName: string
+  origin: WorkspaceParticipantOrigin
+  workspaceInstanceMode?: 'started' | 'attached'
   capabilities: string[]
   status: WorkspaceParticipantStatus
   activity?: string
@@ -74,6 +77,29 @@ export class WorkspaceParticipants {
     displayName: string
     capabilities?: string[]
   }): WorkspaceParticipant {
+    return this.register(input, 'mcp-self-registered')
+  }
+
+  joinLocalInstance(input: {
+    id: string
+    provider: string
+    displayName: string
+    capabilities?: string[]
+    instanceMode: 'started' | 'attached'
+  }): WorkspaceParticipant {
+    return this.register(input, 'workspace-managed-local', input.instanceMode)
+  }
+
+  private register(
+    input: {
+      id: string
+      provider: string
+      displayName: string
+      capabilities?: string[]
+    },
+    origin: WorkspaceParticipantOrigin,
+    workspaceInstanceMode?: 'started' | 'attached',
+  ): WorkspaceParticipant {
     const id = requireText(input.id, 'id', 100)
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(id)) {
       throw new Error('id may contain only letters, numbers, ".", "_", ":", and "-".')
@@ -87,11 +113,16 @@ export class WorkspaceParticipants {
       requireText(capability, 'capability', 100),
     ))].slice(0, 30)
     const previous = this.participants.get(id)
+    if (previous?.origin === 'workspace-managed-local' && origin !== 'workspace-managed-local') {
+      throw new Error(`Participant ID "${id}" belongs to a Workspace-managed local instance.`)
+    }
     const timestamp = this.now()
     const participant: WorkspaceParticipant = {
       id,
       provider,
       displayName,
+      origin,
+      ...(workspaceInstanceMode ? { workspaceInstanceMode } : {}),
       capabilities,
       status: 'online',
       registeredAt: previous?.registeredAt ?? timestamp,
@@ -248,6 +279,25 @@ export class WorkspaceParticipants {
       )
     }
     return { ...task }
+  }
+
+  /**
+   * Fails pending tasks that nobody claimed within `maxAgeMs`, so a participant that returns after a
+   * long absence never runs stale work. Claimed tasks are never touched.
+   */
+  expirePendingTasks(participantId: string, maxAgeMs: number): WorkspaceTask[] {
+    if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) throw new Error('maxAgeMs must be a non-negative number.')
+    const now = this.now()
+    const expired = this.tasks.filter(task =>
+      task.participantId === participantId && task.status === 'pending' && task.createdAt <= now - maxAgeMs,
+    )
+    for (const task of expired) {
+      task.status = 'failed'
+      task.error = 'Expired before the participant claimed it; assign it again if it is still needed.'
+      task.completedAt = now
+      this.notify({ type: 'task', task: { ...task } })
+    }
+    return expired.map(task => ({ ...task }))
   }
 
   subscribe(listener: (event: WorkspaceParticipantEvent) => void): () => void {

@@ -1,0 +1,1 @@
+{"id":"6c3961ce-9c08-459d-a122-bf401b04ffb4","status":"succeeded","createdAt":1792900869953,"target":"master","platformId":"master","request":{"type":"launch","target":"master","platformId":"master","masterSessionSourceIds":["loco-verde"],"registerAsWorkspaceWorker":false},"finishedAt":1792900872390}

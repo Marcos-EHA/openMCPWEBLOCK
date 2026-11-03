@@ -19,6 +19,7 @@ import {
   getListeningPid,
   isAllowedDomain,
   isAllowedDomainForPlatform,
+  isMasterSessionReadyForConversation,
   getMasterProfileDir,
   hasRestorableMasterPage,
   type SessionCookieParam,
@@ -196,7 +197,7 @@ describe('B. SessionBroker Cookie Filtering & Classification', () => {
     expect(classification.sessionCookies).toHaveLength(0)
   })
 
-  test('ChatX Master Session cookies stay restricted to ChatX and launch its GPT page', () => {
+  test('ChatX Master Session cookies stay restricted to ChatX and bootstrap SA before navigation', () => {
     expect(isAllowedDomainForPlatform('.chatx.ai', 'chatx')).toBe(true)
     expect(isAllowedDomainForPlatform('chatx.ai.attacker.example', 'chatx')).toBe(false)
     expect(isAllowedDomainForPlatform('chatgpt.com', 'chatx')).toBe(false)
@@ -208,7 +209,77 @@ describe('B. SessionBroker Cookie Filtering & Classification', () => {
       debugPort: 9400,
       platformId: 'chatx',
     }
-    expect(buildMasterSessionLaunchArgs(source, 'C:\\test\\chatx-master')).toContain('https://chatx.ai/es/gpt')
+    const args = buildMasterSessionLaunchArgs(source, 'C:\\test\\chatx-master')
+    expect(args).toContain('--new-window')
+    expect(args).toContain('about:blank')
+    expect(args).not.toContain('https://chatx.ai/es/gpt')
+  })
+
+  test('Kimi Master Session cookies stay restricted to kimi.ai and bootstrap SA before navigation', () => {
+    expect(isAllowedDomainForPlatform('.www.kimi.ai', 'kimi')).toBe(true)
+    expect(isAllowedDomainForPlatform('kimi.ai.attacker.example', 'kimi')).toBe(false)
+    expect(isAllowedDomainForPlatform('kimi.com', 'kimi')).toBe(false)
+    expect(isAllowedDomainForPlatform('chatgpt.com', 'kimi')).toBe(false)
+
+    const source: MasterSessionSource = {
+      id: 'kimi-master',
+      name: 'Kimi Master',
+      profileDir: 'master-sessions/kimi-master',
+      debugPort: 9400,
+      platformId: 'kimi',
+    }
+    const args = buildMasterSessionLaunchArgs(source, 'C:\\test\\kimi-master')
+    expect(args).toContain('--new-window')
+    expect(args).toContain('about:blank')
+    expect(args).not.toContain('https://www.kimi.ai/')
+  })
+
+  test('Arena Master Session cookies stay restricted and are not treated as verified auth', () => {
+    expect(isAllowedDomainForPlatform('.arena.ai', 'arena')).toBe(true)
+    expect(isAllowedDomainForPlatform('www.arena.ai', 'arena')).toBe(true)
+    expect(isAllowedDomainForPlatform('arena.ai.attacker.example', 'arena')).toBe(false)
+    expect(isAllowedDomainForPlatform('chatgpt.com', 'arena')).toBe(false)
+
+    const classification = classifyCookiesForPlatform([{
+      name: 'session',
+      value: 'redacted-test-value',
+      domain: '.arena.ai',
+      path: '/',
+      secure: true,
+      httpOnly: true,
+    }], 'arena')
+    expect(classification.hasValidSession).toBe(false)
+    expect(classification.sessionCookies).toHaveLength(0)
+
+    const source: MasterSessionSource = {
+      id: 'arena-master',
+      name: 'Arena Master',
+      profileDir: 'master-sessions/arena-master',
+      debugPort: 9400,
+      platformId: 'arena',
+    }
+    expect(isMasterSessionReadyForConversation(source, {
+      active: true,
+      debugPort: source.debugPort,
+      hasValidSession: false,
+      canConverse: true,
+    })).toBe(true)
+    expect(isMasterSessionReadyForConversation(source, {
+      active: true,
+      debugPort: source.debugPort,
+      hasValidSession: false,
+      canConverse: false,
+    })).toBe(false)
+    expect(isMasterSessionReadyForConversation(source, {
+      active: false,
+      debugPort: null,
+      hasValidSession: false,
+      canConverse: true,
+    })).toBe(false)
+    const args = buildMasterSessionLaunchArgs(source, 'C:\\test\\arena-master')
+    expect(args).toContain('--new-window')
+    expect(args).toContain('about:blank')
+    expect(args).not.toContain('https://arena.ai/text/direct?model_a=max')
   })
 
   test('distinguishes CSRF vs genuine session-token and rejects CSRF alone', () => {
@@ -289,9 +360,13 @@ describe('Master Session workspace restoration', () => {
     const restoreArgs = buildMasterSessionLaunchArgs(source, 'C:\\test\\master', true)
 
     expect(freshArgs).toContain('--new-window')
-    expect(freshArgs).toContain('https://chatgpt.com/')
+    expect(freshArgs).toContain('about:blank')
+    expect(freshArgs).toContain('--disable-background-mode')
+    expect(freshArgs).toContain('--enable-unsafe-extension-debugging')
+    expect(freshArgs).not.toContain('https://chatgpt.com/')
     expect(freshArgs).not.toContain('--restore-last-session')
     expect(restoreArgs).toContain('--restore-last-session')
+    expect(restoreArgs).toContain('--enable-unsafe-extension-debugging')
     expect(restoreArgs).not.toContain('--new-window')
     expect(restoreArgs).not.toContain('https://chatgpt.com/')
   })
@@ -309,6 +384,30 @@ describe('Master Session workspace restoration', () => {
     try {
       expect(await hasRestorableMasterPage(debugPort, 'chatgpt')).toBe(true)
       expect(await hasRestorableMasterPage(debugPort, 'claude')).toBe(false)
+    } finally {
+      fakeChrome.stop()
+    }
+  })
+
+  test('restores Arena Direct Chat and conversation pages but not Battle routes', async () => {
+    const pages = [{ type: 'page', url: 'https://arena.ai/' }]
+    const fakeChrome = Bun.serve({
+      port: 0,
+      fetch: () => Response.json(pages),
+    })
+    const debugPort = fakeChrome.port
+    if (debugPort === undefined) throw new Error('Fake Chrome server did not acquire a port.')
+    try {
+      expect(await hasRestorableMasterPage(debugPort, 'arena')).toBe(false)
+      pages.push({ type: 'page', url: 'https://arena.ai/text/direct?model_a=max' })
+      expect(await hasRestorableMasterPage(debugPort, 'arena')).toBe(true)
+      pages.splice(0, pages.length, {
+        type: 'page',
+        url: 'https://arena.ai/c/previous-conversation',
+      })
+      expect(await hasRestorableMasterPage(debugPort, 'arena')).toBe(true)
+      pages[0]!.url = 'https://arena.ai/battle'
+      expect(await hasRestorableMasterPage(debugPort, 'arena')).toBe(false)
     } finally {
       fakeChrome.stop()
     }

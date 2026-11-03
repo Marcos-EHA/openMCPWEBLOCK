@@ -2,7 +2,11 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import puppeteer, { type Browser, type Page } from 'puppeteer-core'
-import { runSAStartupAutomationControls, type SAAutomationEvaluator } from './SAStartupAutomationControls.js'
+import {
+  configureSAControlsBeforeComposerReadiness,
+  runSAStartupAutomationControls,
+  type SAAutomationEvaluator,
+} from './SAStartupAutomationControls.js'
 
 let browser: Browser | undefined
 let page: Page
@@ -237,6 +241,26 @@ const run = (configure: boolean, timeoutMs = 2_500) => runSAStartupAutomationCon
 const stats = () => page.evaluate(() => (window as any).__saFixture.stats)
 
 describe('SuperAssistant startup automation controls', () => {
+  test('retries one transient rendered-controls inspection timeout', async () => {
+    await installFixture()
+    let evaluations = 0
+    const retryAfterTimeout: SAAutomationEvaluator = async <T>(expression: string) => {
+      evaluations++
+      if (evaluations === 1) {
+        throw new Error('Timed out while verifying rendered SuperAssistant automation controls')
+      }
+      return await evaluate<T>(expression)
+    }
+    await runSAStartupAutomationControls(retryAfterTimeout, {
+      platformId: 'chatgpt',
+      configure: true,
+      timeoutMs: 1500,
+      pollIntervalMs: 20,
+    })
+    expect(evaluations).toBeGreaterThan(2)
+    expect(Object.values((await stats()).changes)).toEqual([1, 1, 1, 1, 1])
+  })
+
   test('uses live actions and retains their state after a document reload', async () => {
     await installFixture()
     await run(true)
@@ -251,6 +275,52 @@ describe('SuperAssistant startup automation controls', () => {
     expect(Object.values(verified.changes)).toEqual([0, 0, 0, 0, 0])
     expect(verified.shows).toBe(0)
     expect(verified.minimizes).toBe(0)
+  })
+
+  test('configures MCP automation preferences before requiring the composer control', async () => {
+    await installFixture()
+    const sequence: string[] = []
+    const failure = await configureSAControlsBeforeComposerReadiness({
+      configureControls: async () => {
+        await run(true)
+        sequence.push('configured')
+      },
+      waitForConnection: async () => { sequence.push('connection') },
+      waitForComposerControl: async () => {
+        const state = await page.evaluate(key => JSON.parse(localStorage.getItem(key)!).state, storageKey)
+        expect(state.mcpEnabled).toBe(true)
+        expect(state.preferences.isPushMode).toBe(true)
+        expect(state.preferences.autoInsert).toBe(true)
+        expect(state.preferences.autoSubmit).toBe(true)
+        expect(state.preferences.autoExecute).toBe(true)
+        sequence.push('composer')
+        throw new Error('composer control unavailable')
+      },
+    }).then(() => null, error => error)
+
+    expect(failure).toBeInstanceOf(Error)
+    expect((failure as Error).message).toBe('composer control unavailable')
+    expect(sequence).toEqual(['configured', 'connection', 'composer'])
+  })
+
+  test('waits for the Arena composer control before inspecting its automation settings', async () => {
+    await installFixture()
+    const sequence: string[] = []
+    await configureSAControlsBeforeComposerReadiness({
+      composerControlIsPrerequisite: true,
+      waitForComposerControl: async () => {
+        expect(await page.$('.mcp-popover')).toBeNull()
+        sequence.push('composer')
+      },
+      configureControls: async () => {
+        await run(true)
+        sequence.push('configured')
+      },
+      waitForConnection: async () => { sequence.push('connection') },
+    })
+
+    expect(sequence).toEqual(['composer', 'configured', 'connection'])
+    expect(Object.values((await stats()).changes)).toEqual([1, 1, 1, 1, 1])
   })
 
   test('reopens settings when the initial trigger is replaced during startup', async () => {
@@ -279,6 +349,28 @@ describe('SuperAssistant startup automation controls', () => {
     ))).toBe(true)
   }, 15_000)
 
+  test('inspects SA controls without traversing unrelated page shadow roots', async () => {
+    await installFixture()
+    await page.evaluate(() => {
+      const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot')
+      if (!descriptor?.get) throw new Error('Element.shadowRoot getter is unavailable')
+      let reads = 0
+      Object.defineProperty(Element.prototype, 'shadowRoot', {
+        configurable: true,
+        get() {
+          reads++
+          return descriptor.get!.call(this)
+        },
+      })
+      ;(window as any).__shadowRootReads = () => reads
+    })
+
+    await run(true)
+
+    const shadowRootReads = await page.evaluate(() => (window as any).__shadowRootReads())
+    expect(shadowRootReads).toBeLessThan(50)
+  })
+
   test('preserves a sidebar hidden by the saved user preference during launch setup', async () => {
     await installFixture({ enabled: true, sidebarInitiallyVisible: false })
     await run(true)
@@ -304,6 +396,26 @@ describe('SuperAssistant startup automation controls', () => {
       pollIntervalMs: 40,
     })
     expect((await stats()).opens).toBe(1)
+    expect(await page.$('.mcp-popover')).toBeNull()
+  })
+
+  test('reopens settings if the portal disappears during post-reload verification', async () => {
+    await installFixture({ enabled: true, initiallyOpen: true })
+    let evaluations = 0
+    const portalDisappears: SAAutomationEvaluator = async <T>(expression: string) => {
+      const result = await page.evaluate(expression) as T
+      evaluations++
+      if (evaluations === 1) await page.click('.mcp-close-button')
+      return result
+    }
+    await runSAStartupAutomationControls(portalDisappears, {
+      platformId: 'chatgpt',
+      configure: false,
+      timeoutMs: 1200,
+      pollIntervalMs: 40,
+    })
+    expect((await stats()).opens).toBe(1)
+    expect((await stats()).closes).toBe(2)
     expect(await page.$('.mcp-popover')).toBeNull()
   })
 

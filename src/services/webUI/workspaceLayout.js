@@ -10,6 +10,8 @@
   let currentPreset = saved.__preset === 'work' ? 'work' : 'conversation';
   const entries = new Map();
   const groups = new Map();
+  let canvasComponents = [];
+  let reportStates = {};
   const el = (tag, text, className) => {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -25,7 +27,7 @@
   };
   const style = el('style');
   style.textContent = `
-    .wl-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 16px;background:#111b2c;border-bottom:1px solid #30435c;font-size:12px}
+    .wl-toolbar{position:relative;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 16px;background:#111b2c;border-bottom:1px solid #30435c;font-size:12px}
     .wl-toolbar button,.wl-controls button,.wl-controls select,.wl-picker button{font:inherit;color:#dbe7f5;background:#20334d;border:1px solid #405978;border-radius:5px;padding:4px 8px;cursor:pointer}
     .wl-toolbar button:focus-visible,.wl-controls button:focus-visible,.wl-controls select:focus-visible{outline:2px solid #64d7ff;outline-offset:2px}
     .wl-toolbar [role=status]{color:#a9bdd4;font-size:11px}
@@ -51,6 +53,42 @@
     .wl-guide{padding:14px;font-size:13px;line-height:1.6;color:#c5d5e8}
     .wl-guide h3{font-size:14px;color:#e7f1ff;margin:10px 0 5px}
     .wl-guide p{margin:6px 0}
+    .wl-report-mode .wl-component:not([hidden]){cursor:crosshair}
+    .wl-report-hover-target{outline:2px solid #ffd166!important;outline-offset:2px;box-shadow:0 0 0 4px #e2b44e44!important;cursor:crosshair!important}
+    .wl-report-toggle[aria-pressed=true]{background:#473b1a!important;border-color:#e2b44e!important;color:#ffe0a0!important}
+    .wl-component[data-report-status=review]{border-color:#e2b44e;box-shadow:inset 4px 0 #e2b44e}
+    .wl-component[data-report-status=active]{border-color:#ef6b6b;box-shadow:inset 4px 0 #ef6b6b}
+    .wl-component[data-report-status=resolved]{border-color:#58b88a;box-shadow:inset 4px 0 #58b88a}
+    .wl-report-state-badge{display:inline-block;margin-left:6px;padding:2px 6px;border-radius:10px;font-size:10px;font-weight:600;white-space:nowrap}
+    .wl-report-state-badge[data-report-status=review]{background:#473b1a;color:#ffe0a0}
+    .wl-report-state-badge[data-report-status=active]{background:#4b2228;color:#ffc2c2}
+    .wl-report-state-badge[data-report-status=resolved]{background:#183b32;color:#b9f1d7}
+    .canvas-section[data-report-status=review]{border-left:3px solid #e2b44e;padding-left:9px}
+    .canvas-section[data-report-status=active]{border-left:3px solid #ef6b6b;padding-left:9px}
+    .canvas-section[data-report-status=resolved]{border-left:3px solid #58b88a;padding-left:9px}
+    .canvas-section>.workspace-report-state-badge{margin:0 0 6px}
+    [data-project-document-view][data-report-status=review]{border-color:#e2b44e;color:#ffe0a0}
+    [data-project-document-view][data-report-status=active]{border-color:#ef6b6b;color:#ffc2c2}
+    [data-project-document-view][data-report-status=resolved]{border-color:#58b88a;color:#b9f1d7}
+    .panel[data-report-status=review]{border-left:3px solid #e2b44e}
+    .panel[data-report-status=active]{border-left:3px solid #ef6b6b}
+    .panel[data-report-status=resolved]{border-left:3px solid #58b88a}
+    .wl-report-dialog{width:min(560px,calc(100vw - 32px));margin:auto;padding:18px;background:#132137;color:#dfebf7;border:1px solid #705c43;border-radius:12px}
+    .wl-report-dialog::backdrop{background:#0009}
+    .wl-report-dialog h2{margin:0 0 8px;font-size:17px}
+    .wl-report-dialog p{color:#bacde1;font-size:12px;line-height:1.45}
+    .wl-report-dialog label{display:block;margin:12px 0 6px;font-size:12px}
+    .wl-report-dialog select{box-sizing:border-box;width:100%;padding:8px;border:1px solid #405978;border-radius:6px;background:#0b1321;color:#e4ebf7;font:inherit}
+    .wl-report-dialog textarea{box-sizing:border-box;width:100%;min-height:120px;padding:9px;border:1px solid #405978;border-radius:6px;background:#0b1321;color:#e4ebf7;font:inherit;resize:vertical}
+    .wl-report-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+    .wl-report-actions button,.wl-report-dialog button{font:inherit;color:#dbe7f5;background:#20334d;border:1px solid #405978;border-radius:5px;padding:6px 10px;cursor:pointer}
+    .wl-report-status{min-height:16px;color:#a9bdd4;font-size:11px}
+    .wl-notifications{position:fixed;top:16px;right:16px;z-index:10020;display:grid;gap:8px;width:min(380px,calc(100vw - 32px));pointer-events:none}
+    .wl-notification{pointer-events:auto;padding:10px 12px;border:1px solid #8b6834;border-left:4px solid #e2b44e;border-radius:8px;background:#211e1b;color:#f4e8d1;box-shadow:0 12px 30px #0008;font-size:12px}
+    .wl-notification strong{display:block;margin-bottom:4px;color:#ffe0a0}
+    .wl-notification p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.4}
+    .wl-notification button{margin-top:7px;padding:4px 7px;border:1px solid #705b36;border-radius:5px;background:#302719;color:#ffe0a0;cursor:pointer;font:inherit}
+    .wl-notification-close{float:right;margin:-4px -4px 0 8px!important;border:0!important;background:transparent!important;color:#c7b99f!important;font-size:17px!important}
     #header{flex-wrap:wrap;gap:8px}#inputbar{flex-wrap:wrap}#inputbar #prompt{min-width:180px}
     @media(max-width:760px){.wl-component,.wl-component[data-size=compact]{grid-column:span 12}.wl-root{padding:8px;gap:8px}.wl-toolbar{padding:8px}}
   `;
@@ -81,11 +119,100 @@
   }
   function apply(entry, state) {
     const value = state && typeof state === 'object' ? state : {};
-    entry.wrapper.hidden = typeof value.hidden === 'boolean' ? value.hidden : currentPreset === 'conversation' ? !entry.id.endsWith('-conversation') : entry.id.endsWith('-guide');
+    entry.wrapper.hidden = typeof value.hidden === 'boolean' ? value.hidden : currentPreset === 'conversation' ? !(entry.id.endsWith('-conversation') || /(^|-)p-sentinel$/.test(entry.id)) : entry.id.endsWith('-guide');
     entry.wrapper.dataset.size = ['wide','compact','normal'].includes(value.size) ? value.size : entry.defaultSize;
     entry.size.value = entry.wrapper.dataset.size;
     entry.wrapper.style.order = String(Number.isFinite(value.order) ? value.order : entry.defaultOrder);
     entry.wrapper.style.height = typeof value.height === 'string' && /^\d+(\.\d+)?px$/.test(value.height) ? value.height : '';
+  }
+  function setOrchestratorLogs(panel, open) {
+    panel.dataset.orchestratorLogsOpen = String(open);
+    const trigger = panel.querySelector('[data-orchestrator-log-toggle]');
+    if (trigger) {
+      trigger.setAttribute('aria-expanded', String(open));
+      trigger.textContent = open ? 'Cerrar logs' : 'Logs';
+    }
+    const layoutTrigger = panel.closest('.wl-component')?.querySelector('.wl-orchestrator-logs');
+    if (layoutTrigger) {
+      layoutTrigger.setAttribute('aria-pressed', String(open));
+      layoutTrigger.classList.toggle('active', open);
+    }
+  }
+  function componentIdsForNode(node) {
+    if (!node?.id) return [];
+    return canvasComponents
+      .filter(component => component.target === node.id || component.alternateTargets?.includes(node.id))
+      .map(component => component.id);
+  }
+  function statusForComponentIds(ids) {
+    const statuses = ids.map(id => reportStates[id]).filter(Boolean);
+    if (statuses.includes('active')) return 'active';
+    if (statuses.includes('review')) return 'review';
+    if (statuses.includes('resolved')) return 'resolved';
+    return '';
+  }
+  function setReportBadge(node, status, className) {
+    let badge = node.querySelector(':scope > .workspace-report-state-badge');
+    if (!status) {
+      node.removeAttribute('data-report-status');
+      badge?.remove();
+      return;
+    }
+    node.dataset.reportStatus = status;
+    if (!badge) {
+      badge = el('small', undefined, 'workspace-report-state-badge');
+      node.prepend(badge);
+    }
+    badge.dataset.reportStatus = status;
+    badge.textContent = status === 'active' ? 'Incidencia activa'
+      : status === 'review' ? 'Por revisar' : 'Resuelto';
+    if (className) badge.className = 'workspace-report-state-badge ' + className;
+  }
+  function applyReportStates() {
+    for (const entry of entries.values()) {
+      const badge = entry.reportStateBadge;
+      const status = statusForComponentIds(componentIdsForNode(entry.node));
+      badge.hidden = !status;
+      badge.textContent = status === 'active' ? 'Incidencia activa'
+        : status === 'review' ? 'Por revisar' : status === 'resolved' ? 'Resuelto' : '';
+      badge.dataset.reportStatus = status;
+      entry.wrapper.dataset.reportStatus = status;
+      if (!status) delete entry.wrapper.dataset.reportStatus;
+    }
+    for (const section of document.querySelectorAll('.canvas-section')) {
+      setReportBadge(section, statusForComponentIds(componentIdsForNode(section)), 'canvas-report-state-badge');
+    }
+    for (const component of canvasComponents) {
+      for (const target of [component.target,...(component.alternateTargets||[])]) {
+        const node=document.getElementById(target);
+        if(!node||node.classList.contains('canvas-section'))continue;
+        const status=statusForComponentIds([component.id]);
+        if(status)node.dataset.reportStatus=status;
+        else delete node.dataset.reportStatus;
+      }
+    }
+    for (const tab of document.querySelectorAll('[data-project-document-view]')) {
+      const componentId = 'project-' + tab.dataset.projectDocumentView;
+      const status = statusForComponentIds([componentId]);
+      tab.dataset.reportStatus = status;
+      if (!status) delete tab.dataset.reportStatus;
+    }
+  }
+  function setCanvasComponents(components) {
+    if (!Array.isArray(components)) return;
+    canvasComponents = components.filter(component =>
+      component && typeof component.id === 'string' && typeof component.target === 'string');
+    componentSelect.replaceChildren(automaticComponent);
+    for (const component of canvasComponents) {
+      const option=el('option',component.title);
+      option.value=component.id;
+      componentSelect.appendChild(option);
+    }
+    applyReportStates();
+  }
+  function setReportStates(states) {
+    reportStates = states && typeof states === 'object' && !Array.isArray(states) ? states : {};
+    applyReportStates();
   }
   function register(node, id, title, description, group, defaultSize = 'normal') {
     if (!node || entries.has(id)) return;
@@ -93,6 +220,8 @@
     wrapper.setAttribute('aria-label', title);
     const controls = el('div', undefined, 'wl-controls');
     controls.appendChild(el('strong', title));
+    const reportStateBadge = el('small', undefined, 'wl-report-state-badge');
+    reportStateBadge.hidden = true;
     const help = el('div', description, 'wl-help');
     help.hidden = true;
     const explain = button('¿Qué hace?', () => { help.hidden = !help.hidden; explain.setAttribute('aria-expanded', String(!help.hidden)); });
@@ -102,7 +231,7 @@
     for (const [value,label] of [['compact','Compacto'],['normal','Medio'],['wide','Amplio']]) {
       const option = el('option',label); option.value=value; size.appendChild(option);
     }
-    const entry = { id,title,description,node,wrapper,size,group,defaultSize,defaultOrder: entries.size };
+    const entry = { id,title,description,node,wrapper,size,group,defaultSize,defaultOrder: entries.size,reportStateBadge };
     const grip = el('span','⠿','wl-grip');
     grip.draggable = true;
     grip.tabIndex = 0;
@@ -121,7 +250,24 @@
       persist();
     });
     size.addEventListener('change', () => { wrapper.dataset.size=size.value; remember(entry); });
-    controls.append(explain,button('←',()=>move(entry,-1),'Mover antes: '+title),button('→',()=>move(entry,1),'Mover después: '+title),size,button('Ocultar',()=>{wrapper.hidden=true;remember(entry);},'Ocultar '+title+' sin detener su actividad'));
+    controls.append(explain,reportStateBadge,button('←',()=>move(entry,-1),'Mover antes: '+title),button('→',()=>move(entry,1),'Mover después: '+title),size);
+    if (node.matches('[data-orchestrator-panel]')) {
+      const logs = button('Logs', () => {
+        const open = node.dataset.orchestratorLogsOpen !== 'true';
+        setOrchestratorLogs(node, open);
+        logs.setAttribute('aria-pressed', String(open));
+        logs.setAttribute('aria-label', open ? 'Volver a la conversación del orquestador' : 'Mostrar logs del orquestador');
+        logs.classList.toggle('active', open);
+      }, 'Mostrar logs del orquestador');
+      logs.className = 'wl-orchestrator-logs';
+      logs.setAttribute('aria-pressed','false');
+      logs.setAttribute('aria-controls',node.id+'-launch-logs');
+      const count = el('span');
+      count.dataset.orchestratorLaunchCount = '';
+      logs.appendChild(count);
+      controls.appendChild(logs);
+    }
+    controls.appendChild(button('Ocultar',()=>{wrapper.hidden=true;remember(entry);},'Ocultar '+title+' sin detener su actividad'));
     node.before(wrapper);
     node.classList.add('wl-content');
     wrapper.append(controls,help,node);
@@ -191,8 +337,7 @@
   for (const [id,title,description] of [
     ['instance-roster','Instancias','Muestra Relays y Masters registrados y sus controles. La disponibilidad depende de su estado real.'],
     ['workspace-task-board','Tareas IDE','Asignaciones recientes a IDEs y sus respuestas. Se conservan en memoria del proceso; no son todavía pendientes persistentes.'],
-    ['workspace-roster','Participantes IDE','Permite seleccionar IDEs conectadas como destino individual o de colaboración.'],
-    ['workspace-alerts','Alertas de lanzamiento','Avisos retenidos del proceso sobre problemas al preparar instancias. No es un historial permanente.']
+    ['workspace-roster','Participantes IDE','Permite seleccionar IDEs conectadas como destino individual o de colaboración.']
   ]) {
     const node=document.getElementById(id);
     if (node && auxiliary.isConnected) { auxiliary.appendChild(node); register(node,id,title,description,'shared','wide'); }
@@ -220,11 +365,21 @@
     const group=activeGroup();
     for(const entry of entries.values()) {
       if(entry.group!==group && entry.group!=='shared') continue;
-      entry.wrapper.hidden=mode==='conversation' ? entry.id!==group+'-conversation' : entry.id.endsWith('-guide');
+      entry.wrapper.hidden=mode==='conversation' ? (entry.id!==group+'-conversation' && !/(^|-)p-sentinel$/.test(entry.id)) : entry.id.endsWith('-guide');
       if(entry.id===group+'-conversation') {entry.wrapper.dataset.size='wide';entry.size.value='wide';}
       remember(entry);
     }
   }
+  const reportToggle = button('🖌 Reportar', () => {
+    const enabled = reportToggle.getAttribute('aria-pressed') !== 'true';
+    reportToggle.setAttribute('aria-pressed', String(enabled));
+    document.body.classList.toggle('wl-report-mode', enabled);
+    status.textContent = enabled
+      ? 'Pasa el puntero sobre cualquier elemento para señalarlo y haz clic para reportarlo. Pulsa Escape para salir.'
+      : 'Modo de reporte desactivado.';
+  }, 'Activar el modo para reportar un componente del Workspace');
+  reportToggle.className = 'wl-report-toggle';
+  reportToggle.setAttribute('aria-pressed', 'false');
   toolbar.append(button('Componentes',picker),button('Conversación',()=>preset('conversation')),button('Trabajo',()=>preset('work')),button('Cómo funciona',()=>{
     const entry=entries.get(activeGroup()+'-guide');
     if(entry){entry.wrapper.hidden=false;remember(entry);entry.wrapper.scrollIntoView({block:'nearest'});}
@@ -233,8 +388,232 @@
     currentPreset='conversation';
     for(const entry of entries.values()) {apply(entry,{});if(entry.id.endsWith('-guide')) entry.wrapper.hidden=true;}
     persist();
-  }),status);
+  }),reportToggle,status);
   document.getElementById('header')?.after(toolbar);
   status.textContent=storageAvailable?'Elige un destino y escribe. En Componentes puedes mostrar los demás apartados.':'La distribución no se está guardando.';
-  window.workspaceLayout={openComponents:picker,preset};
+  const reportDialog=el('dialog',undefined,'wl-report-dialog');
+  reportDialog.setAttribute('aria-labelledby','wl-report-title');
+  const reportForm=el('form');
+  reportForm.method='dialog';
+  const reportHeading=el('h2','Reportar un elemento o componente');
+  reportHeading.id='wl-report-title';
+  const reportContext=el('p');
+  const targetLabel=el('label','Qué quieres reportar');
+  const targetScope=el('select');
+  targetScope.setAttribute('aria-label','Alcance del reporte');
+  const exactTargetOption=el('option','Elemento señalado');
+  exactTargetOption.value='element';
+  const componentTargetOption=el('option','Componente completo');
+  componentTargetOption.value='component';
+  targetScope.append(exactTargetOption,componentTargetOption);
+  targetLabel.appendChild(targetScope);
+  const componentLabel=el('label','Componente del Workspace (opcional)');
+  const componentSelect=el('select');
+  componentSelect.id='wl-report-component';
+  componentSelect.setAttribute('aria-label','Componente del Workspace');
+  const automaticComponent=el('option','Usar el componente señalado');
+  automaticComponent.value='';
+  componentSelect.appendChild(automaticComponent);
+  componentLabel.appendChild(componentSelect);
+  const reportLabel=el('label','Describe qué observas');
+  const reportInput=el('textarea');
+  reportInput.maxLength=2000;
+  reportInput.required=true;
+  reportInput.setAttribute('aria-label','Descripción del problema observado');
+  reportInput.placeholder='Describe el comportamiento observado. No pegues información sensible si no quieres guardarla en el Lienzo.';
+  const reportStatus=el('div',undefined,'wl-report-status');
+  reportStatus.setAttribute('role','status');
+  const reportActions=el('div',undefined,'wl-report-actions');
+  const cancelReport=button('Cancelar',()=>reportDialog.close());
+  const prepareReport=el('button','Guardar informe en el Lienzo');
+  prepareReport.type='submit';
+  reportActions.append(cancelReport,prepareReport);
+  reportForm.append(reportHeading,reportContext,targetLabel,componentLabel,reportLabel,reportInput,reportStatus,reportActions);
+  reportDialog.appendChild(reportForm);
+  document.body.appendChild(reportDialog);
+  let selectedReportTarget=null;
+  let hoveredReportTarget=null;
+  function resolveReportTarget(target){
+    if(!(target instanceof Element)||target.closest('.wl-toolbar,.wl-picker,.wl-report-dialog,.wl-notifications,.wl-controls'))return null;
+    const wrapper=target.closest('.wl-component');
+    if(!wrapper||wrapper.hidden)return null;
+    const entry=[...entries.values()].find(item=>item.wrapper===wrapper);
+    if(!entry)return null;
+    const semantic=target.closest('.canvas-section,.orchestrator-launch-log-item,.orchestrator-run,.workspace-instance,.msg,.panel-header,.panel-body,[role="alert"],[role="status"],button,input,select,textarea,summary,h1,h2,h3,label');
+    const node=target===entry.node?entry.node:semantic&&entry.node.contains(semantic)?semantic:target;
+    return {entry,node,componentId:reportComponentId(node,entry)};
+  }
+  function reportComponentId(node, entry) {
+    const projectTab=node.closest('[data-project-document-view]');
+    if(projectTab){
+      const id='project-'+projectTab.dataset.projectDocumentView;
+      if(canvasComponents.some(component=>component.id===id))return id;
+    }
+    const candidates=[node.closest('.canvas-section'),node.closest('.wl-component')?.querySelector('.wl-content'),entry.node];
+    for(const candidate of candidates){
+      const id=componentIdsForNode(candidate)[0];
+      if(id)return id;
+    }
+    return undefined;
+  }
+  function setHoveredReportTarget(next){
+    if(hoveredReportTarget?.node===next?.node)return;
+    hoveredReportTarget?.node.classList.remove('wl-report-hover-target');
+    hoveredReportTarget=next;
+    hoveredReportTarget?.node.classList.add('wl-report-hover-target');
+  }
+  function describeElement(node, entry){
+    if(node===entry.node)return 'componente completo';
+    const semantic=node.closest('.orchestrator-launch-log-item,.orchestrator-run,.workspace-instance,.msg,.panel-header,.panel-body,[role="alert"],[role="status"],button,input,select,textarea,summary,h1,h2,h3,label');
+    const target=semantic&&entry.node.contains(semantic)?semantic:node;
+    if(target===entry.node)return 'componente completo';
+    if(target.matches('.msg')){
+      const role=[...target.classList].find(name=>name!=='msg')||'mensaje';
+      const container=target.parentElement;
+      const index=container?[...container.children].filter(child=>child.classList.contains('msg')).indexOf(target)+1:0;
+      return `mensaje de Conversación (${role}${index>0?`, elemento ${index}`:''})`;
+    }
+    if(target.matches('.orchestrator-launch-log-item'))return 'entrada de logs del orquestador';
+    if(target.matches('.orchestrator-run'))return 'ejecución del orquestador';
+    if(target.matches('.workspace-instance'))return 'elemento del inventario de instancias';
+    if(target.matches('.canvas-section'))return 'sección «'+(target.querySelector('h3')?.textContent||target.id)+'»';
+    const accessible=target.getAttribute('aria-label')||target.getAttribute('title');
+    if(accessible)return `${target.tagName.toLowerCase()} «${accessible.slice(0,100)}»`;
+    const classes=[...target.classList].filter(name=>/^[a-zA-Z_-][a-zA-Z0-9_-]{0,39}$/.test(name)).slice(0,3);
+    const suffix=classes.length?'.'+classes.join('.'):'';
+    return `${target.tagName.toLowerCase()}${suffix}`;
+  }
+  function reportTargetLabel(){
+    const explicitComponent=canvasComponents.find(component=>component.id===componentSelect.value);
+    if(explicitComponent)return `Componente «${explicitComponent.title}»`;
+    if(!selectedReportTarget)return '';
+    const component=canvasComponents.find(item=>item.id===selectedReportTarget.componentId);
+    const targetIsSection=selectedReportTarget.node.matches('.canvas-section')||
+      selectedReportTarget.node.matches('[data-project-document-view]');
+    const componentTitle=targetIsSection&&component?.title
+      ?component.title:selectedReportTarget.entry.title;
+    const scope=targetScope.value;
+    const label=scope==='component'
+      ?`Componente «${componentTitle}»`
+      :`Elemento «${describeElement(selectedReportTarget.node,selectedReportTarget.entry)}» dentro del componente «${componentTitle}»`;
+    return label.length<=240?label:label.slice(0,237)+'...';
+  }
+  componentSelect.addEventListener('change',()=>{
+    reportContext.textContent=componentSelect.value
+      ?`Componente seleccionado: ${reportTargetLabel()}.`
+      :selectedReportTarget
+        ?`Seleccionado: ${reportTargetLabel()}.`
+        :'Selecciona un componente; no necesitas señalarlo visualmente.';
+  });
+  targetScope.addEventListener('change',()=>{
+    if(selectedReportTarget)reportContext.textContent=`Seleccionado: ${reportTargetLabel()}.`;
+  });
+  reportForm.addEventListener('submit',async event=>{
+    event.preventDefault();
+    if(!selectedReportTarget&&!componentSelect.value){
+      reportStatus.textContent='Señala un elemento o elige un componente del Workspace.';
+      return;
+    }
+    const detail=reportInput.value.trim();
+    if(!detail){reportStatus.textContent='Escribe una descripción antes de guardar el informe.';return;}
+    prepareReport.disabled=true;
+    reportStatus.textContent='Guardando informe en el Lienzo…';
+    try{
+      const response=await fetch('/api/workspace/canvas/reports',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({
+          target:reportTargetLabel(),
+          description:detail,
+          ...((componentSelect.value||selectedReportTarget?.componentId)
+            ?{componentId:componentSelect.value||selectedReportTarget.componentId}:{}),
+        }),
+      });
+      const result=await response.json();
+      if(!response.ok)throw new Error(result.error||`HTTP ${response.status}`);
+      if(!result.report||result.report.origin!=='workspace-report')throw new Error('El servidor no confirmó el registro del informe.');
+      window.dispatchEvent(new CustomEvent('workspace-report-created',{detail:result.report}));
+      reportDialog.close();
+      reportToggle.setAttribute('aria-pressed','false');
+      document.body.classList.remove('wl-report-mode');
+      setHoveredReportTarget(null);
+      reportInput.value='';
+      targetScope.value='element';
+      componentSelect.value='';
+      selectedReportTarget=null;
+      status.textContent='Informe guardado en la sección Reportes del Lienzo; quedó por revisar.';
+      notify('Informe guardado en el Lienzo','El reporte quedó registrado para revisión; no se envió a ninguna instancia.');
+    }catch(error){
+      reportStatus.textContent='No se pudo guardar el informe: '+String(error);
+    }finally{
+      prepareReport.disabled=false;
+    }
+  });
+  document.addEventListener('pointerover',event=>{
+    if(!document.body.classList.contains('wl-report-mode'))return;
+    setHoveredReportTarget(resolveReportTarget(event.target));
+  },true);
+  document.addEventListener('pointerout',event=>{
+    if(!document.body.classList.contains('wl-report-mode'))return;
+    if(!resolveReportTarget(event.relatedTarget))setHoveredReportTarget(null);
+  },true);
+  document.addEventListener('click',event=>{
+    if(!document.body.classList.contains('wl-report-mode'))return;
+    const target=resolveReportTarget(event.target);
+    if(!target)return;
+    event.preventDefault();
+    event.stopPropagation();
+    selectedReportTarget=target;
+    componentSelect.value='';
+    targetScope.value='element';
+    reportContext.textContent=`Seleccionado: ${reportTargetLabel()}. Puedes ampliar el reporte al componente completo.`;
+    reportStatus.textContent='No se copiará el texto ni el contenido del elemento al borrador.';
+    setHoveredReportTarget(null);
+    reportDialog.showModal();
+    reportInput.focus();
+  },true);
+  document.addEventListener('keydown',event=>{
+    if(event.key!=='Escape'||!document.body.classList.contains('wl-report-mode'))return;
+    setHoveredReportTarget(null);
+    reportToggle.setAttribute('aria-pressed','false');
+    document.body.classList.remove('wl-report-mode');
+    status.textContent='Modo de reporte desactivado.';
+  },true);
+  const notifications=el('div',undefined,'wl-notifications');
+  notifications.setAttribute('aria-live','polite');
+  notifications.setAttribute('aria-relevant','additions');
+  document.body.appendChild(notifications);
+  function notify(title,message,actionLabel,onAction){
+    const card=el('section',undefined,'wl-notification');
+    const close=button('×',()=>card.remove(),'Cerrar notificación');
+    close.className='wl-notification-close';
+    card.append(close,el('strong',title),el('p',message));
+    if(actionLabel&&typeof onAction==='function'){
+      const action=button(actionLabel,()=>{card.remove();onAction();});
+      card.appendChild(action);
+    }
+    notifications.appendChild(card);
+    window.setTimeout(()=>card.remove(),12000);
+  }
+  function openOrchestratorLogs(){
+    const group=activeGroup();
+    const panel=[...document.querySelectorAll('[data-orchestrator-panel]')].find(candidate=>{
+      const entry=[...entries.values()].find(item=>item.node===candidate&&item.group===group);
+      return entry&&!entry.wrapper.hidden;
+    });
+    if(!panel)return false;
+    const entry=[...entries.values()].find(item=>item.node===panel);
+    if(entry&&!entry.wrapper.hidden)entry.wrapper.scrollIntoView({block:'nearest'});
+    setOrchestratorLogs(panel,true);
+    return true;
+  }
+  window.workspaceLayout={
+    openComponents:picker,
+    preset,
+    notify,
+    openOrchestratorLogs,
+    setOrchestratorLogs,
+    setCanvasComponents,
+    setReportStates,
+  };
 })();

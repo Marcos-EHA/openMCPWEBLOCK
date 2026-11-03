@@ -1,10 +1,17 @@
-import { describe, expect, test } from 'bun:test'
-import {
-  runCoordinatedWebTask,
-  type WebRelayCoordinatorEvent,
-} from './WebRelayCoordinator.js'
+import { describe, expect, mock, test } from 'bun:test'
 import type { AgentState } from './orchestration/types.js'
 import { sharedActivityJournal } from '../observability/SharedActivityJournal.js'
+
+mock.module('./ApiOrchestratorBrain.js', () => ({
+  API_ORCHESTRATOR_AGENT_ID: 'orchestrator-api',
+  generateApiOrchestratorResponse: async () => {
+    throw new Error('Los tests deben inyectar explícitamente la respuesta del cerebro API.')
+  },
+}))
+
+const { runCoordinatedWebTask } = await import('./WebRelayCoordinator.js')
+type WebRelayCoordinatorEvent = import('./WebRelayCoordinator.js').WebRelayCoordinatorEvent
+const { WebPromptDeliveryUnconfirmedError } = await import('./WebPromptDelivery.js')
 
 const agents: AgentState[] = [
   {
@@ -181,6 +188,70 @@ describe('runCoordinatedWebTask', () => {
     expect(JSON.stringify(activity)).not.toContain('Encontré dos entrypoints.')
   })
 
+  test('sends workers only a structured, task-specific packet and user-provided references', async () => {
+    const userRequest = 'Inspecciona src/services/Widget.ts y resume su validación.'
+    const calls: Array<{ agentId: string; prompt: string }> = []
+    const result = await runCoordinatedWebTask({
+      prompt: userRequest,
+      platformId: 'chatgpt',
+      agents,
+      sendPrompt: async (prompt, _platformId, agentId) => {
+        calls.push({ agentId, prompt })
+        if (agentId === agents[0]!.agentId) {
+          expect(prompt).toContain('"expectedResult"')
+          expect(prompt).toContain('"references"')
+          return JSON.stringify({
+            tasks: [{
+              agentId: 'relay-worker-2',
+              objective: 'Verificar la validación de Widget.',
+              instructions: 'Lee el archivo indicado y describe las comprobaciones.',
+              expectedResult: 'Lista breve de validaciones con evidencia observada.',
+              constraints: ['No edites archivos.'],
+              references: ['src/services/Widget.ts'],
+            }],
+          })
+        }
+        return 'Se observaron dos validaciones.'
+      },
+    })
+
+    const workerPrompt = calls.find(call => call.agentId === 'relay-worker-2')?.prompt ?? ''
+    expect(workerPrompt).toContain('OBJETIVO: Verificar la validación de Widget.')
+    expect(workerPrompt).toContain('INSTRUCCIONES: Lee el archivo indicado y describe las comprobaciones.')
+    expect(workerPrompt).toContain('RESULTADO ESPERADO: Lista breve de validaciones')
+    expect(workerPrompt).toContain('- No edites archivos.')
+    expect(workerPrompt).toContain('- src/services/Widget.ts')
+    expect(workerPrompt).toContain('No busques ni leas otras conversaciones o historiales')
+    expect(workerPrompt).not.toContain(userRequest)
+    expect(result.workerResponses[0]).toMatchObject({
+      task: 'Verificar la validación de Widget.',
+      response: 'Se observaron dos validaciones.',
+    })
+  })
+
+  test('rejects a coordinator-invented reference before dispatching any worker', async () => {
+    const calls: string[] = []
+    await expect(runCoordinatedWebTask({
+      prompt: 'Analiza el flujo de carga.',
+      platformId: 'chatgpt',
+      agents,
+      sendPrompt: async (_prompt, _platformId, agentId) => {
+        calls.push(agentId)
+        return JSON.stringify({
+          tasks: [{
+            agentId: 'relay-worker-2',
+            objective: 'Analizar la carga.',
+            instructions: 'Inspecciona una ruta.',
+            expectedResult: 'Resumen de hallazgos.',
+            constraints: [],
+            references: ['src/secret-not-mentioned.ts'],
+          }],
+        })
+      },
+    })).rejects.toThrow('referencias exactas proporcionadas por el usuario')
+    expect(calls).toEqual(['relay-primary'])
+  })
+
   test('uses the selected secondary coordinator and excludes every coordinator candidate from workers', async () => {
     const secondary: AgentState = {
       ...agents[0]!, agentId: 'relay-orchestrator-2',
@@ -203,8 +274,9 @@ describe('runCoordinatedWebTask', () => {
     expect(result.coordinatorId).toBe(secondary.agentId)
     expect(result.workerResponses.map(response => response.agentId)).toEqual(['relay-worker-2'])
     expect(calls.map(call => call.agentId)).toEqual([secondary.agentId, 'relay-worker-2', secondary.agentId])
-    expect(calls[0]?.prompt).toContain('openmcp_read_activity')
-    expect(calls[0]?.prompt).toContain('openmcp_watch_activity')
+    expect(calls[0]?.prompt).toContain('No tienes acceso a herramientas')
+    expect(calls[0]?.prompt).not.toContain('openmcp_read_activity')
+    expect(calls[0]?.prompt).not.toContain('openmcp_watch_activity')
     const activity = sharedActivityJournal.read({
       afterSequence: beforeSequence, agentIds: ['relay-worker-2'], sources: ['coordinator'],
     }).events
@@ -253,6 +325,270 @@ describe('runCoordinatedWebTask', () => {
     expect(events.some(event => event.type === 'review-response')).toBe(true)
   })
 
+  test('runs independent worker tasks in parallel but never exceeds the concurrency limit', async () => {
+    const workers = Array.from({ length: 4 }, (_, index) => ({
+      ...agents[1]!,
+      agentId: `worker-${index + 1}`,
+      role: `worker-${index + 1}`,
+      instanceId: `instance-worker-${index + 1}`,
+    }))
+    let activeWorkers = 0
+    let maximumActiveWorkers = 0
+    let coordinatorCalls = 0
+    const result = await runCoordinatedWebTask({
+      prompt: 'Investiga cuatro áreas independientes',
+      platformId: 'chatgpt',
+      agents: [agents[0]!, ...workers],
+      sendPrompt: async (_prompt, _platformId, agentId) => {
+        if (agentId === agents[0]!.agentId) {
+          coordinatorCalls++
+          if (coordinatorCalls > 1) return 'Revisión final'
+          return JSON.stringify({
+            tasks: workers.map(worker => ({ agentId: worker.agentId, prompt: `Analiza ${worker.agentId}` })),
+          })
+        }
+        activeWorkers++
+        maximumActiveWorkers = Math.max(maximumActiveWorkers, activeWorkers)
+        await new Promise(resolve => setTimeout(resolve, 15))
+        activeWorkers--
+        return `Resultado de ${agentId}`
+      },
+    })
+
+    expect(maximumActiveWorkers).toBe(3)
+    expect(result.workerResponses).toHaveLength(4)
+    expect(result.workerResponses.every(worker => worker.response?.startsWith('Resultado de '))).toBe(true)
+  })
+
+  test('waits for dependencies while allowing unrelated tasks to proceed', async () => {
+    const workerA = { ...agents[1]!, agentId: 'worker-a', role: 'worker-a', instanceId: 'instance-a' }
+    const workerB = { ...agents[1]!, agentId: 'worker-b', role: 'worker-b', instanceId: 'instance-b' }
+    const workerC = { ...agents[1]!, agentId: 'worker-c', role: 'worker-c', instanceId: 'instance-c' }
+    const events: WebRelayCoordinatorEvent[] = []
+    let dependentPrompt = ''
+    let coordinatorCalls = 0
+    const result = await runCoordinatedWebTask({
+      prompt: 'Completa tareas con una dependencia',
+      platformId: 'chatgpt',
+      agents: [agents[0]!, workerA, workerB, workerC],
+      onEvent: event => events.push(event),
+      sendPrompt: async (_prompt, _platformId, agentId) => {
+        if (agentId === agents[0]!.agentId) {
+          coordinatorCalls++
+          if (coordinatorCalls > 1) return 'Revisión final'
+          return JSON.stringify({
+            tasks: [
+              { agentId: workerA.agentId, prompt: 'Prepara la base.' },
+              { agentId: workerB.agentId, prompt: 'Usa la base.', dependsOn: [workerA.agentId] },
+              { agentId: workerC.agentId, prompt: 'Investiga en paralelo.' },
+            ],
+          })
+        }
+        if (agentId === workerB.agentId) dependentPrompt = _prompt
+        return `Respuesta ${agentId}`
+      },
+    })
+
+    const eventOrder = events.map(event => `${event.type}:${event.agentId}`)
+    expect(eventOrder.indexOf(`worker-started:${workerB.agentId}`))
+      .toBeGreaterThan(eventOrder.indexOf(`worker-response:${workerA.agentId}`))
+    expect(eventOrder.indexOf(`worker-started:${workerC.agentId}`))
+      .toBeLessThan(eventOrder.indexOf(`worker-response:${workerA.agentId}`))
+    expect(dependentPrompt).toContain(`--- ${workerA.agentId} ---\nRespuesta ${workerA.agentId}`)
+    expect(result.workerResponses.find(worker => worker.agentId === workerB.agentId)?.dependsOn)
+      .toEqual([workerA.agentId])
+  })
+
+  test('does not run dependent work after its prerequisite fails and preserves independent results', async () => {
+    const workerA = { ...agents[1]!, agentId: 'worker-fails', role: 'worker-a', instanceId: 'instance-a' }
+    const workerB = { ...agents[1]!, agentId: 'worker-dependent', role: 'worker-b', instanceId: 'instance-b' }
+    const workerC = { ...agents[1]!, agentId: 'worker-independent', role: 'worker-c', instanceId: 'instance-c' }
+    const calls: string[] = []
+    const events: WebRelayCoordinatorEvent[] = []
+    let coordinatorCalls = 0
+    const reviewPrompts: string[] = []
+    const result = await runCoordinatedWebTask({
+      prompt: 'Respeta dependencias',
+      platformId: 'chatgpt',
+      agents: [agents[0]!, workerA, workerB, workerC],
+      onEvent: event => events.push(event),
+      sendPrompt: async (_prompt, _platformId, agentId) => {
+        calls.push(agentId)
+        if (agentId === agents[0]!.agentId) {
+          coordinatorCalls++
+          if (coordinatorCalls > 1) {
+            reviewPrompts.push(_prompt)
+            return 'Revisión: una tarea dependiente quedó bloqueada.'
+          }
+          return JSON.stringify({
+            tasks: [
+              { agentId: workerA.agentId, prompt: 'Falla.' },
+              { agentId: workerB.agentId, prompt: 'Necesita A.', dependsOn: [workerA.agentId] },
+              { agentId: workerC.agentId, prompt: 'No depende de A.' },
+            ],
+          })
+
+        }
+        if (agentId === workerA.agentId) throw new Error('Fallo requerido')
+        return agentId === workerC.agentId ? 'Resultado independiente' : 'Revisión'
+      },
+    })
+
+    expect(calls).not.toContain(workerB.agentId)
+    expect(result.workerResponses).toMatchObject([
+      { agentId: workerA.agentId, error: 'Fallo requerido' },
+      { agentId: workerB.agentId, blocked: true, dependsOn: [workerA.agentId] },
+      { agentId: workerC.agentId, response: 'Resultado independiente' },
+    ])
+    expect(events).toContainEqual({
+      type: 'worker-blocked',
+      agentId: workerB.agentId,
+      dependencies: [workerA.agentId],
+      reason: expect.stringContaining('no se completaron correctamente'),
+    })
+    expect(reviewPrompts[0]).toContain('Resultado independiente')
+    expect(reviewPrompts[0]).toContain('Estado: No ejecutada.')
+    expect(events.find(event => event.type === 'task-finished')).toMatchObject({
+      status: 'partial',
+      error: '1 worker falló; 1 tarea quedó bloqueada por dependencias',
+    })
+  })
+
+  test('blocks dependents after unconfirmed delivery, preserves independent work, and never gives tools to the coordinator', async () => {
+    const workerA = { ...agents[1]!, agentId: 'worker-unconfirmed', role: 'worker-a', instanceId: 'instance-a' }
+    const workerB = { ...agents[1]!, agentId: 'worker-dependent', role: 'worker-b', instanceId: 'instance-b' }
+    const workerC = { ...agents[1]!, agentId: 'worker-independent', role: 'worker-c', instanceId: 'instance-c' }
+    const calls: Array<{ agentId: string; options?: { allowTools?: boolean } }> = []
+    const events: WebRelayCoordinatorEvent[] = []
+    let coordinatorCalls = 0
+    const result = await runCoordinatedWebTask({
+      prompt: 'No repitas si no se confirma la entrega',
+      platformId: 'chatgpt',
+      agents: [agents[0]!, workerA, workerB, workerC],
+      onEvent: event => events.push(event),
+      sendPrompt: async (_prompt, _platformId, agentId, options) => {
+        calls.push({ agentId, options })
+        if (agentId === agents[0]!.agentId) {
+          coordinatorCalls++
+          return coordinatorCalls === 1
+            ? JSON.stringify({
+              tasks: [
+                { agentId: workerA.agentId, prompt: 'Inspecciona el área A.' },
+                { agentId: workerB.agentId, prompt: 'Usa el resultado de A.', dependsOn: [workerA.agentId] },
+                { agentId: workerC.agentId, prompt: 'Investiga independientemente.' },
+              ],
+            })
+            : 'A no confirmó la entrega; revisa su conversación antes de actuar.'
+        }
+        if (agentId === workerA.agentId) {
+          throw new WebPromptDeliveryUnconfirmedError('Entrega no confirmada.')
+        }
+        return 'Resultado independiente'
+      },
+    })
+
+    expect(calls.filter(call => call.agentId === agents[0]!.agentId))
+      .toEqual([
+        { agentId: agents[0]!.agentId, options: { allowTools: false } },
+        { agentId: agents[0]!.agentId, options: { allowTools: false } },
+      ])
+    expect(calls.map(call => call.agentId)).not.toContain(workerB.agentId)
+    expect(result.workerResponses).toMatchObject([
+      { agentId: workerA.agentId, uncertain: true, error: 'Entrega no confirmada.' },
+      { agentId: workerB.agentId, blocked: true, dependsOn: [workerA.agentId] },
+      { agentId: workerC.agentId, response: 'Resultado independiente' },
+    ])
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'worker-uncertain',
+      agentId: workerA.agentId,
+    }))
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'worker-blocked',
+      agentId: workerB.agentId,
+      reason: expect.stringContaining('no se confirmó el resultado'),
+    }))
+    expect(result.reviewResponse).toContain('revisa su conversación')
+  })
+
+  test('blocks dependent prompts that would exceed the input limit instead of silently truncating results', async () => {
+    const workerA = { ...agents[1]!, agentId: 'worker-large-result', role: 'worker-a', instanceId: 'instance-a' }
+    const workerB = { ...agents[1]!, agentId: 'worker-needs-large-result', role: 'worker-b', instanceId: 'instance-b' }
+    const calls: string[] = []
+    const events: WebRelayCoordinatorEvent[] = []
+    let coordinatorCalls = 0
+    const result = await runCoordinatedWebTask({
+      prompt: 'No recortes el contexto requerido',
+      platformId: 'chatgpt',
+      agents: [agents[0]!, workerA, workerB],
+      onEvent: event => events.push(event),
+      sendPrompt: async (_prompt, _platformId, agentId) => {
+        calls.push(agentId)
+        if (agentId === agents[0]!.agentId) {
+          coordinatorCalls++
+          return coordinatorCalls === 1
+            ? JSON.stringify({
+              tasks: [
+                { agentId: workerA.agentId, prompt: 'Produce un resultado extenso.' },
+                { agentId: workerB.agentId, prompt: 'Usa el resultado completo.', dependsOn: [workerA.agentId] },
+              ],
+            })
+            : 'Revisión final'
+        }
+        return 'x'.repeat(12_000)
+      },
+    })
+
+    expect(calls).not.toContain(workerB.agentId)
+    expect(result.workerResponses[1]).toMatchObject({ agentId: workerB.agentId, blocked: true })
+    expect(result.workerResponses[1]?.error).toContain('exceden el límite')
+    expect(events.some(event => event.type === 'worker-blocked' && event.agentId === workerB.agentId)).toBe(true)
+  })
+
+  test('rejects unknown, self-referential, repeated and circular task dependencies before dispatching workers', async () => {
+    const workerA = { ...agents[1]!, agentId: 'worker-a', role: 'worker-a', instanceId: 'instance-a' }
+    const workerB = { ...agents[1]!, agentId: 'worker-b', role: 'worker-b', instanceId: 'instance-b' }
+    const invalidPlans = [
+      {
+        tasks: [
+          { agentId: workerA.agentId, prompt: 'A', dependsOn: ['missing-worker'] },
+          { agentId: workerB.agentId, prompt: 'B' },
+        ],
+      },
+      {
+        tasks: [
+          { agentId: workerA.agentId, prompt: 'A', dependsOn: [workerA.agentId] },
+          { agentId: workerB.agentId, prompt: 'B' },
+        ],
+      },
+      {
+        tasks: [
+          { agentId: workerA.agentId, prompt: 'A', dependsOn: [workerB.agentId, workerB.agentId] },
+          { agentId: workerB.agentId, prompt: 'B' },
+        ],
+      },
+      {
+        tasks: [
+          { agentId: workerA.agentId, prompt: 'A', dependsOn: [workerB.agentId] },
+          { agentId: workerB.agentId, prompt: 'B', dependsOn: [workerA.agentId] },
+        ],
+      },
+    ]
+    const expectedErrors = ['no disponibles', 'no puede depender de sí misma', 'repite una dependencia', 'dependencia circular']
+    for (const [index, plan] of invalidPlans.entries()) {
+      const calls: string[] = []
+      await expect(runCoordinatedWebTask({
+        prompt: 'Valida las dependencias',
+        platformId: 'chatgpt',
+        agents: [agents[0]!, workerA, workerB],
+        sendPrompt: async (_prompt, _platformId, agentId) => {
+          calls.push(agentId)
+          return JSON.stringify(plan)
+        },
+      })).rejects.toThrow(expectedErrors[index]!)
+      expect(calls).toEqual([agents[0]!.agentId])
+    }
+  })
+
   test('sends a direct task when only one configured agent is available', async () => {
     const calls: string[] = []
     const result = await runCoordinatedWebTask({
@@ -290,6 +626,33 @@ describe('runCoordinatedWebTask', () => {
       directResponse: 'Worker responde directamente',
     })
     expect(calls).toEqual(['relay-worker-2:Revisa esto'])
+  })
+
+  test('routes to the Web coordinator directly when it has no workers yet', async () => {
+    const calls: string[] = []
+    const coordinator = agents[0]!
+    const result = await runCoordinatedWebTask({
+      prompt: 'Ayúdame a definir el proyecto antes de lanzar workers',
+      platformId: 'chatgpt',
+      agents: [coordinator],
+      coordinatorAgentId: coordinator.agentId,
+      orchestratorBrain: 'web',
+      sendPrompt: async (prompt, _platformId, agentId) => {
+        calls.push(`${agentId}:${prompt}`)
+        return 'Puedo ayudarte a planificar antes de delegar.'
+      },
+    })
+
+    expect(result).toMatchObject({
+      dispatchMode: 'direct',
+      directAgentId: coordinator.agentId,
+      directResponse: 'Puedo ayudarte a planificar antes de delegar.',
+    })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toContain(
+      `${coordinator.agentId}:Ayúdame a definir el proyecto antes de lanzar workers`,
+    )
+    expect(calls[0]).toContain('<openmcp_worker_launch_proposal>')
   })
 
   test('uses an API brain to coordinate one or more Relay workers without a coordinator Relay', async () => {
@@ -331,15 +694,203 @@ describe('runCoordinatedWebTask', () => {
     expect(finished).toMatchObject({ taskId: started?.taskId, status: 'complete' })
   })
 
-  test('requires a ready Relay worker for API-based coordination', async () => {
-    await expect(runCoordinatedWebTask({
-      prompt: 'Investiga el comportamiento',
+  test('converses directly with the API coordinator when no Relay workers are configured', async () => {
+    const events: WebRelayCoordinatorEvent[] = []
+    const result = await runCoordinatedWebTask({
+      prompt: 'Ayúdame a organizar una idea.',
       platformId: 'chatgpt',
       agents: [],
       orchestratorBrain: 'api',
-      generateCoordinatorResponse: async () => 'No debe ejecutarse',
-      sendPrompt: async () => 'No debe ejecutarse',
-    })).rejects.toThrow('al menos un worker Web Relay listo')
+      generateCoordinatorResponse: async prompt => {
+        expect(prompt).toContain('Ayúdame a organizar una idea.')
+        return 'Claro, empecemos por definir el objetivo.'
+      },
+      sendPrompt: async () => {
+        throw new Error('No se deben enviar tareas a workers inexistentes.')
+      },
+      onEvent: event => events.push(event),
+    })
+
+    expect(result).toMatchObject({
+      dispatchMode: 'direct',
+      coordinatorId: 'orchestrator-api',
+      directAgentId: 'orchestrator-api',
+      directResponse: 'Claro, empecemos por definir el objetivo.',
+      workerResponses: [],
+    })
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'direct-response',
+      agentId: 'orchestrator-api',
+    }))
+  })
+
+  test('publishes an API coordinator worker-launch proposal without dispatching a launch', async () => {
+    const events: WebRelayCoordinatorEvent[] = []
+    const result = await runCoordinatedWebTask({
+      prompt: 'Necesito nuevos workers.',
+      platformId: 'chatgpt',
+      agents: [],
+      orchestratorBrain: 'api',
+      generateCoordinatorResponse: async (_prompt, onLaunchProposal) => {
+        onLaunchProposal?.({ platformId: 'chatgpt', count: 2 })
+        return 'Preparé una propuesta; espera tu confirmación.'
+      },
+      sendPrompt: async () => {
+        throw new Error('No se deben enviar tareas a workers inexistentes.')
+      },
+      onEvent: event => events.push(event),
+    })
+
+    expect(result.directResponse).toContain('espera tu confirmación')
+    expect(events).toContainEqual({
+      type: 'launch-proposal',
+      agentId: 'orchestrator-api',
+      proposal: { platformId: 'chatgpt', count: 2 },
+    })
+  })
+
+  test('publishes a local coordinator launch proposal and strips its protocol from the user response', async () => {
+    const events: WebRelayCoordinatorEvent[] = []
+    const result = await runCoordinatedWebTask({
+      prompt: 'Ayúdame a organizar el proyecto.',
+      platformId: 'chatgpt',
+      agents: [],
+      orchestratorBrain: 'local',
+      localCoordinatorId: 'antigravity-local-1',
+      generateCoordinatorResponse: async prompt => {
+        expect(prompt).toContain('<openmcp_worker_launch_proposal>')
+        return '<openmcp_worker_launch_proposal>{"count":2}</openmcp_worker_launch_proposal>\nPuedo preparar dos workers.'
+      },
+      sendPrompt: async () => {
+        throw new Error('No se deben enviar tareas a workers inexistentes.')
+      },
+      onEvent: event => events.push(event),
+    })
+
+    expect(result.directResponse).toBe('Puedo preparar dos workers.')
+    expect(events).toContainEqual({
+      type: 'launch-proposal',
+      agentId: 'antigravity-local-1',
+      proposal: { platformId: 'chatgpt', count: 2 },
+    })
+  })
+
+  test('rejects an invalid proposal from a non-API coordinator without launching anything', async () => {
+    const events: WebRelayCoordinatorEvent[] = []
+    const result = await runCoordinatedWebTask({
+      prompt: 'Organiza la tarea.',
+      platformId: 'chatgpt',
+      agents: [],
+      orchestratorBrain: 'local',
+      generateCoordinatorResponse: async () =>
+        '<openmcp_worker_launch_proposal>{"count":21}</openmcp_worker_launch_proposal>',
+      sendPrompt: async () => {
+        throw new Error('No se deben enviar tareas a workers inexistentes.')
+      },
+      onEvent: event => events.push(event),
+    })
+
+    expect(result.directResponse).toContain('bloque era inválido')
+    expect(result.directResponse).toContain('no se inició nada')
+    expect(events.some(event => event.type === 'launch-proposal')).toBe(false)
+  })
+
+  test('publishes a dedicated Web coordinator launch proposal without starting workers', async () => {
+    const events: WebRelayCoordinatorEvent[] = []
+    const coordinator = agents[0]!
+    const result = await runCoordinatedWebTask({
+      prompt: 'Ayúdame a organizar el proyecto.',
+      platformId: 'chatgpt',
+      agents: [coordinator],
+      coordinatorAgentId: coordinator.agentId,
+      orchestratorBrain: 'web',
+      sendPrompt: async prompt => {
+        expect(prompt).toContain('<openmcp_worker_launch_proposal>')
+        return '<openmcp_worker_launch_proposal>{"count":1}</openmcp_worker_launch_proposal>\nPrimero organicemos el alcance.'
+      },
+      onEvent: event => events.push(event),
+    })
+
+    expect(result.directResponse).toBe('Primero organicemos el alcance.')
+    expect(events).toContainEqual({
+      type: 'launch-proposal',
+      agentId: coordinator.agentId,
+      proposal: { platformId: 'chatgpt', count: 1 },
+    })
+  })
+
+  test('converses directly with a verified local coordinator when no Relay workers are configured', async () => {
+    const prompts: string[] = []
+    const events: WebRelayCoordinatorEvent[] = []
+    const result = await runCoordinatedWebTask({
+      prompt: 'Ayúdame a ordenar este proyecto.',
+      platformId: 'chatgpt',
+      agents: [],
+      orchestratorBrain: 'local',
+      localCoordinatorId: 'antigravity-local-1',
+      generateCoordinatorResponse: async prompt => {
+        prompts.push(prompt)
+        return 'Empecemos por identificar el objetivo.'
+      },
+      sendPrompt: async () => {
+        throw new Error('No se deben enviar tareas a workers inexistentes.')
+      },
+      onEvent: event => events.push(event),
+    })
+
+    expect(result).toMatchObject({
+      dispatchMode: 'direct',
+      coordinatorId: 'antigravity-local-1',
+      directAgentId: 'antigravity-local-1',
+      directResponse: 'Empecemos por identificar el objetivo.',
+      workerResponses: [],
+    })
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]).toContain('Ayúdame a ordenar este proyecto.')
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'direct-response',
+      agentId: 'antigravity-local-1',
+    }))
+  })
+
+  test('uses a local coordinator to plan and review Relay worker tasks', async () => {
+    const worker = agents[1]!
+    const prompts: string[] = []
+    const results = await runCoordinatedWebTask({
+      prompt: 'Revisa el contrato del endpoint.',
+      platformId: 'chatgpt',
+      agents: [worker],
+      orchestratorBrain: 'local',
+      localCoordinatorId: 'antigravity-local-1',
+      generateCoordinatorResponse: async prompt => {
+        prompts.push(prompt)
+        return prompts.length === 1
+          ? JSON.stringify({
+            tasks: [{
+              agentId: worker.agentId,
+              prompt: 'Inspecciona el contrato del endpoint.',
+              objective: 'Revisar entradas y respuestas.',
+              expectedResult: 'Lista de hallazgos.',
+              constraints: ['No modificar archivos.'],
+              references: [],
+              dependsOn: [],
+            }],
+          })
+          : 'El resultado cubre entradas y respuestas.'
+      },
+      sendPrompt: async (_prompt, _platformId, agentId) => {
+        expect(agentId).toBe(worker.agentId)
+        return 'El endpoint valida los campos requeridos.'
+      },
+    })
+
+    expect(results).toMatchObject({
+      dispatchMode: 'coordinated',
+      coordinatorId: 'antigravity-local-1',
+      workerResponses: [{ agentId: worker.agentId, response: 'El endpoint valida los campos requeridos.' }],
+      reviewResponse: 'El resultado cubre entradas y respuestas.',
+    })
+    expect(prompts).toHaveLength(2)
   })
 
   test('routes to an explicitly selected worker instead of starting coordination', async () => {

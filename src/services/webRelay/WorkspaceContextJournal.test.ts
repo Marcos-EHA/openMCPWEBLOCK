@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   assessForReview,
+  getWorkspaceContextInstruction,
   getWorkspaceContextMCPTools,
   setSentinelConversationReviewer,
   WorkspaceContextJournal,
@@ -26,6 +27,17 @@ afterEach(() => {
 })
 
 describe('WorkspaceContextJournal', () => {
+  test('limits worker history access to an explicitly identified task trace', () => {
+    const config = getCurrentProjectConfig()
+    saveCurrentProjectConfig(() => ({ ...config, webRelaySaveCleanContext: true }))
+
+    const instruction = getWorkspaceContextInstruction()
+    expect(instruction).toContain('workspace_task_trace con un taskId exacto')
+    expect(instruction).toContain('Nunca recorras conversaciones o el historial completo')
+    expect(instruction).not.toContain('workspace_context_read')
+    expect(instruction).not.toContain('workspace_context_search')
+  })
+
   test('keeps complete ordered events and supports paging and search', async () => {
     const journal = createJournal(() => true)
     journal.record({ type: 'user-message', source: 'workspace', text: 'Investigate relay' })
@@ -69,6 +81,55 @@ describe('WorkspaceContextJournal', () => {
       'task-finished',
     ])
     await expect(journal.readTaskTrace(' ')).rejects.toThrow('taskId is required')
+  })
+
+  test('lists only the newest persisted orchestrator traces and keeps each task isolated', async () => {
+    const journal = createJournal(() => true)
+    journal.record({
+      type: 'task-started', source: 'workspace', role: 'orchestrator',
+      taskId: 'task-old', agentId: 'orchestrator-api', orchestratorBrain: 'api', text: 'old request',
+    })
+    journal.record({ type: 'agent-task', source: 'workspace', taskId: 'task-old', agentId: 'orchestrator-api', text: 'old plan prompt' })
+    journal.record({ type: 'task-started', source: 'workspace', role: 'direct', taskId: 'direct-task', agentId: 'relay-a' })
+    journal.record({
+      type: 'task-started', source: 'workspace', role: 'orchestrator',
+      taskId: 'task-new', agentId: 'relay-coordinator', orchestratorBrain: 'web', text: 'new request',
+    })
+    journal.record({
+      type: 'agent-task', source: 'web-relay', taskId: 'task-new', agentId: 'relay-blocked',
+      dependencyIds: ['relay-worker'], text: 'Task waits for its prerequisite.',
+    })
+    journal.record({ type: 'agent-message', source: 'web-relay', taskId: 'task-new', agentId: 'relay-worker', text: 'new response' })
+    journal.record({
+      type: 'agent-blocked', source: 'web-relay', taskId: 'task-new', agentId: 'relay-blocked',
+      dependencyIds: ['relay-worker'], success: false, text: 'Prerequisite failed.',
+    })
+    journal.record({
+      type: 'agent-uncertain', source: 'web-relay', taskId: 'task-new', agentId: 'relay-worker',
+      success: false, text: 'Delivery is unconfirmed.',
+    })
+    journal.record({
+      type: 'task-finished', source: 'workspace', taskId: 'task-new',
+      success: false, taskStatus: 'partial', text: 'review failed',
+    })
+
+    const traces = await journal.readRecentOrchestratorTraces(1)
+    expect(traces).toHaveLength(1)
+    expect(traces[0]?.map(event => event.taskId)).toEqual([
+      'task-new', 'task-new', 'task-new', 'task-new', 'task-new', 'task-new',
+    ])
+    expect(traces[0]?.[0]).toMatchObject({
+      role: 'orchestrator',
+      orchestratorBrain: 'web',
+      text: 'new request',
+    })
+    expect(traces[0]?.[3]).toMatchObject({
+      type: 'agent-blocked',
+      dependencyIds: ['relay-worker'],
+    })
+    expect(traces[0]?.[4]).toMatchObject({ type: 'agent-uncertain', agentId: 'relay-worker' })
+    expect(traces[0]?.[5]).toMatchObject({ type: 'task-finished', taskStatus: 'partial' })
+    await expect(journal.readRecentOrchestratorTraces(21)).rejects.toThrow('between 1 and 20')
   })
 
   test('exposes a paginated task trace through the Workspace MCP tool', async () => {

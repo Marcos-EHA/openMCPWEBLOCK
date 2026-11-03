@@ -23,6 +23,7 @@ import { getShellCompletions, type ShellCompletionType } from '../utils/bash/she
 import { formatLogMetadata } from '../utils/format.js';
 import { getSessionIdFromLog, searchSessionsByCustomTitle } from '../utils/sessionStorage.js';
 import { applyCommandSuggestion, findMidInputSlashCommand, generateCommandSuggestions, getBestCommandMatch, isCommandInput, isMcpCommandInput } from '../utils/suggestions/commandSuggestions.js';
+import { listMasterSessionSources } from '../services/webRelay/session/MasterSessionRegistry.js';
 import { getDirectoryCompletions, getPathCompletions, isPathLikeToken } from '../utils/suggestions/directoryCompletion.js';
 import { getShellHistoryCompletion } from '../utils/suggestions/shellHistoryCompletion.js';
 import { getSlackChannelSuggestions, hasSlackMcpServer } from '../utils/suggestions/slackChannelSuggestions.js';
@@ -662,7 +663,11 @@ export function useTypeahead({
     // argument-command handling below (which treats everything after "/mcp"
     // as arguments and clears the suggestion list).
     if (mode === 'prompt' && isMcpCommandInput(value) && effectiveCursorOffset > 0) {
-      const commandItems = generateCommandSuggestions(value, commands);
+      const needsMasterSessionSources = /^\/mcp\s+master-session\s+remove(?:\s|$)/i.test(value);
+      const masterSessionSources = needsMasterSessionSources
+        ? listMasterSessionSources()
+        : undefined;
+      const commandItems = generateCommandSuggestions(value, commands, masterSessionSources);
       setSuggestionsState(() => ({
         commandArgumentHint: undefined,
         suggestions: commandItems,

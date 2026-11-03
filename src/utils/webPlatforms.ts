@@ -41,7 +41,7 @@ export const WEB_PLATFORMS: WebPlatform[] = [
   {
     id: 'kimi',
     name: 'Kimi',
-    url: 'https://www.kimi.com/',
+    url: 'https://www.kimi.ai/',
     description: 'Kimi chat; sign in and choose an available model in the clean Relay profile'
   },
   {

@@ -210,6 +210,7 @@ Notes:
 - `doctor:runtime` fails fast if `CLAUDE_CODE_USE_OPENAI=1` with a placeholder key or a missing key for non-local providers.
 - Local providers such as `http://localhost:11434/v1`, `http://10.0.0.1:11434/v1`, and `http://127.0.0.1:1337/v1` can run without `OPENAI_API_KEY`.
 - Codex profiles validate `CODEX_API_KEY` or the Codex CLI auth file and probe `POST /responses` instead of `GET /models`.
+- In this source snapshot, `bun run typecheck` still reports errors from source files and SDK type modules that are intentionally absent or stubbed; `scripts/build.ts` replaces several of those modules for the packaged build. Treat the full typecheck as currently incomplete, not as evidence that the packaged build fails. Do not silence these diagnostics with blanket `any` declarations; restore the corresponding source/types before making this a clean project-wide gate.
 
 ## Provider Launch Profiles
 

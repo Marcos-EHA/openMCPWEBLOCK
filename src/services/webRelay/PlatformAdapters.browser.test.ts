@@ -21,10 +21,14 @@ beforeAll(async () => {
   const entry = join(temporary, 'entry.ts')
   const source = fileURLToPath(new URL('./PlatformAdapters.ts', import.meta.url))
   const chatxSelectors = fileURLToPath(new URL('../../../chrome-extension/source/pages/content/src/plugins/adapters/chatx.adapter.selectors.ts', import.meta.url))
+  const arenaSelectors = fileURLToPath(new URL('../../../chrome-extension/source/pages/content/src/plugins/adapters/arena.adapter.selectors.ts', import.meta.url))
   writeFileSync(entry, `import { getAdapter } from ${JSON.stringify(source)};
 import { findChatXInsertionPoint } from ${JSON.stringify(chatxSelectors)};
+import { findArenaInsertionPoint, isSupportedArenaPath } from ${JSON.stringify(arenaSelectors)};
 window.__adapters = { chatgpt: getAdapter('chatgpt'), chatx: getAdapter('chatx') };
-window.__findChatXInsertionPoint = findChatXInsertionPoint;`)
+window.__findChatXInsertionPoint = findChatXInsertionPoint;
+window.__findArenaInsertionPoint = findArenaInsertionPoint;
+window.__isSupportedArenaPath = isSupportedArenaPath;`)
   const built = await Bun.build({ entrypoints: [entry], target: 'browser', format: 'iife' })
   if (!built.success) throw new Error(built.logs.map(log => log.message).join('\n'))
   browser = await puppeteer.launch({
@@ -100,6 +104,33 @@ describe('ChatGPT response DOM compatibility', () => {
       .toEqual({ count: 2, text: 'Latest answer' })
   })
 
+  test('does not reuse an older reply when the latest assistant node is empty', async () => {
+    expect(await inspect(
+      '<div data-message-author-role="assistant">Previous answer</div>' +
+      '<div data-local-conversation-final-assistant></div>',
+    )).toEqual({ count: 2, text: null })
+  })
+
+  test('reads an updated response when ChatGPT reuses the same assistant node', async () => {
+    const result = await page.evaluate(() => {
+      document.body.innerHTML = '<div data-local-conversation-final-assistant>Previous answer</div>'
+      const adapter = (window as any).__adapters.chatgpt
+      const beforeCount = document.querySelectorAll(adapter.assistantMessageSelector).length
+      const beforeText = Function(`return (${adapter.extractResponse})`)()
+      document.querySelector('[data-local-conversation-final-assistant]')!.textContent = 'New answer'
+      const afterCount = document.querySelectorAll(adapter.assistantMessageSelector).length
+      const afterText = Function(`return (${adapter.extractResponse})`)()
+      return { beforeCount, afterCount, beforeText, afterText }
+    })
+
+    expect(result).toEqual({
+      beforeCount: 1,
+      afterCount: 1,
+      beforeText: 'Previous answer',
+      afterText: 'New answer',
+    })
+  })
+
   test('returns no assistant response when only user content exists', async () => {
     expect(await inspect('<div data-message-author-role="user"><pre>Quoted tool call</pre></div>'))
       .toEqual({ count: 0, text: null })
@@ -125,6 +156,56 @@ describe('ChatX Web Relay DOM compatibility', () => {
       value: 'ChatX "relay" prompt',
       sent: true,
       submitted: true,
+    })
+  })
+
+  describe('Arena Direct Chat DOM compatibility', () => {
+    test('finds the composer by its stable field name and inserts after file actions', async () => {
+      const result = await page.evaluate(() => {
+        document.body.innerHTML = '<form><textarea name="message" placeholder="Ask anything..."></textarea>' +
+          '<div id="actions"><button id="attach" aria-label="Upload image">+</button>' +
+          '<button id="send" aria-label="Send prompt">Send</button></div></form>'
+        const point = (window as any).__findArenaInsertionPoint()
+        return {
+          container: point?.container.id ?? null,
+          before: point?.insertBefore?.id ?? null,
+        }
+      })
+
+      expect(result).toEqual({ container: 'actions', before: 'send' })
+    })
+
+    test('anchors the compact control before a submit button when no file button exists', async () => {
+      const result = await page.evaluate(() => {
+        document.body.innerHTML = '<form><textarea name="message" placeholder="Message"></textarea>' +
+          '<div id="actions"><button id="submit" type="submit" aria-label="Enviar">Send</button></div></form>'
+        const point = (window as any).__findArenaInsertionPoint()
+        return {
+          container: point?.container.id ?? null,
+          before: point?.insertBefore?.id ?? null,
+        }
+      })
+
+      expect(result).toEqual({ container: 'actions', before: 'submit' })
+    })
+
+    test('supports saved conversations but excludes Arena Battle routes', async () => {
+      const result = await page.evaluate(() => {
+        const isSupported = (window as any).__isSupportedArenaPath
+        return [
+          '/text/direct',
+          '/c/conversation-id',
+          '/battle',
+          '/side-by-side',
+        ].map(pathname => ({ pathname, supported: isSupported(pathname) }))
+      })
+
+      expect(result).toEqual([
+        { pathname: '/text/direct', supported: true },
+        { pathname: '/c/conversation-id', supported: true },
+        { pathname: '/battle', supported: false },
+        { pathname: '/side-by-side', supported: false },
+      ])
     })
   })
 

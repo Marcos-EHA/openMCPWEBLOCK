@@ -3,13 +3,24 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { LaunchRequest } from './WebUIServer.js'
 
-export type LaunchOperationStatus = 'running' | 'succeeded' | 'failed' | 'unknown'
+export type LaunchOperationStatus = 'running' | 'succeeded' | 'failed' | 'unknown' | 'reconciled'
+export class UnknownLaunchOutcomeError extends Error {
+  readonly outcome = 'unknown'
+}
+
+export function isUnknownLaunchOutcomeError(error: unknown): error is UnknownLaunchOutcomeError {
+  return error instanceof UnknownLaunchOutcomeError
+}
 export interface LaunchOperation {
   id: string
   status: LaunchOperationStatus
   createdAt: number
   target: NonNullable<LaunchRequest['target']>
   platformId: string
+  purpose?: LaunchRequest['purpose']
+  orchestratorBrain?: LaunchRequest['orchestratorBrain']
+  launchCoordinator?: LaunchRequest['launchCoordinator']
+  masterSessionSourceIds?: string[]
   finishedAt?: number
   error?: string
   persistenceError?: string
@@ -18,6 +29,21 @@ interface StoredLaunchOperation extends LaunchOperation { request: LaunchRequest
 const VALID_ID = /^[a-zA-Z0-9_-]{16,80}$/
 const MAX_OPERATIONS = 2000
 
+function isLegacyUnconfirmedStartupFailure(operation: StoredLaunchOperation): boolean {
+  return operation.status === 'failed' &&
+    operation.error?.includes('WebPromptDeliveryUnconfirmedError:') === true &&
+    operation.error.includes('Delivery is unconfirmed')
+}
+
+function describeUnconfirmedStartup(operation: StoredLaunchOperation): string {
+  const originalDetail = operation.error?.match(/WebPromptDeliveryUnconfirmedError:\s*(.+?)(?:\r?\n|$)/)?.[1]
+  return [
+    'ACK de inicio no confirmado; este lanzamiento antiguo se había clasificado incorrectamente como fallo de preparación de SuperAssistant.',
+    originalDetail,
+    'Inspecciona las instancias relacionadas antes de reintentar.',
+  ].filter(Boolean).join(' ')
+}
+
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']'
   if (value && typeof value === 'object') {
@@ -25,6 +51,22 @@ function canonical(value: unknown): string {
       .map(([key, item]) => JSON.stringify(key) + ':' + canonical(item)).join(',') + '}'
   }
   return JSON.stringify(value) ?? 'null'
+}
+
+function sameLaunchScope(
+  left: Pick<LaunchRequest, 'target' | 'platformId' | 'masterSessionSourceIds'>,
+  right: Pick<LaunchRequest, 'target' | 'platformId' | 'masterSessionSourceIds'>,
+): boolean {
+  const leftTarget = left.target ?? 'relay'
+  const rightTarget = right.target ?? 'relay'
+  if (leftTarget !== rightTarget) return false
+  if (leftTarget === 'master') {
+    const leftSources = left.masterSessionSourceIds
+    const rightSources = right.masterSessionSourceIds
+    if (!leftSources || !rightSources) return true
+    return leftSources.some(sourceId => rightSources.includes(sourceId))
+  }
+  return left.platformId === right.platformId
 }
 
 /** Owns launch request identity independently of any HTTP connection. */
@@ -39,12 +81,16 @@ export class LaunchOperations {
       if (!value || !VALID_ID.test(value.id) || file !== value.id + '.json' ||
         !value.request || typeof value.request.platformId !== 'string' ||
         !Number.isFinite(value.createdAt) ||
-        !['running', 'succeeded', 'failed', 'unknown'].includes(value.status)) {
+        !['running', 'succeeded', 'failed', 'unknown', 'reconciled'].includes(value.status)) {
         throw new Error('Invalid saved launch operation: ' + file)
       }
       if (value.status === 'running') {
         value.status = 'unknown'
         value.error = 'Workspace restarted before the launch outcome was confirmed. Inspect existing instances before launching again.'
+        this.persist(value)
+      } else if (isLegacyUnconfirmedStartupFailure(value)) {
+        value.status = 'unknown'
+        value.error = describeUnconfirmedStartup(value)
         this.persist(value)
       }
       this.operations.set(value.id, value)
@@ -71,12 +117,41 @@ export class LaunchOperations {
       ...publicOperation,
       target: operation.request.target ?? 'relay',
       platformId: operation.request.platformId,
+      purpose: operation.request.purpose,
+      orchestratorBrain: operation.request.orchestratorBrain,
+      launchCoordinator: operation.request.launchCoordinator,
+      ...(operation.request.target === 'master' && operation.request.masterSessionSourceIds
+        ? { masterSessionSourceIds: [...operation.request.masterSessionSourceIds] }
+        : {}),
     }
   }
 
   list(): LaunchOperation[] {
     return [...this.operations.values()].sort((a, b) => b.createdAt - a.createdAt)
       .map(operation => this.get(operation.id)!)
+  }
+
+  reconcileUnknown(id: string): LaunchOperation {
+    const operation = this.operations.get(id)
+    if (!operation) throw new Error('Launch operation not found.')
+    if (operation.status !== 'unknown') {
+      throw new Error('Only an unknown launch outcome can be reconciled.')
+    }
+    const previousStatus = operation.status
+    const previousError = operation.error
+    const previousFinishedAt = operation.finishedAt
+    operation.status = 'reconciled'
+    operation.error = 'El bloqueo fue liberado tras revisar este resultado; no confirma si el prompt anterior se procesó.'
+    operation.finishedAt = Date.now()
+    try {
+      this.persist(operation)
+    } catch (error) {
+      operation.status = previousStatus
+      operation.error = previousError
+      operation.finishedAt = previousFinishedAt
+      throw error
+    }
+    return this.get(id)!
   }
 
   start(id: string, request: LaunchRequest, run: (request: LaunchRequest) => Promise<void>): LaunchOperation {
@@ -88,7 +163,10 @@ export class LaunchOperations {
       }
       return this.get(id)!
     }
-    if ([...this.operations.values()].some(item => item.status === 'running' || item.status === 'unknown')) {
+    if ([...this.operations.values()].some(item =>
+      (item.status === 'running' || item.status === 'unknown') &&
+      sameLaunchScope(item.request, request),
+    )) {
       throw new Error('A launch is running or has an unconfirmed outcome. Inspect that operation before starting another.')
     }
     if (this.operations.size >= MAX_OPERATIONS) {
@@ -110,7 +188,7 @@ export class LaunchOperations {
         await run(structuredClone(operation.request))
         operation.status = 'succeeded'
       } catch (error) {
-        operation.status = 'failed'
+        operation.status = isUnknownLaunchOutcomeError(error) ? 'unknown' : 'failed'
         operation.error = error instanceof Error ? error.message : String(error)
       }
       operation.finishedAt = Date.now()

@@ -7,7 +7,7 @@ export interface MasterSessionSource {
   name: string
   profileDir: string
   debugPort: number
-  platformId: 'chatgpt' | 'claude' | 'zai' | 'chatx'
+  platformId: 'chatgpt' | 'claude' | 'zai' | 'chatx' | 'kimi' | 'arena'
 }
 
 interface MasterSessionRegistry {
@@ -54,7 +54,8 @@ function validateRegistry(value: unknown): MasterSessionRegistry {
       typeof source.name !== 'string' ||
       typeof source.profileDir !== 'string' ||
       typeof source.debugPort !== 'number' ||
-      (platformId !== 'chatgpt' && platformId !== 'claude' && platformId !== 'zai' && platformId !== 'chatx') ||
+      (platformId !== 'chatgpt' && platformId !== 'claude' && platformId !== 'zai' &&
+        platformId !== 'chatx' && platformId !== 'kimi' && platformId !== 'arena') ||
       !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(source.id) ||
       !source.name.trim() ||
       path.isAbsolute(source.profileDir) ||
@@ -108,6 +109,14 @@ export function getMasterSessionSource(sourceId: string): MasterSessionSource {
   return source
 }
 
+export function findMasterSessionSourceByName(name: string): MasterSessionSource | undefined {
+  const normalizedName = name.trim().replace(/\s+/g, ' ').toLocaleLowerCase()
+  if (!normalizedName) return undefined
+  return listMasterSessionSources().find(
+    source => source.name.toLocaleLowerCase() === normalizedName,
+  )
+}
+
 export function createMasterSessionSource(
   name: string,
   platformId: MasterSessionSource['platformId'] = 'chatgpt',
@@ -115,10 +124,15 @@ export function createMasterSessionSource(
   const normalizedName = name.trim().replace(/\s+/g, ' ')
   if (!normalizedName) throw new Error('Enter a name for the Master Session source.')
 
-  const sources = listMasterSessionSources()
-  if (sources.some(source => source.name.toLocaleLowerCase() === normalizedName.toLocaleLowerCase())) {
-    throw new Error(`A Master Session source named "${normalizedName}" already exists.`)
+  const existingSource = findMasterSessionSourceByName(normalizedName)
+  if (existingSource) {
+    throw new Error(
+      `A Master Session source named "${normalizedName}" already exists as ` +
+      `"${existingSource.name}" (${existingSource.id}). Reuse it with ` +
+      `/mcp master-session open ${existingSource.id} instead of adding it again.`,
+    )
   }
+  const sources = listMasterSessionSources()
 
   const baseId = normalizedName
     .normalize('NFKD')
@@ -141,6 +155,38 @@ export function createMasterSessionSource(
   const dataDir = getDataDir()
   fs.mkdirSync(path.join(dataDir, profileDir, 'Default'), { recursive: true })
   saveRegistry({ version: 1, sources: [...sources, source] })
+  return source
+}
+
+export function getOrCreateMasterSessionSource(
+  name: string,
+  platformId: MasterSessionSource['platformId'],
+): { source: MasterSessionSource; created: boolean } {
+  const existingSource = findMasterSessionSourceByName(name)
+  if (existingSource) {
+    if (existingSource.platformId !== platformId) {
+      throw new Error(
+        `A Master Session source named "${existingSource.name}" already exists as ` +
+        `${existingSource.platformId} (${existingSource.id}); it cannot be reused for ${platformId}.`,
+      )
+    }
+    return { source: existingSource, created: false }
+  }
+  return { source: createMasterSessionSource(name, platformId), created: true }
+}
+
+export function removeMasterSessionSource(sourceId: string): MasterSessionSource {
+  if (sourceId === DEFAULT_SOURCE.id) {
+    throw new Error(`The default Master Session "${sourceId}" cannot be removed.`)
+  }
+
+  const sources = listMasterSessionSources()
+  const source = sources.find(candidate => candidate.id === sourceId)
+  if (!source) {
+    throw new Error(`Unknown Master Session source "${sourceId}".`)
+  }
+
+  saveRegistry({ version: 1, sources: sources.filter(candidate => candidate.id !== sourceId) })
   return source
 }
 

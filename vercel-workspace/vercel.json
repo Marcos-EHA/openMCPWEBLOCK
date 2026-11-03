@@ -1,0 +1,7 @@
+{
+  "version": 2,
+  "rewrites": [
+    { "source": "/api/workspace", "destination": "/api/workspace.js" },
+    { "source": "/workspace", "destination": "/index.html" }
+  ]
+}

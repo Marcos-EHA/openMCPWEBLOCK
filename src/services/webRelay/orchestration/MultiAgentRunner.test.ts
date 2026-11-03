@@ -404,7 +404,7 @@ describe('1. Successful start', () => {
     expect(result.status).toBe('ready')
     expect(result.sessionMode).toBe('clean')
     expect(mockNavigations.some(navigation =>
-      navigation.url === 'https://www.kimi.com/' &&
+      navigation.url === 'https://www.kimi.ai/' &&
       Number.isInteger(navigation.debugPort),
     )).toBe(true)
     expect(mockStampControl.identity).toMatchObject({

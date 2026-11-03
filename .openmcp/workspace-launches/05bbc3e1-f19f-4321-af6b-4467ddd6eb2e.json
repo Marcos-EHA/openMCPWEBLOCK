@@ -1,0 +1,1 @@
+{"id":"05bbc3e1-f19f-4321-af6b-4467ddd6eb2e","status":"succeeded","createdAt":1792456949004,"target":"master","platformId":"master","request":{"type":"launch","target":"master","platformId":"master","masterSessionSourceIds":["locoverdesito","reposito"],"registerAsWorkspaceWorker":true},"finishedAt":1792456985357}

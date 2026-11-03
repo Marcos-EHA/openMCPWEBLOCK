@@ -5,6 +5,7 @@ import path from 'path'
 import {
   compareChromeProfileCookieDatabaseSnapshot,
   describeChromeProfileCookieDatabaseReadIssue,
+  getChromeProfileProcessIds,
   getBlockingChromeProfileProcessIds,
   inspectChromeProfileCopy,
   parseChromeProfileSources,
@@ -112,6 +113,16 @@ describe('getBlockingChromeProfileProcessIds', () => {
       { processId: 24372, commandLine: 'chrome.exe --no-startup-window' },
       { processId: 29088, commandLine: 'chrome.exe --user-data-dir="C:\\openmcp\\master"' },
     ], 'C:\\Users\\user\\AppData\\Local\\Google\\Chrome\\User Data')).toEqual([24372])
+  })
+
+  describe('getChromeProfileProcessIds', () => {
+    test('matches only Chrome processes explicitly using the managed profile directory', () => {
+      expect(getChromeProfileProcessIds([
+        { processId: 10, commandLine: 'chrome.exe --no-startup-window' },
+        { processId: 11, commandLine: 'chrome.exe --user-data-dir="C:\\openmcp\\profile-master"' },
+        { processId: 12, commandLine: 'chrome.exe --user-data-dir="C:\\other\\profile"' },
+      ], 'C:\\openmcp\\profile-master')).toEqual([11])
+    })
   })
 
   test('reports only Chrome processes using the profile being copied', () => {

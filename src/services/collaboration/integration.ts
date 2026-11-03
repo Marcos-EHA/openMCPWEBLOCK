@@ -6,9 +6,11 @@
  */
 
 import { SentinelCurator, getSentinelCurator } from './SentinelCurator.js'
-import { CuratorEvent, makeFriendlyName } from './types.js'
+import { CuratorEvent, makeFriendlyName, type SurfaceConfig } from './types.js'
 import type { OrchestratorEvent } from '../webRelay/orchestration/types.js'
-import type { WebRelayTaskActivity, WebRelayAgentActivity } from '../webRelay/WebRelayActivityStore.js'
+import type { WebRelayTaskActivity } from '../webRelay/WebRelayActivityStore.js'
+
+let activeIntegration: CollaborationIntegration | undefined
 
 // ─── Traducción de eventos del RelayBus ──────────────────────────────────────
 
@@ -67,20 +69,6 @@ function relayBusEventToCurator(event: OrchestratorEvent): CuratorEvent | null {
         kind: 'no-dispatch',
         description: p.reason,
       }
-    }
-
-    case 'execution:update': {
-      const p = event.payload as { agentId: string; executionId: string; status: string }
-      if (p.status === 'success') {
-        return {
-          type: 'worker-responded',
-          taskId: '', // Se llenará desde ActivityStore
-          agentId: p.agentId,
-          agentName: makeFriendlyName(p.agentId),
-          response: 'Ejecución completada exitosamente',
-        }
-      }
-      return null
     }
 
     case 'sentinel:heartbeat':
@@ -148,7 +136,11 @@ function activityToCurator(task: WebRelayTaskActivity): CuratorEvent[] {
     events.push({
       type: 'task-finished',
       taskId: task.taskId,
-      result: task.status === 'complete' ? 'Completado exitosamente' : task.error,
+      result: task.status === 'complete'
+        ? 'Completado exitosamente'
+        : task.status === 'partial'
+          ? `Resultado parcial${task.error ? ` · ${task.error}` : ''}`
+          : `Fallido${task.error ? ` · ${task.error}` : ''}`,
     })
   }
 
@@ -184,11 +176,13 @@ export function initializeCollaboration(options: {
     subscribe: (fn: () => void) => () => void
     getSnapshot: () => WebRelayTaskActivity[]
   }
-  curatorConfig?: Parameters<SentinelCurator['updateConfig']>[0]
+  curatorConfig?: Partial<SurfaceConfig>
 }): CollaborationIntegration {
-  
+  if (activeIntegration) return activeIntegration
+
   const curator = getSentinelCurator(options.curatorConfig)
   const unsubscribers: Array<() => void> = []
+  const seenActivityEvents = new Set<string>()
 
   // Conectar RelayBus
   if (options.relayBus) {
@@ -208,6 +202,13 @@ export function initializeCollaboration(options: {
       for (const task of snapshot) {
         const events = activityToCurator(task)
         for (const ev of events) {
+          const eventKey = `${task.taskId}\u0000${JSON.stringify(ev)}`
+          if (seenActivityEvents.has(eventKey)) continue
+          seenActivityEvents.add(eventKey)
+          if (seenActivityEvents.size > 1000) {
+            const oldest = seenActivityEvents.values().next().value
+            if (oldest !== undefined) seenActivityEvents.delete(oldest)
+          }
           curator.ingest(ev)
         }
       }
@@ -215,44 +216,12 @@ export function initializeCollaboration(options: {
     unsubscribers.push(unsub)
   }
 
-  // Conectar CollaborationStore (overwrite space) → SentinelCurator (lienzo TUI)
-  import('./CollaborationStore.js').then(({ collaborationStore }) => {
-    const unsub = collaborationStore.subscribe((entries) => {
-      const latest = entries[entries.length - 1]
-      if (!latest) return
-
-      if (latest.type === 'finding') {
-        curator.ingest({
-          type: 'task-progress',
-          taskId: `collab-${latest.workerId}`,
-          completed: entries.filter(e => e.type === 'finding').length,
-          total: 0,
-          currentActivity: `[${latest.workerPlatform}] ${latest.topic}: ${latest.finding}`,
-        })
-      } else if (latest.type === 'issue') {
-        curator.ingest({
-          type: 'anomaly-detected',
-          agentId: latest.workerId,
-          agentName: latest.workerPlatform,
-          kind: latest.severity === 'alta' ? 'no-dispatch' : 'timeout',
-          description: latest.description,
-        })
-      } else if (latest.type === 'request' && latest.status === 'pending') {
-        curator.ingest({
-          type: 'task-progress',
-          taskId: `collab-${latest.workerId}`,
-          completed: entries.filter(e => e.type === 'request').length,
-          total: 0,
-          currentActivity: `[${latest.workerPlatform}] Solicita: ${latest.need}`,
-        })
-      }
-    })
-    unsubscribers.push(unsub)
-  }).catch(() => {})
-
-  return {
+  let connected = true
+  const integration: CollaborationIntegration = {
     curator,
     disconnect: () => {
+      if (!connected) return
+      connected = false
       for (const unsub of unsubscribers) {
         try {
           unsub()
@@ -260,8 +229,11 @@ export function initializeCollaboration(options: {
           // Ignorar errores de desconexión
         }
       }
+      if (activeIntegration === integration) activeIntegration = undefined
     },
   }
+  activeIntegration = integration
+  return integration
 }
 
 // ─── Export público ───────────────────────────────────────────────────────────

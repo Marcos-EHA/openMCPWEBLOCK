@@ -36,6 +36,13 @@ import { MCP_PORT } from './mcpPort.js'
 import { sharedActivityJournal } from '../observability/SharedActivityJournal.js'
 import { initializeSharedActivitySources } from '../observability/SharedActivitySources.js'
 import { workspaceContextJournal, getWorkspaceContextMCPTools } from '../webRelay/WorkspaceContextJournal.js'
+import {
+  getWorkspaceMCPAccessStore,
+  type WorkspaceMCPAccessStore,
+  type WorkspaceMCPCapability,
+} from '../collaboration/WorkspaceMCPAccessStore.js'
+import { workspaceParticipants } from '../collaboration/WorkspaceParticipants.js'
+import { workspaceMCPInputSchema } from './workspaceMCPInputSchema.js'
 
 const EXECUTION_DIAGNOSTICS_ENABLED = true
 const EXECUTION_DIAGNOSTIC_COLLECTOR = 'http://127.0.0.1:3011/v1/execution-diagnostic'
@@ -74,6 +81,11 @@ function recordToolDispatchDiagnostic(
 export interface MCPSSEServerOptions {
   port?: number
   hostname?: string
+  allowedToolNames?: readonly string[]
+  allowLoopbackOriginsOnly?: boolean
+  allowTrustedChromeExtensionOrigins?: boolean
+  workspaceAccessRequired?: boolean
+  workspaceAccessStore?: WorkspaceMCPAccessStore
 }
 
 export interface ToolDefinition {
@@ -83,6 +95,21 @@ export interface ToolDefinition {
   execute: (args: Record<string, unknown>) => Promise<
     string | Pick<CallToolResult, 'content' | 'isError'>
   >
+}
+
+function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+function getChromeExtensionId(origin: string): string | null {
+  const match = /^chrome-extension:\/\/([a-p]{32})$/u.exec(origin)
+  return match?.[1] ?? null
 }
 
 interface RelayMessage {
@@ -102,6 +129,12 @@ export class MCPSSEServer {
   private streamableTransports: Map<string, StreamableHTTPServerTransport> = new Map()
   private lastStreamableSessionId: string | null = null
   private tools: ToolDefinition[] = []
+  private allowedToolNames: ReadonlySet<string> | undefined
+  private allowLoopbackOriginsOnly: boolean
+  private allowTrustedChromeExtensionOrigins: boolean
+  private trustedChromeExtensionIds = new Set<string>()
+  private workspaceAccessRequired: boolean
+  private workspaceAccessStore?: WorkspaceMCPAccessStore
   private isRunning = false
 
   // Relay channel for TUI ↔ browser communication
@@ -112,6 +145,18 @@ export class MCPSSEServer {
   constructor(options?: MCPSSEServerOptions) {
     this.port = options?.port ?? MCP_PORT
     this.hostname = options?.hostname ?? '127.0.0.1'
+    this.allowedToolNames = options?.allowedToolNames
+      ? new Set(options.allowedToolNames)
+      : undefined
+    this.allowLoopbackOriginsOnly = options?.allowLoopbackOriginsOnly === true
+    this.allowTrustedChromeExtensionOrigins = options?.allowTrustedChromeExtensionOrigins === true
+    this.workspaceAccessRequired = options?.workspaceAccessRequired === true
+    this.workspaceAccessStore = options?.workspaceAccessStore
+    if (this.workspaceAccessRequired &&
+      (!this.allowLoopbackOriginsOnly ||
+        !['localhost', '127.0.0.1', '::1', '[::1]'].includes(this.hostname))) {
+      throw new Error('Workspace MCP access control requires a loopback-only host and origin policy.')
+    }
     // Pre-register openweblock core tools so server is immediately operational
     this.registerTools([
       ...getOpenWeblockCoreTools() as unknown as ToolDefinition[],
@@ -177,6 +222,135 @@ export class MCPSSEServer {
     this.tools = Array.from(existing.values())
   }
 
+  private getAvailableTools(): ToolDefinition[] {
+    const allowedToolNames = this.allowedToolNames
+    const tools = allowedToolNames
+      ? this.tools.filter(tool => allowedToolNames.has(tool.name))
+      : this.tools
+    if (!this.workspaceAccessRequired) return tools
+    return tools.map(tool => tool.name.startsWith('workspace_')
+      ? { ...tool, inputSchema: workspaceMCPInputSchema(tool.name, tool.inputSchema) }
+      : tool)
+  }
+
+  private getWorkspaceAccessStore(): WorkspaceMCPAccessStore {
+    return this.workspaceAccessStore ?? getWorkspaceMCPAccessStore()
+  }
+
+  private revokeIssuedAccess(participantId: string): string | undefined {
+    try {
+      this.getWorkspaceAccessStore().revoke(participantId)
+      return undefined
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error)
+    }
+  }
+
+  private workspaceCapability(toolName: string): WorkspaceMCPCapability | undefined {
+    if (toolName === 'workspace_safe_status') return 'workspace.safe_read'
+    if (toolName === 'workspace_get_overview' || toolName === 'workspace_inspect_participant' ||
+      toolName.startsWith('workspace_canvas_read_') ||
+      toolName === 'workspace_canvas_get_register' || toolName === 'workspace_canvas_get_ideas') {
+      return 'workspace.read'
+    }
+    if (toolName === 'workspace_get_state' || toolName === 'workspace_update_presence' ||
+      toolName === 'workspace_assign_task' || toolName === 'workspace_poll_tasks' ||
+      toolName === 'workspace_complete_task' ||
+      toolName === 'workspace_post_message' || toolName === 'workspace_read_messages') {
+      return 'workspace.collaborate'
+    }
+    if (toolName === 'workspace_list_instances' || toolName === 'workspace_inspect_instance') {
+      return 'instances.inspect'
+    }
+    if (toolName === 'workspace_send_instance_prompt') return 'instances.interact'
+    if (toolName === 'workspace_list_local_conversations' ||
+      toolName === 'workspace_read_linked_conversation') return 'conversations.read'
+    if (toolName === 'workspace_open_local_conversation' ||
+      toolName === 'workspace_send_local_prompt') return 'conversations.interact'
+    if (toolName === 'workspace_context_info' || toolName === 'workspace_context_read' ||
+      toolName === 'workspace_context_search' || toolName === 'workspace_context_capture_status') {
+      return 'workspace.read'
+    }
+    if (toolName === 'workspace_context_capture' || toolName === 'workspace_task_trace') {
+      return 'workspace.collaborate'
+    }
+    if (toolName === 'workspace_canvas_set_acta_approval') return 'canvas.approve'
+    if (toolName === 'workspace_canvas_report_component') return 'canvas.write'
+    if (toolName.startsWith('workspace_canvas_')) return 'canvas.write'
+    return undefined
+  }
+
+  private authorizeWorkspaceCall(
+    toolName: string,
+    args: Record<string, unknown>,
+  ): {
+    args: Record<string, unknown>
+    participantId?: string
+    linkedConversationId?: string
+  } {
+    if (toolName === 'workspace_join' || toolName === 'workspace_request_join' ||
+      toolName === 'workspace_poll_join_request') return { args }
+    if (!toolName.startsWith('workspace_')) return { args }
+    const access = this.getWorkspaceAccessStore().authenticate(args.accessToken)
+    if (!access) throw new Error('Workspace access is missing, invalid, or revoked. Pair this client again from Workspace.')
+    const capability = this.workspaceCapability(toolName)
+    if (!capability) throw new Error(`Workspace tool "${toolName}" has no permission policy and is disabled on this endpoint.`)
+    if (!access.capabilities.includes(capability)) {
+      throw new Error(`Workspace access denied: this participant was not granted "${capability}".`)
+    }
+
+    const forwardedArgs = { ...args }
+    delete forwardedArgs.accessToken
+    if (toolName === 'workspace_update_presence' || toolName === 'workspace_poll_tasks' ||
+      toolName === 'workspace_complete_task' || toolName === 'workspace_post_message') {
+      if (typeof forwardedArgs.id === 'string' && forwardedArgs.id !== access.participantId) {
+        throw new Error('A paired participant may only act as its own participant ID.')
+      }
+      if (typeof forwardedArgs.participantId === 'string' &&
+        forwardedArgs.participantId !== access.participantId) {
+        throw new Error('A paired participant may only act as its own participant ID.')
+      }
+      if ('id' in forwardedArgs) forwardedArgs.id = access.participantId
+      if ('participantId' in forwardedArgs) forwardedArgs.participantId = access.participantId
+    }
+
+    if (toolName === 'workspace_list_local_conversations' ||
+      toolName === 'workspace_read_linked_conversation' ||
+      toolName === 'workspace_open_local_conversation' ||
+      toolName === 'workspace_send_local_prompt') {
+      const link = access.linkedConversation
+      if (!link) throw new Error('Link one exact local conversation to this participant in Workspace before using conversation tools.')
+      if ((forwardedArgs.instanceId !== undefined &&
+        forwardedArgs.instanceId !== link.instanceId) ||
+        (forwardedArgs.conversationId !== undefined &&
+          forwardedArgs.conversationId !== link.conversationId)) {
+        throw new Error('This participant may only access its explicitly linked local conversation.')
+      }
+      forwardedArgs.instanceId = link.instanceId
+      if (toolName !== 'workspace_list_local_conversations') {
+        forwardedArgs.conversationId = link.conversationId
+      }
+      if (toolName === 'workspace_send_local_prompt') {
+        if (!link.model) throw new Error('The linked conversation has no verified model; unlink and link it again in Workspace.')
+        if (forwardedArgs.expectedModel !== undefined && forwardedArgs.expectedModel !== link.model) {
+          throw new Error('The expected model does not match the model verified when Workspace linked this conversation.')
+        }
+        forwardedArgs.expectedModel = link.model
+      }
+    }
+    if (toolName === 'workspace_inspect_instance' && forwardedArgs.includeConversation === true) {
+      throw new Error('Conversation content is not available through generic instance inspection; link a specific local conversation with explicit permission instead.')
+    }
+
+    return {
+      args: forwardedArgs,
+      participantId: access.participantId,
+      ...(access.linkedConversation ? {
+        linkedConversationId: access.linkedConversation.conversationId,
+      } : {}),
+    }
+  }
+
   // ─── Relay API (called from WebRelayProvider) ───────────────────
 
   sendPrompt(text: string, platform?: string): void {
@@ -213,7 +387,7 @@ export class MCPSSEServer {
     // Handle tools/list
     server.setRequestHandler(ListToolsRequestSchema, async () => {
       return {
-        tools: this.tools.map(t => ({
+        tools: this.getAvailableTools().map(t => ({
           name: t.name,
           description: t.description,
           inputSchema: t.inputSchema as any,
@@ -224,17 +398,18 @@ export class MCPSSEServer {
     // Handle tools/call
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { name, arguments: args } = request.params
-      const argumentKeys = args && typeof args === 'object' && !Array.isArray(args)
-        ? Object.keys(args)
-        : []
+      const inputArgs = args && typeof args === 'object' && !Array.isArray(args)
+        ? args as Record<string, unknown>
+        : {}
+      const argumentKeys = Object.keys(inputArgs)
       const diagnosticFields = {
         dispatcherId: `mcp-dispatch-${++nextDiagnosticDispatchId}`,
         toolName: name,
-        commandPresent: Object.prototype.hasOwnProperty.call(args || {}, 'command'),
+        commandPresent: Object.prototype.hasOwnProperty.call(inputArgs, 'command'),
         argumentKeys,
       }
       recordToolDispatchDiagnostic('MCP_TOOL_DISPATCHER_INPUT', diagnosticFields)
-      const tool = this.tools.find(t => t.name === name)
+      const tool = this.getAvailableTools().find(t => t.name === name)
       if (!tool) {
         return {
           content: [{ type: 'text', text: `Unknown tool: ${name}` }],
@@ -243,10 +418,80 @@ export class MCPSSEServer {
       }
       const startedAt = Date.now()
       const isActivityQuery = name === 'openmcp_read_activity' || name === 'openmcp_watch_activity'
-      const isWorkspaceContextQuery = name.startsWith('workspace_context_') || name === 'workspace_task_trace'
-      const shouldRecordContext = !isActivityQuery && !isWorkspaceContextQuery
+      const isJoinRequestTool = name === 'workspace_request_join' ||
+        name === 'workspace_poll_join_request'
+      const isWorkspaceContextQuery = name.startsWith('workspace_context_') ||
+        name === 'workspace_task_trace' ||
+        name === 'workspace_list_local_conversations' ||
+        name === 'workspace_read_linked_conversation' ||
+        name === 'workspace_open_local_conversation' ||
+        name === 'workspace_send_local_prompt'
+      const shouldRecordContext = !isActivityQuery && !isWorkspaceContextQuery && !isJoinRequestTool
       const contextCallId = randomUUID()
       const contextGeneration = workspaceContextJournal.getGeneration()
+      const safeArgs = { ...inputArgs }
+      delete safeArgs.accessToken
+      delete safeArgs.pairingCode
+      delete safeArgs.requestSecret
+      let callArgs = inputArgs
+      let issuedAccess: {
+        participantId: string
+        token: string
+        capabilities: WorkspaceMCPCapability[]
+      } | undefined
+      let resumedAccess: {
+        participantId: string
+        capabilities: WorkspaceMCPCapability[]
+      } | undefined
+      let linkedConversationId: string | undefined
+      if (this.workspaceAccessRequired) {
+        try {
+          if (name === 'workspace_join') {
+            if (inputArgs.pairingCode !== undefined && inputArgs.accessToken !== undefined) {
+              throw new Error('Provide either pairingCode for a new connection or accessToken to reconnect, not both.')
+            }
+            if (inputArgs.pairingCode !== undefined) {
+              const participantId = typeof inputArgs.id === 'string' ? inputArgs.id.trim() : ''
+              if (workspaceParticipants.listParticipants().some(participant => participant.id === participantId)) {
+                throw new Error('This participant ID is already in use; choose a new ID before pairing.')
+              }
+              const { access, token } = this.getWorkspaceAccessStore().redeem(inputArgs.pairingCode, {
+                participantId: inputArgs.id,
+                provider: inputArgs.provider,
+                displayName: inputArgs.displayName,
+              })
+              issuedAccess = {
+                participantId: access.participantId,
+                token,
+                capabilities: access.capabilities,
+              }
+              callArgs = { ...inputArgs, capabilities: access.capabilities }
+            } else {
+              const access = this.getWorkspaceAccessStore().authenticate(inputArgs.accessToken)
+              if (!access) throw new Error('Workspace reconnect token is missing, invalid, or revoked.')
+              resumedAccess = {
+                participantId: access.participantId,
+                capabilities: access.capabilities,
+              }
+              callArgs = {
+                id: access.participantId,
+                provider: access.provider,
+                displayName: access.displayName,
+                capabilities: access.capabilities,
+              }
+            }
+          } else {
+            const authorized = this.authorizeWorkspaceCall(name, inputArgs)
+            callArgs = authorized.args
+            linkedConversationId = authorized.linkedConversationId
+          }
+        } catch (error) {
+          return {
+            content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
+            isError: true,
+          }
+        }
+      }
       if (shouldRecordContext) {
         try {
           workspaceContextJournal.record({
@@ -255,13 +500,18 @@ export class MCPSSEServer {
             role: 'tool',
             callId: contextCallId,
             toolName: name,
-            arguments: args || {},
+            arguments: safeArgs,
           }, contextGeneration)
         } catch (error) {
+          const revokeError = issuedAccess
+            ? this.revokeIssuedAccess(issuedAccess.participantId)
+            : undefined
+          const journalError = error instanceof Error ? error.message : String(error)
           return {
             content: [{
               type: 'text',
-              text: `Tool was not executed because its call could not be saved to the enabled Workspace context journal: ${String(error)}`,
+              text: `Tool was not executed because its call could not be saved to the enabled Workspace context journal: ${journalError}` +
+                (revokeError ? ` Access cleanup also reported: ${revokeError}` : ''),
             }],
             isError: true,
           }
@@ -281,7 +531,37 @@ export class MCPSSEServer {
             },
           })
         }
-        result = await tool.execute(args || {})
+        result = await tool.execute(callArgs)
+        if (issuedAccess) {
+          const participant = typeof result === 'string' ? JSON.parse(result) : result
+          result = JSON.stringify({
+            participant,
+            accessToken: issuedAccess.token,
+            capabilities: issuedAccess.capabilities,
+            note: 'Store this token securely. It is shown only once and can be revoked in Workspace settings.',
+          })
+        } else if (resumedAccess) {
+          const participant = typeof result === 'string' ? JSON.parse(result) : result
+          result = JSON.stringify({
+            participant,
+            resumed: true,
+            capabilities: resumedAccess.capabilities,
+            note: 'Workspace participation resumed with the existing access token.',
+          })
+        } else if (linkedConversationId && name === 'workspace_list_local_conversations') {
+          if (typeof result !== 'string') throw new Error('Unexpected local conversation response format.')
+          const response = JSON.parse(result) as { conversations?: unknown[] }
+          if (!Array.isArray(response.conversations)) {
+            throw new Error('Local conversation detector returned an invalid response.')
+          }
+          const linked = response.conversations.filter(conversation =>
+            conversation !== null && typeof conversation === 'object' &&
+            (conversation as { id?: unknown }).id === linkedConversationId)
+          if (linked.length === 0) {
+            throw new Error('The linked conversation is no longer available in the local conversation index.')
+          }
+          result = JSON.stringify({ ...response, conversations: linked })
+        }
         if (!isActivityQuery) {
           sharedActivityJournal.append({
             source: 'mcp',
@@ -296,6 +576,11 @@ export class MCPSSEServer {
           })
         }
       } catch (err: any) {
+        const revokeError = issuedAccess
+          ? this.revokeIssuedAccess(issuedAccess.participantId)
+          : undefined
+        const errorText = `${err?.message ?? String(err)}` +
+          (revokeError ? ` Access cleanup also reported: ${revokeError}` : '')
         if (!isActivityQuery) {
           sharedActivityJournal.append({
             source: 'mcp',
@@ -316,8 +601,8 @@ export class MCPSSEServer {
               role: 'tool',
               callId: contextCallId,
               toolName: name,
-              arguments: args || {},
-              text: err?.message ?? String(err),
+              arguments: safeArgs,
+              text: errorText,
               success: false,
               durationMs: Date.now() - startedAt,
             }, contextGeneration)
@@ -325,32 +610,53 @@ export class MCPSSEServer {
             return {
               content: [{
                 type: 'text',
-                text: `Tool failed (${err?.message ?? String(err)}); its failure could not be saved to the Workspace context journal (${String(journalError)}).`,
+                text: `Tool failed (${errorText}); its failure could not be saved to the Workspace context journal (${String(journalError)}).`,
               }],
               isError: true,
             }
           }
         }
-        return { content: [{ type: 'text', text: `Error: ${err?.message ?? String(err)}` }], isError: true }
+        return { content: [{ type: 'text', text: `Error: ${errorText}` }], isError: true }
       }
       if (shouldRecordContext) {
         try {
+          const contextResult = issuedAccess && typeof result === 'string'
+            ? JSON.stringify({ ...JSON.parse(result), accessToken: '[redacted]' })
+            : result
           workspaceContextJournal.record({
             type: 'tool-result',
             source: 'mcp',
             role: 'tool',
             callId: contextCallId,
             toolName: name,
-            result,
+            result: contextResult,
             success: typeof result === 'string' || result.isError !== true,
             durationMs: Date.now() - startedAt,
           }, contextGeneration)
         } catch (error) {
-          const resultText = typeof result === 'string' ? result : JSON.stringify(result)
+          const participantId = issuedAccess?.participantId
+          const revokeError = participantId ? this.revokeIssuedAccess(participantId) : undefined
+          if (participantId &&
+            workspaceParticipants.listParticipants().some(item => item.id === participantId)) {
+            try {
+              workspaceParticipants.updatePresence({
+                id: participantId,
+                status: 'offline',
+              })
+            } catch (presenceError) {
+              console.error(
+                '[Workspace MCP] Could not mark an unreturned pairing offline:',
+                presenceError instanceof Error ? presenceError.message : String(presenceError),
+              )
+            }
+          }
+          const journalError = error instanceof Error ? error.message : String(error)
           return {
             content: [{
               type: 'text',
-              text: `Tool execution completed, but its result could not be saved to the enabled Workspace context journal. The operation may have taken effect. Result: ${resultText}`,
+              text: `Tool execution completed, but its result could not be saved to the enabled Workspace context journal: ${journalError}. ` +
+                'The operation may have taken effect; inspect Workspace before retrying.' +
+                (revokeError ? ` Pairing cleanup also reported: ${revokeError}` : ''),
             }],
             isError: true,
           }
@@ -390,9 +696,9 @@ export class MCPSSEServer {
       this.httpServer.listen(this.port, this.hostname, () => {
         this.isRunning = true
         console.log(`[MCP SSE] Server listening on http://${this.hostname}:${this.port}`)
-        console.log(`[MCP] SA connect URL (StreamableHTTP): http://${this.hostname}:${this.port}/mcp`)
-        console.log(`[MCP] SA connect URL (SSE legacy): http://${this.hostname}:${this.port}/sse`)
-        console.log(`[MCP SSE] Tools registered: ${this.tools.length}`)
+        console.log(`[MCP] StreamableHTTP endpoint: http://${this.hostname}:${this.port}/mcp`)
+        console.log(`[MCP] SSE legacy endpoint: http://${this.hostname}:${this.port}/sse`)
+        console.log(`[MCP SSE] Tools available: ${this.getAvailableTools().length}`)
         resolve()
       })
     })
@@ -421,7 +727,7 @@ export class MCPSSEServer {
       running: this.isRunning,
       port: this.port,
       connections: this.sseTransports.size + this.streamableTransports.size,
-      tools: this.tools.length,
+      tools: this.getAvailableTools().length,
     }
   }
 
@@ -481,8 +787,20 @@ export class MCPSSEServer {
   // ─── Request Handler ──────────────────────────────────────────
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const origin = req.headers.origin
+    const extensionId = origin ? getChromeExtensionId(origin) : null
+    const originAllowed = !origin ||
+      isLoopbackOrigin(origin) ||
+      (this.allowTrustedChromeExtensionOrigins && extensionId !== null &&
+        this.trustedChromeExtensionIds.has(extensionId))
+    if (this.allowLoopbackOriginsOnly && !originAllowed) {
+      res.writeHead(403)
+      res.end('Forbidden')
+      return
+    }
     // CORS headers
-    res.setHeader('Access-Control-Allow-Origin', '*')
+    res.setHeader('Access-Control-Allow-Origin', this.allowLoopbackOriginsOnly ? origin ?? '*' : '*')
+    if (this.allowLoopbackOriginsOnly && origin) res.setHeader('Vary', 'Origin')
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
     res.setHeader('Access-Control-Allow-Headers', '*')
     res.setHeader('Access-Control-Expose-Headers', '*')
@@ -495,6 +813,32 @@ export class MCPSSEServer {
     console.log(`[MCP] ${req.method} ${url.pathname}${url.search}`)
 
     // Health probe endpoints
+    if (req.method === 'GET' && url.pathname === '/workspace-health') {
+      const isWorkspaceServer = this.allowedToolNames?.has('workspace_join') === true
+      res.writeHead(isWorkspaceServer ? 200 : 404, { 'Content-Type': 'text/plain' })
+      res.end(isWorkspaceServer ? 'openmcp-workspace-mcp' : 'Not Found')
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/workspace-status') {
+      const remoteAddress = req.socket.remoteAddress
+      const isLoopback = remoteAddress === '127.0.0.1' ||
+        remoteAddress === '::1' ||
+        remoteAddress === '::ffff:127.0.0.1'
+      const isWorkspaceServer = this.allowedToolNames?.has('workspace_join') === true
+      if (!isLoopback || (origin && !isLoopbackOrigin(origin))) {
+        res.writeHead(403)
+        res.end('Forbidden')
+        return
+      }
+      if (!isWorkspaceServer) {
+        res.writeHead(404)
+        res.end('Not Found')
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(this.getStatus()))
+      return
+    }
     if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/healthz')) {
       res.writeHead(200, { 'Content-Type': 'text/plain' })
       res.end('ok')
@@ -515,6 +859,45 @@ export class MCPSSEServer {
       if (req.method === 'GET' && url.pathname === '/relay/status') {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ available: true }))
+        return
+      }
+
+      if (req.method === 'POST' && url.pathname === '/relay/trust-extension') {
+        if (!this.allowTrustedChromeExtensionOrigins) {
+          res.writeHead(404)
+          res.end('Not Found')
+          return
+        }
+        try {
+          const chunks: Buffer[] = []
+          let length = 0
+          for await (const chunk of req) {
+            const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+            length += buffer.length
+            if (length > 1024) {
+              res.writeHead(413)
+              res.end('Request body too large')
+              return
+            }
+            chunks.push(buffer)
+          }
+          const input = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as {
+            extensionId?: unknown
+          }
+          if (typeof input.extensionId !== 'string' ||
+            !/^[a-p]{32}$/u.test(input.extensionId)) {
+            res.writeHead(400, { 'Content-Type': 'text/plain' })
+            res.end('A valid Chrome extension ID is required')
+            return
+          }
+          this.trustedChromeExtensionIds.add(input.extensionId)
+          res.writeHead(204)
+          res.end()
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          res.writeHead(400, { 'Content-Type': 'text/plain' })
+          res.end(`Invalid extension trust request: ${message}`)
+        }
         return
       }
 

@@ -1,6 +1,7 @@
 import { SA_COMPOSER_BUTTON_SELECTOR } from './SAComposerReadiness.js'
 
 export type SAAutomationEvaluator = <T>(expression: string) => Promise<T | undefined>
+const EVALUATION_TIMEOUT_MESSAGE = 'Timed out while verifying rendered SuperAssistant automation controls'
 
 type ControlObservation = {
   ready: boolean
@@ -13,13 +14,7 @@ type ControlObservation = {
 }
 
 const DOM_HELPERS = `
-  const roots = [document];
-  for (let index = 0; index < roots.length; index++) {
-    for (const element of roots[index].querySelectorAll('*')) {
-      if (element.shadowRoot) roots.push(element.shadowRoot);
-    }
-  }
-  const all = selector => roots.flatMap(root => [...root.querySelectorAll(selector)]);
+  const all = selector => [...document.querySelectorAll(selector)];
   const visible = element => {
     if (!element) return false;
     const bounds = element.getBoundingClientRect();
@@ -195,17 +190,28 @@ export async function runSAStartupAutomationControls(
   const deadline = Date.now() + (options.timeoutMs ?? 15_000)
   const interval = options.pollIntervalMs ?? 500
   let openedPanel = false
-  let panelWasExpanded = false
   let stableSamples = 0
   let validConfigurationObserved = false
   let lastState: ControlObservation | undefined
+  let lastEvaluationTimeout: string | undefined
   try {
     while (Date.now() < deadline) {
-      lastState = await evaluate<ControlObservation>(
-        inspectionScript(options.configure, !panelWasExpanded),
-      )
+      try {
+        lastState = await evaluate<ControlObservation>(
+          inspectionScript(options.configure, !openedPanel || !validConfigurationObserved),
+        )
+        lastEvaluationTimeout = undefined
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== EVALUATION_TIMEOUT_MESSAGE) throw error
+        lastEvaluationTimeout = error.message
+        lastState = undefined
+      }
+      if (!lastState) {
+        const remaining = deadline - Date.now()
+        if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(interval, remaining)))
+        continue
+      }
       openedPanel ||= lastState?.openedPanel === true
-      panelWasExpanded ||= lastState?.panel.expanded === true || lastState?.panel.visible === true
       validConfigurationObserved ||= lastState?.valid === true
       if (openedPanel && !lastState?.panel.visible && validConfigurationObserved) return
       stableSamples = lastState?.valid === true && !lastState.action ? stableSamples + 1 : 0
@@ -216,7 +222,8 @@ export async function runSAStartupAutomationControls(
     const phase = options.configure ? 'configuration through the interface' : 'verification after reload'
     throw new Error(
       `SuperAssistant automation ${phase} failed on the ${options.platformId} page: ` +
-      JSON.stringify(lastState ?? { ready: false }),
+      JSON.stringify(lastState ?? { ready: false }) +
+      (lastEvaluationTimeout ? `; last transient inspection error: ${lastEvaluationTimeout}` : ''),
     )
   } finally {
     if (openedPanel) {
@@ -231,5 +238,24 @@ export async function runSAStartupAutomationControls(
         // Navigation can dispose the execution context; preserve the original outcome.
       }
     }
+
+  }
+}
+
+export async function configureSAControlsBeforeComposerReadiness(
+  options: {
+    configureControls: () => Promise<void>
+    waitForConnection: () => Promise<void>
+    waitForComposerControl: () => Promise<void>
+    composerControlIsPrerequisite?: boolean
+  },
+): Promise<void> {
+  if (options.composerControlIsPrerequisite) {
+    await options.waitForComposerControl()
+  }
+  await options.configureControls()
+  await options.waitForConnection()
+  if (!options.composerControlIsPrerequisite) {
+    await options.waitForComposerControl()
   }
 }

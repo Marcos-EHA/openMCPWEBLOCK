@@ -1,5 +1,9 @@
 import { sendWebPromptToMaster } from '../WebRelayProvider.js'
-import { findActiveMasterPort, SessionBroker } from './SessionBroker.js'
+import {
+  findActiveMasterPort,
+  isMasterSessionReadyForConversation,
+  SessionBroker,
+} from './SessionBroker.js'
 import { getMasterSessionSource } from './MasterSessionRegistry.js'
 import { randomUUID } from 'node:crypto'
 import {
@@ -10,7 +14,13 @@ import {
 interface MasterSessionConversationDependencies {
   findActiveMasterPort: (sourceId: string) => Promise<number | null>
   getMasterSessionSource: typeof getMasterSessionSource
-  getMasterSessionStatus: (sourceId: string) => Promise<{ hasValidSession: boolean; reason?: string }>
+  getMasterSessionStatus: (sourceId: string) => Promise<{
+    active: boolean
+    debugPort: number | null
+    hasValidSession: boolean
+    canConverse?: boolean
+    reason?: string
+  }>
   sendPrompt: (
     prompt: string,
     platformId: string,
@@ -40,10 +50,10 @@ export function createMasterSessionConversation(dependencies: MasterSessionConve
       }
 
       const status = await dependencies.getMasterSessionStatus(sourceId)
-      if (!status.hasValidSession) {
+      if (!isMasterSessionReadyForConversation(source, status)) {
         throw new Error(
-          `Master Session "${source.name}" (${source.id}) is not authenticated. ` +
-          `${status.reason ?? 'Sign in to the platform in that Master window, then retry.'}`,
+          `Master Session "${source.name}" (${source.id}) is not ready for a conversation. ` +
+          `${status.reason ?? 'Complete platform setup in that Master window, then retry.'}`,
         )
       }
 

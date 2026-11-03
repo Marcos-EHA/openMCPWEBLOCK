@@ -1,5 +1,12 @@
-import { runSAStartupAutomationControls } from './SAStartupAutomationControls.js'
-import { SA_COMPOSER_BUTTON_SELECTOR, SA_COMPOSER_READINESS_SCRIPT } from './SAComposerReadiness.js'
+import {
+  configureSAControlsBeforeComposerReadiness,
+  runSAStartupAutomationControls,
+} from './SAStartupAutomationControls.js'
+import {
+  isSACompactComposerReady,
+  SA_COMPOSER_BUTTON_SELECTOR,
+  SA_COMPOSER_READINESS_SCRIPT,
+} from './SAComposerReadiness.js'
 /**
  * WebRelayProvider — Unified web relay with SA mode + CDP fallback.
  *
@@ -64,6 +71,9 @@ import { applicationMCPServer as mcpServer, startApplicationMCPBridge } from '..
 import { MCP_PORT } from '../mcpServer/mcpPort.js'
 import { adaptToolsForMCP, getOpenWeblockCoreTools } from '../mcpServer/ToolAdapter.js'
 import { runStartupCheck, formatCheckResult } from './StartupChecker.js'
+import { WebPromptDeliveryUnconfirmedError } from './WebPromptDelivery.js'
+import { isAssistantResponseReady, type AssistantResponseSnapshot } from './AssistantResponseCapture.js'
+import { getCollaborationTools } from '../collaboration/CollaborationTools.js'
 // @ts-ignore — ws types not installed in this project
 import { WebSocket } from 'ws'
 
@@ -149,6 +159,7 @@ interface WebRelayCallModelParams {
 
 const SA_EXTENSION_ID = 'kngiafgkdnlkgmefdafaibkibegkcaef'
 const DEBUG_PORT = 9222
+const SA_SERVER_CONFIG_UPDATE_TIMEOUT_MS = 20_000
 
 /**
  * Configure SA extension to connect to our MCP server via Streamable HTTP.
@@ -177,7 +188,7 @@ async function configureSAForMCP(
         await waitForPageReloadReady(pageWs, selectedPlatformId)
       }
 
-      const saContextId = await waitForSAExecutionContext(pageWs, extensionId)
+      const saContextId = await waitForSAExecutionContext(pageWs, extensionId, 15_000, selectedPlatformId)
 
       if (saContextId) {
         const serverConfigUpdated = await new Promise<boolean>((resolve, reject) => {
@@ -185,7 +196,7 @@ async function configureSAForMCP(
           const timeout = setTimeout(() => {
             pageWs.off('message', h)
             reject(new Error('Timed out while updating SA MCP server configuration'))
-          }, 5000)
+          }, SA_SERVER_CONFIG_UPDATE_TIMEOUT_MS)
           const h = (d: any) => {
             try {
               const m = JSON.parse(d.toString())
@@ -271,10 +282,14 @@ export async function waitForSAExecutionContext(
   pageWs: WebSocket,
   extensionId?: string,
   timeoutMs = 15_000,
+  platformId?: string,
 ): Promise<number | null> {
   const extensionOrigins = [extensionId, SA_EXTENSION_ID]
     .filter((value): value is string => Boolean(value))
     .map(value => `chrome-extension://${value}`)
+  const mainFrameId = platformId === 'arena'
+    ? await getTopFrameId(pageWs)
+    : undefined
 
   return new Promise<number | null>((resolve, reject) => {
     const pendingProbes = new Map<number, number>()
@@ -326,6 +341,7 @@ export async function waitForSAExecutionContext(
         const context = message.params?.context
         if (
           typeof context?.id === 'number' &&
+          (mainFrameId === undefined || context.auxData?.frameId === mainFrameId) &&
           !probedContexts.has(context.id) &&
           typeof context.origin === 'string' &&
           extensionOrigins.some(origin =>
@@ -367,6 +383,54 @@ export async function waitForSAExecutionContext(
   })
 }
 
+async function getTopFrameId(pageWs: WebSocket): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timeout)
+      pageWs.off('message', onMessage)
+      pageWs.off('error', onError)
+      pageWs.off('close', onClose)
+    }
+    const timeout = setTimeout(() => {
+      cleanup()
+      reject(new Error('Timed out while identifying the Arena main frame'))
+    }, 3000)
+    const onError = (error: Error) => {
+      cleanup()
+      reject(error)
+    }
+    const onClose = () => {
+      cleanup()
+      reject(new Error('CDP connection closed while identifying the Arena main frame'))
+    }
+    const onMessage = (data: any) => {
+      try {
+        const message = JSON.parse(data.toString())
+        if (message.id !== 97) return
+        cleanup()
+        if (message.error) {
+          reject(new Error(message.error.message || 'Could not identify the Arena main frame'))
+          return
+        }
+        const frameId = message.result?.frameTree?.frame?.id
+        if (typeof frameId !== 'string' || frameId.length === 0) {
+          reject(new Error('Chrome returned no main-frame ID for the Arena page'))
+          return
+        }
+        resolve(frameId)
+      } catch (error) {
+        cleanup()
+        reject(error)
+      }
+    }
+
+    pageWs.on('message', onMessage)
+    pageWs.on('error', onError)
+    pageWs.on('close', onClose)
+    pageWs.send(JSON.stringify({ id: 97, method: 'Page.getFrameTree' }))
+  })
+}
+
 async function configureSAAutomationPreferences(
   pageWs: WebSocket,
   contextId: number,
@@ -375,13 +439,18 @@ async function configureSAAutomationPreferences(
   extensionId?: string,
   targetId?: string,
 ): Promise<boolean> {
-  await waitForSAInstanceConnection(pageWs, contextId, debugPort)
-  await waitForCompactComposerButton(pageWs, platformId)
-  await verifySAAutomationControls(pageWs, platformId, contextId, true)
+  await configureSAControlsBeforeComposerReadiness(
+    {
+      configureControls: () => verifySAAutomationControls(pageWs, platformId, contextId, true),
+      waitForConnection: () => waitForSAInstanceConnection(pageWs, contextId, debugPort),
+      waitForComposerControl: () => waitForCompactComposerButton(pageWs, platformId),
+      composerControlIsPrerequisite: platformId === 'arena',
+    },
+  )
 
   await enablePageEvents(pageWs, platformId)
   await waitForPageReloadReady(pageWs, platformId)
-  const reloadedSaContextId = await waitForSAExecutionContext(pageWs, extensionId)
+  const reloadedSaContextId = await waitForSAExecutionContext(pageWs, extensionId, 15_000, platformId)
   if (reloadedSaContextId === null) {
     pageWs.close()
     throw new Error(
@@ -616,7 +685,7 @@ async function verifySAAutomationControls(
   platformId: string,
   contextId: number,
   configure: boolean,
-  timeoutMs = 15_000,
+  timeoutMs = platformId === 'arena' ? 180_000 : 15_000,
 ): Promise<void> {
   let requestId = 300
   const evaluate = async <T>(expression: string): Promise<T | undefined> => {
@@ -679,7 +748,7 @@ async function verifySAAutomationControls(
 async function waitForCompactComposerButton(
   pageWs: WebSocket,
   platformId: string,
-  timeoutMs = 30_000,
+  timeoutMs = platformId === 'arena' ? 180_000 : 30_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs
   let requestId = 204
@@ -729,9 +798,7 @@ async function waitForCompactComposerButton(
       }))
     })
 
-    const compactComposerReady = platformId !== 'chatgpt' ||
-      (state?.compact === true && state.insideComposer)
-    if (state?.visible && compactComposerReady) return
+    if (isSACompactComposerReady(platformId, state)) return
     if (state) lastState = state
     await sleep(500)
   }
@@ -780,6 +847,18 @@ export async function prepareSAAgentForWebRelay(
   if (extensionId && extension.extensionId !== extensionId) {
     throw new Error(
       `The active SuperAssistant page context (${extension.extensionId}) does not match the loaded extension (${extensionId}).`,
+    )
+  }
+  const trustResponse = await fetch(`http://127.0.0.1:${MCP_PORT}/relay/trust-extension`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ extensionId: extension.extensionId }),
+    signal: AbortSignal.timeout(3000),
+  })
+  if (!trustResponse.ok) {
+    throw new Error(
+      `The application MCP server did not trust SuperAssistant extension ${extension.extensionId} ` +
+      `(HTTP ${trustResponse.status}); restart the CLI to load the updated local bridge.`,
     )
   }
   const configured = await configureSAForMCP(
@@ -1138,9 +1217,19 @@ export async function insertAndSubmit(
   }
 
   await sleep(500)
-  const submitted = await evaluatePromptAction(connection, adapter.submitForm, 'submission')
+  let submitted: unknown
+  try {
+    submitted = await evaluatePromptAction(connection, adapter.submitForm, 'submission')
+  } catch (error) {
+    throw new WebPromptDeliveryUnconfirmedError(
+      'The submit action may have reached the web conversation, but completion was not confirmed. Inspect the conversation before deciding whether to retry.',
+      { cause: error },
+    )
+  }
   if (submitted !== true) {
-    throw new Error('Could not submit the prompt through the web interface')
+    throw new WebPromptDeliveryUnconfirmedError(
+      'The web interface did not confirm whether the prompt was submitted. Inspect the conversation before deciding whether to retry.',
+    )
   }
 }
 
@@ -1249,6 +1338,8 @@ async function handleSAMode(
   signal?: AbortSignal,
   webInstance?: Pick<ReturnType<typeof createWebInstance>, 'instanceId' | 'debugPort' | 'platformId'>,
   useDirectInstanceResponse = false,
+  allowTools = true,
+  collaborationEnabled = false,
 ): Promise<string> {
   const instance = webInstance ?? resolveWebInstance(platform.id)
   const resources = [browserConversationResource(instance.debugPort)]
@@ -1256,7 +1347,16 @@ async function handleSAMode(
   return conversationAccess.run(
     resources,
     { instanceId: instance.instanceId, operation: 'conversación SA' },
-    () => handleSAModeWithAccess(prompt, platform, rawTools, signal, instance, useDirectInstanceResponse),
+    () => handleSAModeWithAccess(
+      prompt,
+      platform,
+      rawTools,
+      signal,
+      instance,
+      useDirectInstanceResponse,
+      allowTools,
+      collaborationEnabled,
+    ),
   )
 }
 
@@ -1267,6 +1367,8 @@ async function handleSAModeWithAccess(
   signal?: AbortSignal,
   webInstance?: Pick<ReturnType<typeof createWebInstance>, 'instanceId' | 'debugPort' | 'platformId'>,
   useDirectInstanceResponse = false,
+  allowTools = true,
+  collaborationEnabled = false,
 ): Promise<string> {
   if (!useDirectInstanceResponse && !mcpServer && !(await hasExternalRelayControlApi())) {
     throw new Error(
@@ -1278,42 +1380,56 @@ async function handleSAModeWithAccess(
   // via MCP relay and wait for the response
 
   // Format prompt with SA extension instructions so ChatGPT knows how to act as SuperAssistant
-  const webTools = getSuperAssistantPromptTools(rawTools)
-  const fullPrompt = formatSuperAssistantPrompt(prompt, webTools)
+  const webTools = allowTools ? getSuperAssistantPromptTools(rawTools, collaborationEnabled) : []
+  const fullPrompt = formatSuperAssistantPrompt(prompt, webTools, allowTools)
 
   // Send prompt via relay channel
+  let relayPromptAttempted = false
   if (!useDirectInstanceResponse) {
+    relayPromptAttempted = true
     await sendRelayPrompt(fullPrompt, platform.id)
   }
 
-  // Also send via CDP as fallback (SA will use insertText if relay isn't set up yet)
-  const instance = webInstance ?? resolveWebInstance(platform.id)
-  const conn = await ensureCDP(platform.url, instance)
-  const adapter = getAdapter(platform.saAdapter ?? platform.id)
-  const previousAssistantCount = await getAssistantMsgCount(conn, adapter)
+  try {
+    // Also send via CDP as fallback (SA will use insertText if relay isn't set up yet)
+    const instance = webInstance ?? resolveWebInstance(platform.id)
+    const conn = await ensureCDP(platform.url, instance)
+    const adapter = getAdapter(platform.saAdapter ?? platform.id)
+    const previousAssistantSnapshot = await getAssistantResponseSnapshot(conn, adapter)
 
-  await insertAndSubmit(conn, adapter, fullPrompt)
+    await insertAndSubmit(conn, adapter, fullPrompt)
 
-  // Wait for SA to process and respond via relay
-  // Simultaneously monitor via CDP as fallback
-  const response = useDirectInstanceResponse
-    ? await waitForNewAssistantMessage(conn, adapter, previousAssistantCount, signal, 90)
-    : await Promise.race([
-      waitForRelayResponse(90000),
-      waitForNewAssistantMessage(conn, adapter, previousAssistantCount, signal, 90),
-    ])
+    // Wait for SA to process and respond via relay
+    // Simultaneously monitor via CDP as fallback
+    const response = useDirectInstanceResponse
+      ? await waitForNewAssistantMessage(conn, adapter, previousAssistantSnapshot, signal, 90)
+      : await Promise.race([
+        waitForRelayResponse(90000),
+        waitForNewAssistantMessage(conn, adapter, previousAssistantSnapshot, signal, 90),
+      ])
 
-  if (typeof response === 'string') {
-    return response // CDP response
+    if (typeof response === 'string') {
+      return response // CDP response
+    }
+    if (response && 'text' in response) {
+      return response.text // MCP relay response
+    }
+
+    throw new WebPromptDeliveryUnconfirmedError(
+      'Timeout waiting for response. Delivery is unconfirmed; inspect the conversation before deciding whether to retry.',
+    )
+  } catch (error) {
+    if (relayPromptAttempted && !(error instanceof WebPromptDeliveryUnconfirmedError)) {
+      throw new WebPromptDeliveryUnconfirmedError(
+        'The relay accepted the prompt, but completion was not confirmed. Inspect the conversation before deciding whether to retry.',
+        { cause: error },
+      )
+    }
+    throw error
   }
-  if (response && 'text' in response) {
-    return response.text // MCP relay response
-  }
-
-  throw new Error('Timeout waiting for response')
 }
 
-function getSuperAssistantPromptTools(rawTools: any[]): Array<{
+function getSuperAssistantPromptTools(rawTools: any[], collaborationEnabled = false): Array<{
   name: string
   description?: string
   inputSchema?: {
@@ -1323,9 +1439,12 @@ function getSuperAssistantPromptTools(rawTools: any[]): Array<{
 }> {
   const tools = rawTools.length > 0
     ? adaptToolsForMCP(filterToolsForWebMode(rawTools))
-    : getOpenWeblockCoreTools().filter(tool =>
-      ['Read', 'ListDir', 'Glob', 'Grep', 'Bash', 'Edit', 'Write'].includes(tool.name),
-    )
+    : getOpenWeblockCoreTools().filter(tool => {
+      const standardTools = ['Read', 'ListDir', 'Glob', 'Grep', 'Bash', 'Edit', 'Write']
+      const collaborationTools = ['report_finding', 'request_info', 'flag_issue']
+      return standardTools.includes(tool.name) ||
+        (collaborationEnabled && collaborationTools.includes(tool.name))
+    })
   return tools.map(tool => {
     const properties: Record<string, { type?: string; description?: string }> = {}
     const schemaProperties = tool.inputSchema.properties
@@ -1358,12 +1477,13 @@ async function handleCDPMode(
   rawTools: any[],
   signal?: AbortSignal,
   webInstance?: ReturnType<typeof createWebInstance>,
+  allowTools = true,
 ): Promise<string> {
   const instance = webInstance ?? resolveWebInstance(platform.id)
   return conversationAccess.run(
     [browserConversationResource(instance.debugPort)],
     { instanceId: instance.instanceId, operation: 'conversación CDP' },
-    () => handleCDPModeWithAccess(prompt, platform, rawTools, signal, instance),
+    () => handleCDPModeWithAccess(prompt, platform, rawTools, signal, instance, allowTools),
   )
 }
 
@@ -1373,22 +1493,33 @@ async function handleCDPModeWithAccess(
   rawTools: any[],
   signal?: AbortSignal,
   webInstance?: ReturnType<typeof createWebInstance>,
+  allowTools = true,
 ): Promise<string> {
   const instance = webInstance ?? resolveWebInstance(platform.id)
   const conn = await ensureCDP(platform.url, instance)
   const adapter = getAdapter(platform.saAdapter ?? platform.id)
 
   // Inject bridge script for tool detection
-  await conn.evaluate(getBridgeScript())
+  if (allowTools) await conn.evaluate(getBridgeScript())
 
   // Prepare tools
-  const webTools = filterToolsForWebMode(rawTools as any[])
+  const webTools = allowTools ? filterToolsForWebMode(rawTools as any[]) : []
   const toolDefs = webTools.length > 0 ? formatToolDefsForInjection(webTools as any) : ''
   const fullPrompt = toolDefs ? `${toolDefs}\n\n${prompt}` : prompt
 
   // Send prompt
-  const msgCountBefore = await getAssistantMsgCount(conn, adapter)
+  let previousAssistantSnapshot = await getAssistantResponseSnapshot(conn, adapter)
   await insertAndSubmit(conn, adapter, fullPrompt)
+
+  if (!allowTools) {
+    const responseText = await waitForNewAssistantMessage(conn, adapter, previousAssistantSnapshot, signal)
+    if (!responseText) {
+      throw new WebPromptDeliveryUnconfirmedError(
+        'The prompt was submitted, but the response was not observed. Inspect the conversation before deciding whether to retry.',
+      )
+    }
+    return responseText
+  }
 
   // Tool loop
   let fullResponseText = ''
@@ -1398,11 +1529,13 @@ async function handleCDPModeWithAccess(
     loopCount++
 
     const responseText = await waitForNewAssistantMessage(
-      conn, adapter, msgCountBefore + loopCount - 1, signal
+      conn, adapter, previousAssistantSnapshot, signal
     )
     if (!responseText) {
       if (fullResponseText) break
-      throw new Error('No response received')
+      throw new WebPromptDeliveryUnconfirmedError(
+        'The prompt was submitted, but no response was observed. Inspect the conversation before deciding whether to retry.',
+      )
     }
 
     // Check for pending tool calls
@@ -1431,6 +1564,7 @@ async function handleCDPModeWithAccess(
 
     // Inject results
     const resultMessage = formatToolResultMessage(results)
+    previousAssistantSnapshot = await getAssistantResponseSnapshot(conn, adapter)
     await insertAndSubmit(conn, adapter, resultMessage)
 
     const cleanPart = responseText
@@ -1458,6 +1592,14 @@ async function getAssistantMsgCount(
   )) || 0
 }
 
+async function getAssistantResponseSnapshot(
+  conn: CDPConnection,
+  adapter: ReturnType<typeof getAdapter>,
+): Promise<AssistantResponseSnapshot> {
+  const messageCount = await getAssistantMsgCount(conn, adapter)
+  return { messageCount, text: await getLastAssistantText(conn, adapter) }
+}
+
 async function getLastAssistantText(
   conn: CDPConnection,
   adapter: ReturnType<typeof getAdapter>,
@@ -1469,7 +1611,7 @@ async function getLastAssistantText(
 async function waitForNewAssistantMessage(
   conn: CDPConnection,
   adapter: ReturnType<typeof getAdapter>,
-  prevCount: number,
+  previous: AssistantResponseSnapshot,
   signal?: AbortSignal,
   maxWaitSec: number = 60,
 ): Promise<string | null> {
@@ -1479,11 +1621,18 @@ async function waitForNewAssistantMessage(
   while (Date.now() - start < maxWaitSec * 1000) {
     if (signal?.aborted) return null
     const gen = await conn.evaluate(adapter.isGenerating)
-    const curCount = await getAssistantMsgCount(conn, adapter)
+    const current = await getAssistantResponseSnapshot(conn, adapter)
     if (gen === true) started = true
-    if (curCount > prevCount && gen !== true && (started || Date.now() - start > 12000)) {
+    if (gen !== true && isAssistantResponseReady(previous, current, started, Date.now() - start)) {
       await sleep(800)
-      return getLastAssistantText(conn, adapter)
+      if (await conn.evaluate(adapter.isGenerating) === true) {
+        started = true
+        continue
+      }
+      const settled = await getAssistantResponseSnapshot(conn, adapter)
+      if (isAssistantResponseReady(previous, settled, started, Date.now() - start)) {
+        return settled.text
+      }
     }
     await sleep(500)
   }
@@ -1509,9 +1658,9 @@ async function waitForNewAssistantMessage(
   } catch (error) {
     domDiagnostics = error instanceof Error ? error.message : String(error)
   }
-  throw new Error(
+  throw new WebPromptDeliveryUnconfirmedError(
     `Timed out waiting for a completed assistant response after ${maxWaitSec}s ` +
-    `(assistant messages: ${prevCount} -> ${finalCount}; DOM candidates: ${JSON.stringify(domDiagnostics)}). ` +
+    `(assistant messages: ${previous.messageCount} -> ${finalCount}; DOM candidates: ${JSON.stringify(domDiagnostics)}). ` +
     'Completion is unconfirmed; do not automatically resend the prompt.',
   )
 }
@@ -1592,6 +1741,7 @@ export async function sendWebPrompt(
   prompt: string,
   platformId?: string,
   agentId?: string,
+  options: { allowTools?: boolean; collaborationCapability?: string } = {},
 ): Promise<string> {
   const config = getCurrentProjectConfig()
   const targetPlatformId = platformId || config.selectedWebPlatform || 'chatgpt'
@@ -1602,10 +1752,30 @@ export async function sendWebPrompt(
 
   const webInstance = resolveWebInstance(platform.id, agentId)
   const mode = await ensureInitialized(webInstance)
+  const allowTools = options.allowTools !== false
+  const collaborationEnabled = typeof options.collaborationCapability === 'string' &&
+    options.collaborationCapability.length > 0
   if (mode === 'sa') {
-    return await handleSAMode(prompt, platform, [], undefined, webInstance, Boolean(agentId))
+    return await handleSAMode(
+      prompt,
+      platform,
+      [],
+      undefined,
+      webInstance,
+      Boolean(agentId),
+      allowTools,
+      collaborationEnabled,
+    )
   } else {
-    return await handleCDPMode(prompt, platform, [], undefined, webInstance)
+    const collaborationTools = collaborationEnabled ? getCollaborationTools() : []
+    return await handleCDPMode(
+      prompt,
+      platform,
+      collaborationTools as any[],
+      undefined,
+      webInstance,
+      allowTools,
+    )
   }
 }
 
@@ -1644,10 +1814,39 @@ export async function sendWebPromptToMaster(
 }
 
 export function getWebConversationIdFromUrl(platformId: string, pageUrl: string): string {
-  if (platformId !== 'chatgpt') return 'main'
   const url = new URL(pageUrl)
-  const conversation = url.pathname.match(/(?:^|\/)c\/([^/]+)(?:\/|$)/)?.[1]
-  return conversation ?? 'new'
+  const queryConversation = ['conversationId', 'conversation_id', 'chatId', 'chat_id', 'threadId', 'thread_id', 'cid']
+    .map(key => url.searchParams.get(key))
+    .find(value => value?.trim())
+  if (queryConversation) return queryConversation
+
+  const segments = url.pathname.split('/').filter(Boolean).map(segment => {
+    try { return decodeURIComponent(segment) } catch { return segment }
+  })
+  const routeSegments: Record<string, readonly string[]> = {
+    chatgpt: ['c'],
+    gemini: ['app'],
+    grok: ['c'],
+    perplexity: ['search'],
+    deepseek: ['s'],
+    kimi: ['chat', 'c'],
+    qwen: ['c', 'chat'],
+    chathub: ['chat'],
+    claude: ['chat'],
+    zai: ['c', 'chat'],
+    aistudio: ['prompts'],
+  }
+  const routeTokens = new Set(Object.values(routeSegments).flat())
+  const id = routeSegments[platformId]
+    ?.map(route => {
+      const index = segments.lastIndexOf(route)
+      const candidate = index >= 0 ? segments[index + 1] : undefined
+      return candidate && !routeTokens.has(candidate) ? candidate : undefined
+    })
+    .find(value => value && value !== 'new_chat' && value !== 'new')
+  if (id) return id
+  if (platformId === 'chatgpt' || platformId === 'aistudio') return 'new'
+  return 'main'
 }
 
 export async function getActiveWebConversationId(debugPort: number, platformId: string): Promise<string> {
@@ -1659,7 +1858,7 @@ export async function getActiveWebConversationId(debugPort: number, platformId: 
   if (!response.ok) throw new Error(`Could not inspect Chrome tabs on port ${debugPort}: HTTP ${response.status}`)
   const targets = await response.json() as Array<{ type?: unknown; url?: unknown }>
   const platformHost = new URL(platform.url).hostname
-  const page = targets.find(target => {
+  const pages = targets.filter(target => {
     if (target.type !== 'page' || typeof target.url !== 'string') return false
     try {
       const hostname = new URL(target.url).hostname
@@ -1672,10 +1871,19 @@ export async function getActiveWebConversationId(debugPort: number, platformId: 
       return false
     }
   })
-  if (!page || typeof page.url !== 'string') {
+  if (!pages.length) {
     throw new Error(`No ${platformId} page found on Chrome port ${debugPort} while resolving the current conversation.`)
   }
-  return getWebConversationIdFromUrl(platformId, page.url)
+  const conversationIds = pages.map(page => getWebConversationIdFromUrl(platformId, page.url as string))
+  const uniqueConversationIds = new Set(conversationIds)
+  const identityIsAmbiguous = uniqueConversationIds.size > 1 ||
+    (pages.length > 1 && conversationIds.some(id => id === 'main' || id === 'new'))
+  if (identityIsAmbiguous) {
+    throw new Error(
+      `Multiple ${platformId} conversations are open on Chrome port ${debugPort}; the active conversation cannot be identified safely.`,
+    )
+  }
+  return conversationIds[0]!
 }
 
 export function shutdownWebRelay(): void {

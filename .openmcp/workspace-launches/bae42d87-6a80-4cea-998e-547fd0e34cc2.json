@@ -1,0 +1,1 @@
+{"id":"bae42d87-6a80-4cea-998e-547fd0e34cc2","status":"succeeded","createdAt":1793730658892,"target":"master","platformId":"master","request":{"type":"launch","target":"master","platformId":"master","masterSessionSourceIds":["empresarioarena"],"prepareSuperAssistant":true,"registerAsWorkspaceWorker":false},"finishedAt":1793730812441}

@@ -1,4 +1,5 @@
-import { formatDescriptionWithSource } from './commands.js'
+import { formatDescriptionWithSource } from './utils/commandDescription.js'
+import { describe, expect, test } from 'bun:test'
 
 describe('formatDescriptionWithSource', () => {
   test('returns empty text for prompt commands missing a description', () => {

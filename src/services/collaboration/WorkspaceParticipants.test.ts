@@ -2,6 +2,31 @@ import { describe, expect, test } from 'bun:test'
 import { WorkspaceParticipants } from './WorkspaceParticipants.js'
 
 describe('WorkspaceParticipants', () => {
+  test('distinguishes MCP self-registration from Workspace-managed local instances', () => {
+    const workspace = new WorkspaceParticipants()
+    const managed = workspace.joinLocalInstance({
+      id: 'workspace-local-worker',
+      provider: 'antigravity',
+      displayName: 'Antigravity (local)',
+      capabilities: ['code', 'chat'],
+      instanceMode: 'attached',
+    })
+    expect(managed).toMatchObject({
+      origin: 'workspace-managed-local',
+      workspaceInstanceMode: 'attached',
+    })
+    expect(() => workspace.join({
+      id: 'workspace-local-worker',
+      provider: 'untrusted-provider',
+      displayName: 'Spoofed participant',
+    })).toThrow('belongs to a Workspace-managed local instance')
+    expect(workspace.listParticipants()[0]).toMatchObject({
+      id: 'workspace-local-worker',
+      origin: 'workspace-managed-local',
+      displayName: 'Antigravity (local)',
+    })
+  })
+
   test('registers IDE agents, tracks heartbeat status, and reports stale agents offline', () => {
     let now = 1000
     const workspace = new WorkspaceParticipants(() => now)
@@ -113,5 +138,91 @@ describe('WorkspaceParticipants', () => {
     expect(workspace.listMessages()).toContainEqual(message)
     expect(events).toEqual(['message'])
     expect(() => workspace.postMessage(participant.id, ' '.repeat(4001))).toThrow('text must contain')
+  })
+
+  test('expires only old pending tasks of the selected participant', () => {
+    let now = 1000
+    const workspace = new WorkspaceParticipants(() => now)
+    workspace.join({ id: 'agent-one', provider: 'test', displayName: 'Agent One' })
+    workspace.join({ id: 'agent-two', provider: 'test', displayName: 'Agent Two' })
+    const claimed = workspace.assignTask('agent-one', 'Claimed work')
+    workspace.claimTasks('agent-one')
+    const old = workspace.assignTask('agent-one', 'Old work')
+    const other = workspace.assignTask('agent-two', 'Other participant work')
+    now += 10_000
+    const recent = workspace.assignTask('agent-one', 'Recent work')
+    const byId = (id: string) => workspace.listTasks().find(task => task.id === id)
+
+    const expired = workspace.expirePendingTasks('agent-one', 10_000)
+
+    expect(expired.map(task => task.id)).toEqual([old.id])
+    expect(byId(old.id)).toMatchObject({ status: 'failed', completedAt: now })
+    expect(byId(old.id)?.error).toContain('Expired')
+    expect(byId(old.id)?.response).toBeUndefined()
+    expect(byId(claimed.id)?.status).toBe('claimed')
+    expect(byId(recent.id)?.status).toBe('pending')
+    expect(byId(other.id)?.status).toBe('pending')
+    expect(workspace.expirePendingTasks('unknown-agent', 10_000)).toEqual([])
+  })
+
+  test('expires a pending task exactly at the age limit and not one millisecond earlier', () => {
+    let now = 5000
+    const workspace = new WorkspaceParticipants(() => now)
+    workspace.join({ id: 'agent-one', provider: 'test', displayName: 'Agent One' })
+    const task = workspace.assignTask('agent-one', 'Do work')
+
+    now = 5000 + 9_999
+    expect(workspace.expirePendingTasks('agent-one', 10_000)).toEqual([])
+    expect(workspace.listTasks()[0].status).toBe('pending')
+
+    now = 5000 + 10_000
+    expect(workspace.expirePendingTasks('agent-one', 10_000).map(item => item.id)).toEqual([task.id])
+    expect(workspace.listTasks()[0].status).toBe('failed')
+  })
+
+  test('an expired task cannot be claimed, completed, or expired again', () => {
+    let now = 1000
+    const workspace = new WorkspaceParticipants(() => now)
+    workspace.join({ id: 'agent-one', provider: 'test', displayName: 'Agent One' })
+    const task = workspace.assignTask('agent-one', 'Do work')
+    now += 10_000
+
+    expect(workspace.expirePendingTasks('agent-one', 10_000)).toHaveLength(1)
+    expect(workspace.expirePendingTasks('agent-one', 10_000)).toEqual([])
+    expect(workspace.claimTasks('agent-one')).toEqual([])
+    expect(() => workspace.completeTask({
+      participantId: 'agent-one',
+      taskId: task.id,
+      response: 'Too late',
+    })).toThrow('is not claimed')
+    expect(workspace.listTasks()[0].status).toBe('failed')
+    expect(workspace.listTasks()[0].response).toBeUndefined()
+  })
+
+  test('expiring tasks notifies subscribers with task events, posts no message, and returns copies', () => {
+    let now = 1000
+    const workspace = new WorkspaceParticipants(() => now)
+    workspace.join({ id: 'agent-one', provider: 'test', displayName: 'Agent One' })
+    workspace.assignTask('agent-one', 'First work')
+    workspace.assignTask('agent-one', 'Second work')
+    now += 10_000
+    const events: string[] = []
+    workspace.subscribe(event => events.push(event.type))
+
+    const expired = workspace.expirePendingTasks('agent-one', 10_000)
+
+    expect(expired).toHaveLength(2)
+    expect(events).toEqual(['task', 'task'])
+    expect(workspace.listMessages()).toEqual([])
+    expired[0].status = 'completed'
+    expect(workspace.listTasks().every(task => task.status === 'failed')).toBe(true)
+  })
+
+  test('rejects invalid maximum ages when expiring pending tasks', () => {
+    const workspace = new WorkspaceParticipants()
+    for (const maxAgeMs of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => workspace.expirePendingTasks('agent-one', maxAgeMs)).toThrow('maxAgeMs must be')
+    }
+    expect(() => workspace.expirePendingTasks('agent-one', '10' as unknown as number)).toThrow('maxAgeMs must be')
   })
 })

@@ -11,6 +11,7 @@
 import { readFileSync, readdirSync, writeFileSync, cpSync, existsSync } from 'fs'
 import { join } from 'path'
 import { noTelemetryPlugin } from './no-telemetry-plugin'
+import { packageWorkspaceJoinExtension } from './packageWorkspaceJoinExtension'
 
 const pkg = JSON.parse(readFileSync('./package.json', 'utf-8'))
 const version = pkg.version
@@ -106,18 +107,18 @@ function restoreModifiedFiles() {
   modifiedFiles.clear()
 }
 
-preProcessFeatureFlags(join(import.meta.dir, '..', 'src'))
-const numModified = modifiedFiles.size
-
-// Restore source files on abrupt termination (Ctrl+C, kill, etc.)
-for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(signal, () => {
-    restoreModifiedFiles()
-    process.exit(signal === 'SIGINT' ? 130 : 143)
-  })
-}
-
+let numModified = 0
 try {
+  preProcessFeatureFlags(join(import.meta.dir, '..', 'src'))
+  numModified = modifiedFiles.size
+
+  // Restore source files on abrupt termination (Ctrl+C, kill, etc.)
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, () => {
+      restoreModifiedFiles()
+      process.exit(signal === 'SIGINT' ? 130 : 143)
+    })
+  }
 
 const result = await Bun.build({
   entrypoints: ['./src/entrypoints/cli.tsx'],
@@ -485,13 +486,19 @@ if (!result.success) {
   console.log(`✓ Built openclaude v${version} → dist/cli.mjs`)
 
   // Copy workspace views and their shared launch dialog to dist/
-  const webUiFiles = ['workspace.html', 'workspace-canvas.html', 'launchDialog.js', 'workspaceLayout.js']
+  const webUiFiles = ['workspace.html', 'workspace-canvas.html', 'launchDialog.js', 'workspaceLayout.js', 'orchestratorCard.js', 'sessionContext.js', 'workspaceCore.js', 'workspaceComponents.js', 'workspaceStyles.css', 'projectDocs.js']
   for (const file of webUiFiles) {
     const webUiSrc = join('src', 'services', 'webUI', file)
     if (existsSync(webUiSrc)) {
       cpSync(webUiSrc, join('dist', file))
       console.log(`  📄 Copied ${file} → dist/`)
     }
+  }
+  const workspaceJoinExtension = join('vscode-extension', 'openmcp-workspace-join')
+  if (existsSync(join(workspaceJoinExtension, 'package.json'))) {
+    const vsixPath = join('dist', 'openmcp-workspace-join.vsix')
+    await packageWorkspaceJoinExtension(workspaceJoinExtension, vsixPath)
+    console.log('  📦 Packaged OpenMCP Workspace Join → dist/openmcp-workspace-join.vsix')
   }
 }
 

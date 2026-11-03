@@ -11,6 +11,11 @@ class FakeElement {
   inputValue = ''
   clicked = false
   dispatchedEvents: string[] = []
+  attributes = new Map<string, string>()
+  form: FakeElement | null = null
+  buttons: FakeElement[] = []
+  type = ''
+  title = ''
 
   get value(): string {
     return this.inputValue
@@ -38,8 +43,18 @@ class FakeElement {
     return null
   }
 
-  getAttribute(): null {
-    return null
+  querySelectorAll(selector: string): FakeElement[] {
+    return selector.toLowerCase().includes('send') || selector.includes('type="submit"')
+      ? this.buttons
+      : []
+  }
+
+  closest(selector: string): FakeElement | null {
+    return selector === 'form' ? this.form : null
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null
   }
 
   dispatchEvent(event: Event): boolean {
@@ -293,9 +308,14 @@ describe('Arena Direct platform adapter', () => {
     const disabledButton = new FakeElement('BUTTON', 'disabled-send')
     disabledButton.disabled = true
     const visibleButton = new FakeElement('BUTTON', 'arena-send')
+    visibleButton.attributes.set('aria-label', 'Send message')
+    const form = new FakeElement('FORM', 'arena-form')
+    form.buttons = [hiddenButton, disabledButton, visibleButton]
+    const visibleInput = new FakeElement('TEXTAREA', 'arena-composer')
+    visibleInput.form = form
     const documentValue = {
       querySelectorAll: (selector: string) =>
-        selector.includes('Send message') ? [hiddenButton, disabledButton, visibleButton] : [],
+        selector.includes('textarea[name="message"]') ? [visibleInput] : [],
     }
     installPage(documentValue)
 
@@ -305,6 +325,22 @@ describe('Arena Direct platform adapter', () => {
     expect(hiddenButton.clicked).toBe(false)
     expect(disabledButton.clicked).toBe(false)
     expect(visibleButton.clicked).toBe(true)
+  })
+
+  test('uses the Arena composer form instead of a localized placeholder', () => {
+    const visibleInput = new FakeElement('TEXTAREA', 'arena-composer')
+    const documentValue = {
+      querySelectorAll: (selector: string) =>
+        selector.includes('textarea[name="message"]') ? [visibleInput] : [],
+    }
+    installPage(documentValue)
+
+    const result = Function(
+      `return (${buildInsertScript(getAdapter('arena'), 'localized-arena-prompt')})`,
+    )()
+
+    expect(result).toBe(true)
+    expect(visibleInput.inputValue).toBe('localized-arena-prompt')
   })
 
   test('does not report insertion or submission when Arena controls are unavailable', () => {

@@ -2491,7 +2491,7 @@ async function run(): Promise<CommanderCommand> {
           process.stderr.write('[Conexión] Se usa un puente ya abierto por otro proceso; su cierre se gestiona desde ese proceso.\n');
         }
       } catch (error) {
-        process.stderr.write(`[Conexión] No se pudo iniciar el puente local: ${error instanceof Error ? error.message : String(error)}. Abre /mcp y selecciona Conexión con SuperAssistant para reintentar.\n`);
+        process.stderr.write(`[Conexión] No se pudo sincronizar el estado del puente local: ${error instanceof Error ? error.message : String(error)}.\n`);
       }
     }
     void logTenguInit({

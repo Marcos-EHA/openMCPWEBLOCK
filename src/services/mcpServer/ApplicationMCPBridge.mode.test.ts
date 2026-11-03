@@ -31,16 +31,23 @@ describe('MCP bridge mode policy', () => {
     expect(events).toEqual([])
     expect(bridge.status().state).toBe('stopped')
   })
-  it('starts in Web without a browser', async () => {
+  it('does not start implicitly in Web mode', async () => {
     const { bridge, events } = setup()
     await bridge.syncMode('web')
+    expect(events).toEqual([])
+    expect(bridge.status().state).toBe('stopped')
+  })
+  it('starts explicitly after a Workspace invitation is requested', async () => {
+    const { bridge, events } = setup()
+    await bridge.syncMode('web')
+    await bridge.start(() => true)
     expect(events).toEqual(['start'])
     expect(bridge.status().state).toBe('owned')
   })
   for (const mode of ['api', 'local']) {
-    it(`closes the owned server when changing Web to ${mode}`, async () => {
+    it(`closes the explicitly owned server when changing Web to ${mode}`, async () => {
       const { bridge, events } = setup()
-      await bridge.syncMode('web')
+      await bridge.start()
       await bridge.syncMode(mode)
       expect(events).toEqual(['start', 'stop'])
       expect(bridge.status().state).toBe('stopped')
@@ -49,7 +56,7 @@ describe('MCP bridge mode policy', () => {
   it('serializes rapid mode transitions and finishes stopped in Local', async () => {
     const { bridge, events } = setup()
     await Promise.all(['api', 'web', 'api', 'web', 'local'].map(mode => bridge.syncMode(mode)))
-    expect(events).toEqual(['start', 'stop', 'start', 'stop'])
+    expect(events).toEqual([])
     expect(bridge.status().state).toBe('stopped')
   })
   it('notifies only effective mode changes from the shared config writer', () => {
@@ -79,7 +86,7 @@ describe('MCP bridge mode policy', () => {
       saveCurrentProjectConfig(config => ({ ...config, mcpExecutionMode: 'web' }))
       saveCurrentProjectConfig(config => ({ ...config, mcpExecutionMode: 'local' }))
       await Promise.all(pending)
-      expect(events).toEqual(['start', 'stop'])
+      expect(events).toEqual([])
       expect(bridge.status().state).toBe('stopped')
     } finally {
       unsubscribe()

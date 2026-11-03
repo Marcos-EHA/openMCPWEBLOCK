@@ -3,7 +3,7 @@ import type { WebRelayCoordinatorEvent } from './WebRelayCoordinator.js'
 import { isRoutableWebRelayAgent } from './isRoutableWebRelayAgent.js'
 
 export type WebRelayActivityStatus = 'running' | 'complete' | 'partial' | 'failed'
-export type WebRelayAgentActivityStatus = 'waiting' | 'working' | 'complete' | 'error' | 'idle'
+export type WebRelayAgentActivityStatus = 'waiting' | 'working' | 'complete' | 'error' | 'uncertain' | 'blocked' | 'idle'
 
 export interface WebRelayAgentActivity {
   agentId: string
@@ -127,6 +127,19 @@ export function applyWebRelayActivityEvent(
           stage: 'Falló la consulta',
           error: event.error,
         })
+      case 'worker-uncertain':
+      case 'coordinator-uncertain':
+        return updateAgent(task, event.agentId, {
+          status: 'uncertain',
+          stage: 'Entrega sin confirmar; inspecciona la conversación antes de reintentar',
+          error: event.error,
+        })
+      case 'worker-blocked':
+        return updateAgent(task, event.agentId, {
+          status: 'blocked',
+          stage: 'Bloqueado por dependencia',
+          error: event.reason,
+        })
       case 'review-started':
         return updateAgent(task, event.agentId, {
           status: 'working',
@@ -144,6 +157,8 @@ export function applyWebRelayActivityEvent(
           stage: 'Falló la revisión',
           error: event.error,
         })
+      default:
+        return task
     }
   }))
 }

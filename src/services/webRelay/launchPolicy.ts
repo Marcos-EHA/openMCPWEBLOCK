@@ -7,7 +7,7 @@ export interface RequestedRelay {
 
 export interface RelayLaunchCoordinationOptions {
   purpose: 'agent' | 'user'
-  orchestratorBrain: 'api' | 'web'
+  orchestratorBrain: 'api' | 'web' | 'local'
   coordinateTasks?: boolean
   launchCoordinator?: boolean
 }
@@ -17,8 +17,46 @@ export interface RelayLaunchCoordination {
   launchCoordinator: boolean
 }
 
+export const APPROX_PROCESS_MEMORY_BYTES = 1536 * 1024 * 1024
+export const MIN_FREE_MEMORY_RESERVE_BYTES = 1024 * 1024 * 1024
+
+export interface LaunchMemoryAssessment {
+  instanceCount: number
+  estimatedBytes: number
+  requiredFreeBytes: number
+  lowMemory: boolean
+}
+
+export function assessLaunchMemory(freeBytes: number, instanceCount: number): LaunchMemoryAssessment {
+  if (!Number.isSafeInteger(freeBytes) || freeBytes < 0) {
+    throw new Error('Available memory must be a non-negative safe integer.')
+  }
+  if (!Number.isSafeInteger(instanceCount) || instanceCount < 0) {
+    throw new Error('Launch instance count must be a non-negative safe integer.')
+  }
+  const estimatedBytes = instanceCount * APPROX_PROCESS_MEMORY_BYTES
+  const requiredFreeBytes = MIN_FREE_MEMORY_RESERVE_BYTES + estimatedBytes
+  return {
+    instanceCount,
+    estimatedBytes,
+    requiredFreeBytes,
+    lowMemory: instanceCount > 0 && freeBytes < requiredFreeBytes,
+  }
+}
+
 export function isWebCoordinatorRole(role: string | undefined): boolean {
   return role === 'primary' || /^orchestrator-\d+$/.test(role ?? '')
+}
+
+export function hasRequiredLaunchRoles(
+  agents: AgentState[],
+  launchCoordinator: boolean,
+  requireWorker = true,
+): boolean {
+  return !launchCoordinator || (
+    agents.some(agent => isWebCoordinatorRole(agent.role)) &&
+    (!requireWorker || agents.some(agent => agent.role?.startsWith('worker-') === true))
+  )
 }
 
 export function resolveRelayLaunchCoordination(
@@ -35,11 +73,11 @@ export function resolveRelayLaunchCoordination(
   if (orchestratorBrain === 'web' && options.launchCoordinator === false) {
     throw new Error('The Web orchestrator requires a dedicated Relay coordinator.')
   }
-  if (orchestratorBrain === 'api' && options.launchCoordinator === true) {
-    throw new Error('The API orchestrator does not reserve a Relay; all launched instances are workers.')
+  if (orchestratorBrain !== 'web' && options.launchCoordinator === true) {
+    throw new Error('API and local orchestrators do not reserve a Relay; all launched instances are workers.')
   }
   const coordinateTasks = options.coordinateTasks ?? (
-    orchestratorBrain === 'api' || options.launchCoordinator !== false
+    orchestratorBrain !== 'web' || options.launchCoordinator !== false
   )
   if (!coordinateTasks) {
     throw new Error('Agent mode always requires an orchestrator. Choose the API brain or launch a dedicated Web coordinator.')
@@ -83,6 +121,9 @@ export function selectConfiguredReadyRelays(
 export function getMinimumRelayCount(
   purpose: 'agent' | 'user',
   launchCoordinator = true,
+  requireWorker = true,
 ): number {
-  return purpose === 'agent' && launchCoordinator ? 2 : 1
+  if (purpose === 'user') return 1
+  if (launchCoordinator) return requireWorker ? 2 : 1
+  return requireWorker ? 1 : 0
 }

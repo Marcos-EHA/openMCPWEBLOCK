@@ -14,11 +14,12 @@ const AGENT_RESPONSE = '[aria-label="Agent response"]'
 interface AntigravityTab {
   id: string
   url: string
+  webSocketDebuggerUrl?: string
 }
 
 export interface AntigravityCDPConnection {
   listTabs(): Promise<AntigravityTab[]>
-  connect(tabId: string): Promise<void>
+  connect(tabId: string, webSocketDebuggerUrl?: string): Promise<void>
   send(method: string, params?: Record<string, unknown>): Promise<any>
   evaluate(expression: string): Promise<unknown>
   close(): void
@@ -37,6 +38,10 @@ export interface AntigravityControllerDependencies {
 export interface AntigravityConversationState {
   conversationId: string
   model: string
+}
+
+export interface AntigravityConversationDetails extends AntigravityConversationState {
+  availableModels: string[]
 }
 
 export interface AntigravitySendResult extends AntigravityConversationState {
@@ -76,10 +81,7 @@ function getWindowsPortOwner(port: number): Promise<number> {
     throw new Error('Antigravity process-to-DevTools verification is currently supported on Windows only.')
   }
   return new Promise((resolve, reject) => {
-    const command =
-      `$owners = @(Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction Stop | ` +
-      'Select-Object -ExpandProperty OwningProcess -Unique); $owners -join \',\''
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+    execFile('netstat.exe', ['-ano', '-p', 'tcp'], {
       timeout: 5000,
       windowsHide: true,
     }, (error, stdout, stderr) => {
@@ -87,12 +89,19 @@ function getWindowsPortOwner(port: number): Promise<number> {
         reject(new Error(`Could not verify the Antigravity DevTools process: ${stderr.trim() || error.message}`))
         return
       }
-      const owners = stdout.trim().split(',').filter(Boolean).map(Number)
-      if (owners.length !== 1 || !Number.isInteger(owners[0]) || owners[0] <= 0) {
+      const owners = new Set<number>()
+      for (const line of stdout.split(/\r?\n/)) {
+        const columns = line.trim().split(/\s+/)
+        if (columns[0]?.toUpperCase() !== 'TCP' || columns[3]?.toUpperCase() !== 'LISTENING') continue
+        const localPort = Number(columns[1]?.slice(columns[1].lastIndexOf(':') + 1))
+        const pid = Number(columns.at(-1))
+        if (localPort === port && Number.isInteger(pid) && pid > 0) owners.add(pid)
+      }
+      if (owners.size !== 1) {
         reject(new Error('Antigravity DevTools port is not owned by exactly one local process.'))
         return
       }
-      resolve(owners[0])
+      resolve([...owners][0])
     })
   })
 }
@@ -126,7 +135,7 @@ async function withAntigravityPage<T>(
       }
     })
     if (!tab) throw new Error('The selected Antigravity process has no local application page open.')
-    await connection.connect(tab.id)
+    await connection.connect(tab.id, tab.webSocketDebuggerUrl)
     await connection.send('Page.enable')
     await connection.send('Runtime.enable')
     return await action(connection, new URL(tab.url).origin)
@@ -156,10 +165,13 @@ async function selectConversation(
   hasConversation: (id: string) => Promise<boolean>,
 ): Promise<string> {
   if (conversationId === NEW_ANTIGRAVITY_CONVERSATION) {
-    await connection.send('Page.navigate', { url: new URL('/', origin).toString() })
-    await waitForPageState(
+    const currentPath = await connection.evaluate('location.pathname')
+    if (currentPath === '/') return ''
+    await navigateToConversationRoute(
       connection,
-      `location.pathname === '/' && Boolean(document.querySelector('${MESSAGE_INPUT}'))`,
+      origin,
+      '/',
+      `Boolean(document.querySelector('${MESSAGE_INPUT}')?.isContentEditable)`,
       'new conversation route and message composer',
     )
     return ''
@@ -171,16 +183,56 @@ async function selectConversation(
   if (!(await hasConversation(conversationId))) {
     throw new Error('That conversation ID is not present in Antigravity history; refresh the list and choose a current chat.')
   }
-  const targetUrl = new URL(`/c/${encodeURIComponent(conversationId)}`, origin).toString()
-  await connection.send('Page.navigate', { url: targetUrl })
   const expectedPath = `/c/${encodeURIComponent(conversationId)}`
-  await waitForPageState(
+  const currentPath = await connection.evaluate('location.pathname')
+  if (currentPath === expectedPath &&
+    await connection.evaluate(`Boolean(document.querySelector('${MESSAGE_INPUT}')?.isContentEditable)`)) {
+    return conversationId
+  }
+  await navigateToConversationRoute(
     connection,
-    `location.pathname === ${JSON.stringify(expectedPath)} && ` +
-      `Boolean(document.querySelector('${MESSAGE_INPUT}')?.isContentEditable)`,
+    origin,
+    expectedPath,
+    `Boolean(document.querySelector('${MESSAGE_INPUT}')?.isContentEditable)`,
     'the selected conversation and message composer',
   )
   return conversationId
+}
+
+async function navigateToConversationRoute(
+  connection: AntigravityCDPConnection,
+  origin: string,
+  targetPath: string,
+  readyState: string,
+  description: string,
+): Promise<void> {
+  const readyExpression =
+    `location.pathname === ${JSON.stringify(targetPath)} && ${readyState}`
+  const linked = await connection.evaluate(
+    `(()=>{const link=[...document.querySelectorAll('a[href]')].find(` +
+      `candidate=>candidate.getAttribute('href')===${JSON.stringify(targetPath)});` +
+      `if(!link)return false;link.click();return true})()`,
+  )
+  if (linked === true) {
+    await waitForPageState(connection, readyExpression, description)
+    return
+  }
+
+  const routed = await connection.evaluate(
+    `(()=>{history.pushState({},'',${JSON.stringify(targetPath)});` +
+      `window.dispatchEvent(new PopStateEvent('popstate'));return true})()`,
+  )
+  if (routed !== true) throw new Error('Antigravity could not change to the selected conversation route.')
+  try {
+    await waitForPageState(connection, readyExpression, description, 3000)
+  } catch (error) {
+    if (!(error instanceof Error) ||
+      error.message !== `Antigravity did not reach the expected state: ${description}.`) {
+      throw error
+    }
+    await connection.send('Page.navigate', { url: new URL(targetPath, origin).toString() })
+    await waitForPageState(connection, readyExpression, description)
+  }
 }
 
 async function readSelectedModel(connection: AntigravityCDPConnection): Promise<string> {
@@ -192,6 +244,125 @@ async function readSelectedModel(connection: AntigravityCDPConnection): Promise<
     throw new Error('Antigravity did not expose its selected model; no prompt was sent.')
   }
   return model.replace(/^Select model, current:\s*/i, '').trim()
+}
+
+const MODEL_PANEL_SELECTOR = '[data-testid="model-selector-panel"]'
+const MODEL_ITEM_SELECTOR = '[role="menuitem"]'
+
+function modelOptionsExpression(): string {
+  return `(()=>{const visible=el=>{const r=el.getBoundingClientRect();` +
+    `return r.width>0&&r.height>0&&getComputedStyle(el).visibility!=='hidden'};` +
+    `const trigger=document.querySelector('${MODEL_SELECTOR}');` +
+    `const panel=document.querySelector('${MODEL_PANEL_SELECTOR}');` +
+    `if(trigger?.getAttribute('aria-expanded')!=='true'||!panel||!visible(panel))return JSON.stringify([]);` +
+    `const items=[...panel.querySelectorAll('${MODEL_ITEM_SELECTOR}')].filter(el=>visible(el)&&` +
+    `(el.getAttribute('data-testid')==='model-selector-item'||` +
+    `el.querySelector('[data-testid="model-selector-effort-group"]')));` +
+    `const labels=items.filter(el=>el.getAttribute('aria-disabled')!=='true'&&!el.hasAttribute('data-disabled'))` +
+    `.map(el=>el.getAttribute('data-model-label')||el.innerText||el.textContent||'')` +
+    `.map(label=>label.replace(/\\bNotice\\b/g,'').replace(/\\bUnavailable\\b/g,'')` +
+    `.replace(/\\s+/g,' ').trim())` +
+    `.filter(label=>label&&!/^no model selected$/i.test(label)&&!/^select model/i.test(label));` +
+    `return JSON.stringify([...new Set(labels)])})()`
+}
+
+async function withModelMenu<T>(
+  connection: AntigravityCDPConnection,
+  readMenu: () => Promise<T>,
+): Promise<T> {
+  const opened = await connection.evaluate(
+    `(()=>{const selector=document.querySelector('${MODEL_SELECTOR}');if(!selector)return null;` +
+    `const wasOpen=selector.getAttribute('aria-expanded')==='true';` +
+    `if(!wasOpen)selector.click();return !wasOpen})()`,
+  )
+  if (typeof opened !== 'boolean') throw new Error('Antigravity model selector is unavailable.')
+  try {
+    await waitForPageState(
+      connection,
+      `(()=>{const selector=document.querySelector('${MODEL_SELECTOR}');` +
+        `const panel=document.querySelector('${MODEL_PANEL_SELECTOR}');` +
+        `if(selector?.getAttribute('aria-expanded')!=='true'||!panel)return false;` +
+        `const rect=panel.getBoundingClientRect();const style=getComputedStyle(panel);` +
+        `return rect.width>0&&rect.height>0&&style.visibility!=='hidden'&&` +
+        `style.pointerEvents!=='none'&&[...panel.querySelectorAll('${MODEL_ITEM_SELECTOR}')].some(el=>` +
+        `(el.getAttribute('data-testid')==='model-selector-item'||` +
+        `el.querySelector('[data-testid="model-selector-effort-group"]'))&&` +
+        `el.getAttribute('aria-disabled')!=='true'&&!el.hasAttribute('data-disabled'))})()`,
+      'selectable models',
+      3000,
+    )
+    return await readMenu()
+  } finally {
+    await connection.evaluate(
+      `(()=>{const selector=document.querySelector('${MODEL_SELECTOR}');` +
+        `if(selector?.getAttribute('aria-expanded')==='true')selector.click();return true})()`,
+    )
+  }
+}
+
+async function readAvailableModels(connection: AntigravityCDPConnection): Promise<string[]> {
+  const raw = await withModelMenu(connection, () => connection.evaluate(modelOptionsExpression()))
+  return parseAvailableModels(raw)
+}
+
+async function selectModel(
+  connection: AntigravityCDPConnection,
+  expectedModel: string,
+): Promise<string[]> {
+  const result = await withModelMenu(connection, async () => {
+    const models = await readAvailableModelsFromOpenMenu(connection)
+    if (!models.includes(expectedModel)) return { selected: false, models }
+    const click = await connection.evaluate(
+      `(()=>{const trigger=document.querySelector('${MODEL_SELECTOR}');` +
+      `const panel=document.querySelector('${MODEL_PANEL_SELECTOR}');` +
+      `if(trigger?.getAttribute('aria-expanded')!=='true'||!panel)return false;` +
+      `const items=[...panel.querySelectorAll('${MODEL_ITEM_SELECTOR}')].filter(el=>` +
+      `(el.getAttribute('data-testid')==='model-selector-item'||` +
+      `el.querySelector('[data-testid="model-selector-effort-group"]')));` +
+      `const label=el=>(el.getAttribute('data-model-label')||el.innerText||el.textContent||'')` +
+      `.replace(/\\bNotice\\b/g,'').replace(/\\bUnavailable\\b/g,'').replace(/\\s+/g,' ').trim();` +
+      `const target=items.find(el=>el.getAttribute('aria-disabled')!=='true'&&` +
+      `!el.hasAttribute('data-disabled')&&label(el)===${JSON.stringify(expectedModel)});` +
+      `if(!target)return false;target.click();return true})()`,
+    )
+    return { selected: click === true, models }
+  })
+  if (!result.selected) {
+    throw new Error(
+      result.models.length
+        ? `Antigravity no ofrece el modelo "${expectedModel}" en esta conversación. Modelos disponibles: ${result.models.join(', ')}.`
+        : 'Antigravity no expuso modelos seleccionables para esta conversación.',
+    )
+  }
+  await waitForPageState(
+    connection,
+    `(()=>{const selector=document.querySelector('${MODEL_SELECTOR}');` +
+      `const value=(selector?.getAttribute('aria-label')||selector?.textContent||'')` +
+      `.replace(/^Select model, current:\\s*/i,'').trim();return value===${JSON.stringify(expectedModel)}})()`,
+    `model ${expectedModel} to be selected`,
+  )
+  return result.models
+}
+
+async function readAvailableModelsFromOpenMenu(connection: AntigravityCDPConnection): Promise<string[]> {
+  const raw = await connection.evaluate(modelOptionsExpression())
+  return parseAvailableModels(raw)
+}
+
+function parseAvailableModels(raw: unknown): string[] {
+  if (typeof raw !== 'string') {
+    throw new Error('Antigravity did not expose its selectable models.')
+  }
+  let models: unknown
+  try {
+    models = JSON.parse(raw)
+  } catch {
+    throw new Error('Antigravity returned an invalid model list.')
+  }
+  if (!Array.isArray(models) || models.some(model => typeof model !== 'string')) {
+    throw new Error('Antigravity returned an invalid model list.')
+  }
+  return models
 }
 
 async function readAgentResponseState(
@@ -248,7 +419,9 @@ export async function openAntigravityConversation(
   instance: LocalInstance,
   conversationId: string,
   overrides: Partial<AntigravityControllerDependencies> = {},
-): Promise<AntigravityConversationState> {
+  model?: string,
+  includeAvailableModels = false,
+): Promise<AntigravityConversationDetails> {
   const deps = { ...dependencies, ...overrides }
   return withAntigravityPage(instance, async (connection, origin) => {
     const selectedId = await selectConversation(connection, origin, conversationId, deps.hasConversation)
@@ -257,7 +430,20 @@ export async function openAntigravityConversation(
       `Boolean(document.querySelector('${MODEL_SELECTOR}'))`,
       'the model selector',
     )
-    return { conversationId: selectedId, model: await readSelectedModel(connection) }
+    let availableModels: string[]
+    if (model !== undefined) {
+      if (!model.trim()) throw new Error('Select a non-empty Antigravity model.')
+      availableModels = await selectModel(connection, model)
+    } else if (includeAvailableModels) {
+      availableModels = await readAvailableModels(connection)
+    } else {
+      availableModels = []
+    }
+    return {
+      conversationId: conversationId === NEW_ANTIGRAVITY_CONVERSATION ? NEW_ANTIGRAVITY_CONVERSATION : selectedId,
+      model: await readSelectedModel(connection),
+      availableModels,
+    }
   }, overrides)
 }
 

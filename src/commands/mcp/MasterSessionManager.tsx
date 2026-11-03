@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Box, Text } from '../../ink.js'
 import { Spinner } from '../../components/Spinner.js'
-import { createMasterSessionSource, getMasterSessionSource, listMasterSessionSources } from '../../services/webRelay/session/MasterSessionRegistry.js'
+import { getMasterSessionSource, getOrCreateMasterSessionSource, listMasterSessionSources, removeMasterSessionSource } from '../../services/webRelay/session/MasterSessionRegistry.js'
 import { openMasterSessionSource } from '../../services/webRelay/session/MasterSessionController.js'
 import { sendMasterSessionPrompt } from '../../services/webRelay/session/MasterSessionConversation.js'
-import { SessionBroker } from '../../services/webRelay/session/SessionBroker.js'
+import { closeMasterSession, SessionBroker } from '../../services/webRelay/session/SessionBroker.js'
 import { parseMasterSessionAddArgs } from '../../services/webRelay/session/masterSessionArgs.js'
 
 type Props = {
@@ -25,20 +25,43 @@ export function MasterSessionManager({ args, onComplete }: Props) {
         if (action === 'add') {
           const addArgs = args.trim().slice('add'.length).trim()
           const { name, platformId } = parseMasterSessionAddArgs(addArgs, listMasterSessionSources())
-          const source = createMasterSessionSource(name, platformId)
+          const { source, created } = getOrCreateMasterSessionSource(name, platformId)
           let result
           try {
-            result = await openMasterSessionSource(source.id)
+            result = await openMasterSessionSource(source.id, {
+              resumePreviousConversation: !created,
+            })
           } catch (caught) {
+            const preparationError = caught instanceof Error ? caught.message : String(caught)
+            let recoveryGuidance =
+              `Comprueba el estado de la pestaña del perfil y vuelve a intentar con ` +
+              `/mcp master-session open ${source.id}.`
+            if (source.platformId === 'arena') {
+              try {
+                const status = await SessionBroker.getInstance().getMasterStatus(source.id)
+                recoveryGuidance = status.canConverse
+                  ? `Arena Direct Chat está disponible; no se detectó un bloqueo del composer. ` +
+                    `La interfaz SA pudo no haber terminado de montarse. Reintenta con ` +
+                    `/mcp master-session open ${source.id} o repite el comando add con ese mismo nombre.`
+                  : `No se pudo confirmar que el composer de Arena esté listo. Revisa si la pestaña sigue ` +
+                    `cargando o muestra un inicio de sesión/desafío; después reintenta con ` +
+                    `/mcp master-session open ${source.id}.`
+              } catch (statusError) {
+                const statusErrorMessage = statusError instanceof Error
+                  ? statusError.message
+                  : String(statusError)
+                recoveryGuidance += ` No se pudo comprobar el estado de Arena: ${statusErrorMessage}.`
+              }
+            }
             throw new Error(
-              `Master Session "${source.name}" (${source.id}) was created and its window remains open, ` +
-              `but SuperAssistant could not be prepared: ${caught instanceof Error ? caught.message : String(caught)}. ` +
-              `Complete sign-in if needed, then retry with /mcp master-session open ${source.id}.`,
+              `La fuente Master Session "${source.name}" (${source.id}) quedó ${created ? 'registrada' : 'reutilizada'}, pero SuperAssistant ` +
+              `no terminó de prepararse: ${preparationError}. ${recoveryGuidance} ` +
+              `La fuente existente se reutilizará sin crear otro perfil.`,
             )
           }
           if (cancelled) return
           setMessage(
-            `Creada la fuente ${source.platformId} "${result.sourceName}" (${result.sourceId}) con SuperAssistant listo en el puerto ${result.debugPort}. ` +
+            `Fuente ${source.platformId} "${result.sourceName}" (${result.sourceId}) ${created ? 'registrada' : 'reutilizada'} con SuperAssistant listo en el puerto ${result.debugPort}. ` +
             `Inicia sesión en esa ventana; luego ejecuta /mcp master-session status ${result.sourceId}.`,
           )
           return
@@ -50,6 +73,18 @@ export function MasterSessionManager({ args, onComplete }: Props) {
           setMessage(
             `Abierta la fuente ${getMasterSessionSource(result.sourceId).platformId} "${result.sourceName}" ` +
             `(${result.sourceId}) con SuperAssistant listo en el puerto ${result.debugPort}.`,
+          )
+          return
+        }
+
+        if (action === 'remove' && rest[0]) {
+          const source = getMasterSessionSource(rest[0])
+          await closeMasterSession(source.id)
+          const removed = removeMasterSessionSource(source.id)
+          if (cancelled) return
+          setMessage(
+            `Fuente Master Session "${removed.name}" (${removed.id}) eliminada del registro. ` +
+            `Se cerró su ventana si estaba abierta; el perfil de Chrome se conserva en disco.`,
           )
           return
         }
@@ -75,9 +110,12 @@ export function MasterSessionManager({ args, onComplete }: Props) {
           const source = listMasterSessionSources().find(item => item.id === rest[0])
           if (!source) throw new Error(`Unknown Master Session source "${rest[0]}".`)
           if (cancelled) return
+          const accountState = source.platformId === 'arena' && status.canConverse
+            ? 'Direct Chat disponible; autenticación no verificada'
+            : status.hasValidSession ? 'cuenta autenticada' : status.reason ?? 'requiere inicio de sesión'
           setMessage(
             `${source.name} (${source.id}, ${source.platformId}): ${status.active ? 'Chrome abierto' : 'Chrome cerrado'}, ` +
-            `${status.hasValidSession ? 'cuenta autenticada' : status.reason ?? 'requiere inicio de sesión'}; ` +
+            `${accountState}; ` +
             `puerto ${status.debugPort ?? source.debugPort}.`,
           )
           return
@@ -93,7 +131,10 @@ export function MasterSessionManager({ args, onComplete }: Props) {
           ? 'No hay fuentes Master Session registradas.'
           : statuses.map(({ source, status }) =>
             `${source.name} (${source.id}, ${source.platformId}): ${status.active ? 'abierta' : 'cerrada'}, ` +
-            `${status.hasValidSession ? 'autenticada' : status.reason ?? 'requiere inicio de sesión'}, puerto ${status.debugPort ?? source.debugPort}`,
+            `${source.platformId === 'arena' && status.canConverse
+              ? 'Direct Chat disponible; autenticación no verificada'
+              : status.hasValidSession ? 'autenticada' : status.reason ?? 'requiere inicio de sesión'}, ` +
+            `puerto ${status.debugPort ?? source.debugPort}`,
           ).join('\n'))
       } catch (caught) {
         if (cancelled) return

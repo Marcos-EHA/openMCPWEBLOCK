@@ -29,6 +29,7 @@ import { SessionBroker } from './session/SessionBroker.js'
 import { copyChromeProfileToRelay, inspectChromeProfileCopy } from './session/ChromeProfileRegistry.js'
 import { parseExecutionDiagnostics, type ExecutionDiagnosticEvent } from './ExecutionDiagnostics.js'
 import { parseRelayConversationSnapshot } from './RelayConversationSnapshot.js'
+import { isArenaDirectChatPath } from './ArenaRoutes.js'
 import { getWebPlatformById } from '../../utils/webPlatforms.js'
 import type { SentinelConversationSnapshot } from './orchestration/types.js'
 
@@ -88,6 +89,7 @@ export async function waitForPlatformPageTarget(
   const platformHost = new URL(platform.url).hostname
   const deadline = Date.now() + timeoutMs
   let observedPageHosts: string[] = []
+  let observedPageRoutes: string[] = []
 
   do {
     const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
@@ -105,11 +107,23 @@ export async function waitForPlatformPageTarget(
         return []
       }
     })
+    observedPageRoutes = pages.flatMap(target => {
+      try {
+        const url = new URL(target.url)
+        return [platformId === 'arena' ? `${url.hostname}${url.pathname}` : url.hostname]
+      } catch {
+        return []
+      }
+    })
     const page = pages.find(target => {
       try {
         const hostname = new URL(target.url).hostname
-        return hostname === platformHost ||
-          hostname.endsWith(`.${platformHost}`) ||
+        const url = new URL(target.url)
+        const matchesHost = hostname === platformHost ||
+          hostname.endsWith(`.${platformHost}`)
+        const matchesArenaDirectRoute = platformId !== 'arena' ||
+          isArenaDirectChatPath(url.pathname)
+        return matchesHost && matchesArenaDirectRoute ||
           (platformId === 'chatgpt' &&
             (hostname === 'chatgpt.com' || hostname.endsWith('.chatgpt.com') ||
               hostname === 'chat.openai.com' || hostname.endsWith('.openai.com')))
@@ -127,7 +141,8 @@ export async function waitForPlatformPageTarget(
 
   throw new Error(
     `No ${platformId} page found on Chrome port ${debugPort} within ${timeoutMs}ms; ` +
-    `observed page hosts: ${observedPageHosts.length ? observedPageHosts.join(', ') : '(none)'}.`,
+    `observed page hosts: ${observedPageHosts.length ? observedPageHosts.join(', ') : '(none)'}; ` +
+    `observed page routes: ${observedPageRoutes.length ? observedPageRoutes.join(', ') : '(none)'}.`,
   )
 }
 
@@ -595,7 +610,7 @@ async function findSAExtensionIdFromManifest(debugPort: number): Promise<string 
         clearTimeout(timeout)
         resolve()
       })
-      browserSocket.once('error', error => {
+      browserSocket.once('error', (error: Error) => {
         clearTimeout(timeout)
         reject(error)
       })
@@ -698,6 +713,135 @@ async function findSAExtensionIdFromManifest(debugPort: number): Promise<string 
   }
 }
 
+async function getSAServiceWorkerManifest(
+  debugPort: number,
+  extensionId: string,
+): Promise<Record<string, unknown> | null> {
+  let browserWebSocketUrl: string
+  try {
+    const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`, {
+      signal: AbortSignal.timeout(3000),
+    })
+    if (!response.ok) return null
+    const version = await response.json() as { webSocketDebuggerUrl?: unknown }
+    if (typeof version.webSocketDebuggerUrl !== 'string') return null
+    browserWebSocketUrl = version.webSocketDebuggerUrl
+  } catch {
+    return null
+  }
+
+  const browserSocket: WebSocket = new WebSocket(browserWebSocketUrl)
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('CDP connection timed out')), 3000)
+      browserSocket.once('open', () => {
+        clearTimeout(timeout)
+        resolve()
+      })
+      browserSocket.once('error', (error: Error) => {
+        clearTimeout(timeout)
+        reject(error)
+      })
+    })
+
+    let nextMessageId = 1
+    const pending = new Map<number, {
+      resolve: (value: any) => void
+      reject: (error: Error) => void
+    }>()
+    browserSocket.on('message', (raw: Buffer) => {
+      try {
+        const message = JSON.parse(raw.toString())
+        if (typeof message.id !== 'number' || !pending.has(message.id)) return
+        const request = pending.get(message.id)!
+        pending.delete(message.id)
+        if (message.error) request.reject(new Error(JSON.stringify(message.error)))
+        else request.resolve(message.result)
+      } catch {
+        // Ignore unsolicited CDP notifications.
+      }
+    })
+    const send = (
+      method: string,
+      params: Record<string, unknown> = {},
+      sessionId?: string,
+    ): Promise<any> => {
+      const id = nextMessageId++
+      const payload: Record<string, unknown> = { id, method, params }
+      if (sessionId) payload.sessionId = sessionId
+      return new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          pending.delete(id)
+          reject(new Error(`CDP call ${method} timed out`))
+        }, 3000)
+        pending.set(id, {
+          resolve: value => {
+            clearTimeout(timeout)
+            resolve(value)
+          },
+          reject: error => {
+            clearTimeout(timeout)
+            reject(error)
+          },
+        })
+        browserSocket.send(JSON.stringify(payload))
+      })
+    }
+
+    const { targetInfos } = await send('Target.getTargets') as {
+      targetInfos?: Array<{ targetId?: string; type?: string; url?: string }>
+    }
+    const serviceWorker = targetInfos?.find(target =>
+      target.type === 'service_worker' &&
+      target.url?.startsWith(`chrome-extension://${extensionId}/`),
+    )
+    if (!serviceWorker?.targetId) return null
+
+    const attached = await send('Target.attachToTarget', {
+      targetId: serviceWorker.targetId,
+      flatten: true,
+    }) as { sessionId?: string }
+    if (!attached.sessionId) return null
+    try {
+      const evaluated = await send('Runtime.evaluate', {
+        expression: 'JSON.stringify(chrome.runtime.getManifest())',
+        returnByValue: true,
+      }, attached.sessionId) as { result?: { value?: unknown } }
+      if (typeof evaluated.result?.value !== 'string') return null
+      const manifest: unknown = JSON.parse(evaluated.result.value)
+      return manifest && typeof manifest === 'object'
+        ? manifest as Record<string, unknown>
+        : null
+    } finally {
+      try {
+        await send('Target.detachFromTarget', { sessionId: attached.sessionId })
+      } catch {
+        // Closing the browser-level CDP socket also releases any remaining attachments.
+      }
+    }
+  } catch {
+    return null
+  } finally {
+    browserSocket.close()
+  }
+}
+
+function hasArenaDirectChatContentScript(manifest: Record<string, unknown> | null): boolean {
+  const contentScripts = manifest?.content_scripts
+  if (!Array.isArray(contentScripts)) return false
+  const matches = contentScripts.flatMap(script =>
+    script && typeof script === 'object' &&
+    Array.isArray((script as { matches?: unknown }).matches)
+      ? (script as { matches: string[] }).matches
+      : [],
+  )
+  const directChat = matches.includes('*://arena.ai/*') ||
+    matches.includes('*://arena.ai/text/direct*')
+  const conversations = matches.includes('*://arena.ai/*') ||
+    matches.includes('*://arena.ai/c/*')
+  return directChat && conversations
+}
+
 export interface ExistingSAExtensionContext {
   extensionId: string
   requiresPageReload: boolean
@@ -731,13 +875,13 @@ export async function findExistingSAExtensionContext(
   const cdp = new CDPConnection(debugPort)
   try {
     await cdp.connect(page.id)
-    const contexts = (await cdp.listExecutionContexts()).filter(context => {
+    const executionContexts = (await cdp.listExecutionContexts()).filter(context => {
       if (!context.origin?.startsWith('chrome-extension://')) return false
       const extensionId = context.origin.slice('chrome-extension://'.length).split('/')[0]
       return /^[a-p]{32}$/.test(extensionId) &&
         (extensionId === SA_EXTENSION_ID || context.name?.toLowerCase().includes('superassistant'))
     })
-    const extensionIds = new Set(contexts.map(context =>
+    const extensionIds = new Set(executionContexts.map(context =>
       context.origin!.slice('chrome-extension://'.length).split('/')[0]!,
     ))
     if (extensionIds.size > 1) {
@@ -747,7 +891,19 @@ export async function findExistingSAExtensionContext(
       )
     }
 
-    let requiresPageReload = false
+    let contexts = executionContexts
+    if (platformId === 'arena' && executionContexts.length > 0) {
+      const frameTree = await cdp.send('Page.getFrameTree') as {
+        frameTree?: { frame?: { id?: unknown } }
+      }
+      const mainFrameId = frameTree.frameTree?.frame?.id
+      if (typeof mainFrameId !== 'string' || mainFrameId.length === 0) {
+        throw new Error(`Chrome returned no main-frame ID for Arena on port ${debugPort}.`)
+      }
+      contexts = executionContexts.filter(context => context.auxData?.frameId === mainFrameId)
+    }
+
+    let requiresPageReload = contexts.length < executionContexts.length
 
     for (const context of contexts) {
       const extensionId = context.origin!
@@ -897,7 +1053,17 @@ export async function ensureSAExtensionLoaded(
 
   if (await isSAServiceWorkerActive(debugPort)) {
     const extensionId = await findSAExtensionId(debugPort)
-    if (extensionId) return { extensionId, requiresPageReload: true }
+    if (extensionId) {
+      if (platformId !== 'arena') return { extensionId, requiresPageReload: true }
+      const manifest = await getSAServiceWorkerManifest(debugPort, extensionId)
+      if (hasArenaDirectChatContentScript(manifest)) {
+        return { extensionId, requiresPageReload: true }
+      }
+      console.warn(
+        `[ChromeCDP] Existing SuperAssistant extension ${extensionId} does not expose a verified ` +
+        'Arena Direct Chat content script; loading the local compatible build.',
+      )
+    }
   }
 
   const saDir = prepareSAExtension()
@@ -905,6 +1071,23 @@ export async function ensureSAExtensionLoaded(
     throw new Error(
       'SuperAssistant is not active in this Chrome profile and no local extension build is available to load.',
     )
+  }
+  if (platformId === 'arena') {
+    let localManifest: Record<string, unknown> | null = null
+    try {
+      localManifest = JSON.parse(fs.readFileSync(path.join(saDir, 'manifest.json'), 'utf-8'))
+    } catch (error) {
+      throw new Error(
+        `Could not read the local SuperAssistant manifest at "${saDir}": ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+    if (!hasArenaDirectChatContentScript(localManifest)) {
+      throw new Error(
+        `The local SuperAssistant build at "${saDir}" does not include the Arena Direct Chat content script. ` +
+        'Build it with `pnpm --dir chrome-extension/source base-build` before opening this Master Session.',
+      )
+    }
   }
 
   const extensionId = await loadSAViaCDP(debugPort, saDir)
@@ -945,6 +1128,24 @@ export async function navigateRelayPage(
   try {
     await cdp.connect()
     await cdp.navigate(url)
+  } finally {
+    cdp.close()
+  }
+}
+
+export async function reloadRelayPage(
+  debugPort: number,
+  urlSubstring: string,
+): Promise<void> {
+  const cdp = new CDPConnection(debugPort)
+  try {
+    const tab = await cdp.findTabByUrl(urlSubstring)
+    if (!tab) {
+      throw new Error(`Could not find the restored platform tab matching "${urlSubstring}" on port ${debugPort}.`)
+    }
+    await cdp.connect(tab.id, tab.webSocketDebuggerUrl)
+    await cdp.send('Page.reload')
+    await sleep(4000)
   } finally {
     cdp.close()
   }
@@ -1086,7 +1287,11 @@ export class CDPConnection {
   /**
    * Connect to a specific tab by ID, or to the first page tab.
    */
-  async connect(tabId?: string): Promise<void> {
+  async connect(tabId?: string, webSocketDebuggerUrl?: string): Promise<void> {
+    if (webSocketDebuggerUrl) {
+      this.currentTabId = tabId ?? null
+      return this.connectToWebSocket(webSocketDebuggerUrl)
+    }
     const tabs = await this.listTabs()
     let target: TabInfo | undefined
 
@@ -1248,8 +1453,9 @@ export class CDPConnection {
     } else if (url.includes('arena.ai')) {
       platform = 'arena'
       isLoggedIn = (await this.evaluate(`
-        location.pathname.replace(/\\/+$/, '') === '/text/direct' &&
-          !!document.querySelector('form textarea[name="message"][placeholder="Ask anything…"]')
+        (/^\\/c\\/[^/]+$/.test(location.pathname.replace(/\\/+$/, '')) ||
+          location.pathname.replace(/\\/+$/, '') === '/text/direct') &&
+          !!document.querySelector('form textarea[name="message"]')
       `)) === true
     } else if (url.includes('chat.z.ai')) {
       platform = 'zai'
@@ -1275,7 +1481,7 @@ export class CDPConnection {
       platform = 'chathub'
       // ChatHub displays its composer behind a sign-in overlay; this does not prove authentication.
       isLoggedIn = false
-    } else if (url.includes('kimi.com')) {
+    } else if (/^https?:\/\/(?:www\.)?kimi\.(?:ai|com)(?:\/|$)/i.test(url)) {
       platform = 'kimi'
       // Kimi can show a composer before sign-in; account status needs an explicit check.
       isLoggedIn = false
@@ -1315,6 +1521,18 @@ export class CDPConnection {
 
 function sleep(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms))
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, operation: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${operation} timed out after ${timeoutMs}ms`)), timeoutMs)
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
 }
 
 export function killChrome(): void {
@@ -1670,6 +1888,18 @@ export interface ConversationFlowSurface {
   executableFunctionCallCount?: number
   unrenderedFunctionCallCount?: number
   candidateTags?: string[]
+}
+
+function isPlatformPage(url: string, hostname: string, platformId?: string): boolean {
+  try {
+    const actualHost = new URL(url).hostname
+    if (actualHost === hostname || actualHost.endsWith(`.${hostname}`)) return true
+    if (platformId !== 'chatgpt') return false
+    return actualHost === 'chatgpt.com' || actualHost.endsWith('.chatgpt.com') ||
+      actualHost === 'chat.openai.com' || actualHost.endsWith('.openai.com')
+  } catch {
+    return false
+  }
 }
 
 /**

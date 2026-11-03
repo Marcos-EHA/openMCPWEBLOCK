@@ -1,7 +1,9 @@
-// Notas del proyecto: lista las actas de .openmcp/project-notes y arma un resumen
-// solo con las aprobadas por el usuario. Solo lectura: no escribe ningún archivo.
-import { readdir, readFile, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import {
+  CANVAS_COMPONENTS,
+  readProjectCanvasRegister,
+  type CanvasProjectNote,
+  type ProjectCanvasRegister,
+} from '../collaboration/ProjectCanvasStore.js'
 
 export type ProjectNoteApproval = 'approved' | 'pending' | 'unknown'
 
@@ -21,41 +23,23 @@ interface LoadedNote {
 }
 
 const NOTE_FILE = /^acta-\d{3}-[a-z0-9-]+\.md$/
-const MAX_NOTE_BYTES = 200_000
 export const MAX_BRIEF_CHARS = 6000
+const CANVAS_SOURCE = '.openmcp/lienzo/register.json'
 
-export function getProjectNotesDir(): string {
-  return join(process.cwd(), '.openmcp', 'project-notes')
+function summarizeNote(note: CanvasProjectNote): ProjectNoteSummary {
+  return {
+    file: note.file,
+    title: note.title,
+    date: note.date,
+    approval: note.approval,
+    approvalText: note.approvalText,
+    bytes: note.bytes,
+    sections: note.sections,
+  }
 }
 
-export function parseProjectNote(file: string, text: string, bytes = text.length): ProjectNoteSummary {
-  const lines = text.split(/\r?\n/)
-  const title = (lines.find(line => line.startsWith('# ')) ?? file).replace(/^#\s+/, '').trim()
-  const date = /^Fecha:\s*(\S+)/m.exec(text)?.[1] ?? null
-  const approvalText = /^Aprobaci\S*n del usuario:\s*(.+)$/m.exec(text)?.[1]?.trim() ?? ''
-  const approval: ProjectNoteApproval = /^aprobad[ao]\b/i.test(approvalText)
-    ? 'approved'
-    : /^pendiente\b/i.test(approvalText) ? 'pending' : 'unknown'
-  const sections = lines.filter(line => line.startsWith('## ')).map(line => line.slice(3).trim())
-  return { file, title, date, approval, approvalText, bytes, sections }
-}
-
-async function loadNotes(dir: string): Promise<LoadedNote[]> {
-  let names: string[]
-  try {
-    names = await readdir(dir)
-  } catch {
-    return []
-  }
-  const notes: LoadedNote[] = []
-  for (const name of names.filter(item => NOTE_FILE.test(item)).sort()) {
-    const path = join(dir, name)
-    const info = await stat(path)
-    if (!info.isFile() || info.size > MAX_NOTE_BYTES) continue
-    const text = await readFile(path, 'utf8')
-    notes.push({ summary: parseProjectNote(name, text, info.size), text })
-  }
-  return notes
+function loadedNotes(register: ProjectCanvasRegister): LoadedNote[] {
+  return register.notes.map(note => ({ summary: summarizeNote(note), text: note.content }))
 }
 
 // Solo entran las actas aprobadas, y de ellas las líneas comprobadas [C] y las correcciones [R].
@@ -73,14 +57,83 @@ export function buildProjectBrief(notes: LoadedNote[], maxChars = MAX_BRIEF_CHAR
   return brief.length <= maxChars ? brief : brief.slice(0, maxChars - 40) + '\n[resumen recortado por tamaño]'
 }
 
-export async function getProjectNotesPayload(dir = getProjectNotesDir()) {
-  const notes = await loadNotes(dir)
+export async function getProjectNotesPayload(root = process.cwd()) {
+  const register = await readProjectCanvasRegister(root)
+  const notes = loadedNotes(register)
   const brief = buildProjectBrief(notes)
   return {
     notes: notes.map(note => note.summary),
     brief,
     briefChars: brief.length,
-    directory: '.openmcp/project-notes',
+    directory: CANVAS_SOURCE,
+  }
+}
+
+export async function getProjectNoteContent(file: string, root = process.cwd()) {
+  if (!NOTE_FILE.test(file)) throw new Error('A valid acta filename is required.')
+  const register = await readProjectCanvasRegister(root)
+  const note = register.notes.find(item => item.file === file)
+  if (!note) return null
+  return {
+    summary: summarizeNote(note),
+    text: note.content,
+  }
+}
+
+export async function getProjectWorkspacePayload(root = process.cwd()) {
+  const register = await readProjectCanvasRegister(root)
+  const notes = register.notes.map(summarizeNote)
+  const tasks = {
+    records: register.tasks,
+    inProgress: register.tasks.filter(task => task.status === 'in_progress').map(({ id, title }) => ({ id, title })),
+    pending: register.tasks.filter(task => task.status === 'pending').map(({ id, title }) => ({ id, title })),
+    completed: register.tasks.filter(task => task.status === 'completed').map(({ id, title }) => ({ id, title })),
+    needsReview: register.tasks.filter(task => task.status === 'review').map(({ id, title }) => ({ id, title })),
+    blocked: register.tasks.filter(task => task.status === 'blocked').map(({ id, title }) => ({ id, title })),
+  }
+  const currentState = register.state.sections.find(section => section.title.toLocaleLowerCase() === 'estado actual')
+  const stateSummary = currentState?.content ?? 'Aún no se ha registrado un resumen del estado actual.'
+  const activeBlockers = register.blockers.filter(blocker => blocker.status === 'active').length
+  const blockersForReview = register.blockers.filter(blocker => blocker.status === 'review').length
+  const resolvedBlockers = register.blockers.filter(blocker => blocker.status === 'resolved').length
+  const blockerSummary =
+    `${activeBlockers} activos · ${blockersForReview} por revisar · ${resolvedBlockers} resueltos`
+  const loaded = loadedNotes(register)
+  const brief = buildProjectBrief(loaded)
+
+  return {
+    notes,
+    brief,
+    briefChars: brief.length,
+    directory: CANVAS_SOURCE,
+    components: CANVAS_COMPONENTS,
+    documents: {
+      plan: {
+        source: CANVAS_SOURCE,
+        available: true,
+        register: tasks,
+      },
+      state: {
+        source: CANVAS_SOURCE,
+        available: true,
+        summary: stateSummary,
+        sections: register.state.sections,
+      },
+      blockers: {
+        source: CANVAS_SOURCE,
+        available: true,
+        summary: blockerSummary,
+        records: register.blockers,
+      },
+      notes,
+      ideas: {
+        source: CANVAS_SOURCE,
+        available: true,
+        records: register.ideas ?? [],
+      },
+    },
+      updatedAt: register.updatedAt,
+      schemaVersion: register.schemaVersion,
   }
 }
 
@@ -98,9 +151,9 @@ button{margin-top:8px;padding:6px 12px;background:#163d2c;border:1px solid #36b3
 .hint{color:#aab8ca;font-size:12px}
 </style></head><body>
 <h1>Proyecto</h1>
-<p class="hint">Actas guardadas del proyecto. El resumen de abajo solo incluye las actas aprobadas por ti; pégalo en las instrucciones personalizadas de una instancia.</p>
+<p class="hint">Actas del registro canónico del Lienzo. El resumen solo incluye actas aprobadas por ti; pégalo en las instrucciones personalizadas de una instancia.</p>
 <div id="status" class="hint">Cargando...</div>
-<table><thead><tr><th>Archivo</th><th>Título</th><th>Fecha</th><th>Aprobación</th><th>Secciones</th></tr></thead><tbody id="rows"></tbody></table>
+<table><thead><tr><th>Acta</th><th>Título</th><th>Fecha</th><th>Aprobación</th><th>Secciones</th></tr></thead><tbody id="rows"></tbody></table>
 <h2>Resumen para instancias</h2>
 <div id="briefinfo" class="hint"></div>
 <textarea id="brief" readonly rows="12"></textarea>
@@ -109,8 +162,8 @@ button{margin-top:8px;padding:6px 12px;background:#163d2c;border:1px solid #36b3
 var $=function(id){return document.getElementById(id)};
 function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
 function label(a){return a==='approved'?'Aprobada':a==='pending'?'Pendiente':'Sin estado'}
-fetch('/api/workspace/project-notes').then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(d){
-  $('status').textContent=d.notes.length+' actas en '+d.directory;
+fetch('/api/workspace/canvas').then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(d){
+  $('status').textContent=d.notes.length+' actas · fuente única '+d.directory;
   $('rows').innerHTML=d.notes.map(function(n){return '<tr><td>'+esc(n.file)+'</td><td>'+esc(n.title)+'</td><td>'+esc(n.date||'-')+'</td><td class="'+n.approval+'">'+label(n.approval)+'</td><td>'+n.sections.length+'</td></tr>'}).join('');
   $('brief').value=d.brief||'';
   $('briefinfo').textContent=d.brief?d.briefChars+' caracteres':'Vacío: ninguna acta está aprobada todavía.';

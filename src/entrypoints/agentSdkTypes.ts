@@ -35,6 +35,8 @@ export * from './sdk/toolTypes.js'
 // ============================================================================
 
 import type {
+  HookEvent,
+  ModelUsage,
   SDKMessage,
   SDKResultMessage,
   SDKSessionInfo,
@@ -62,12 +64,17 @@ import type {
 } from './sdk/runtimeTypes.js'
 
 export type {
+  HookEvent,
   ListSessionsOptions,
+  ModelUsage,
+  SDKMessage,
+  SDKResultMessage,
   GetSessionInfoOptions,
   SessionMutationOptions,
   ForkSessionOptions,
   ForkSessionResult,
   SDKSessionInfo,
+  SDKUserMessage,
 }
 
 export function tool<Schema extends AnyZodRawShape>(

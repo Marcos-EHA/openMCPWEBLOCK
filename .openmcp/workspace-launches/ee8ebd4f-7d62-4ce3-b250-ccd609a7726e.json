@@ -1,0 +1,1 @@
+{"id":"ee8ebd4f-7d62-4ce3-b250-ccd609a7726e","status":"succeeded","createdAt":1793679274021,"target":"master","platformId":"master","request":{"type":"launch","target":"master","platformId":"master","masterSessionSourceIds":["marco47arena"],"prepareSuperAssistant":true,"registerAsWorkspaceWorker":false},"finishedAt":1793679297841}

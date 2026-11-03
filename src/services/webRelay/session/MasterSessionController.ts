@@ -1,10 +1,11 @@
-import { navigateRelayPage } from '../ChromeCDP.js'
+import { ensureSAExtensionLoaded, navigateRelayPage, reloadRelayPage } from '../ChromeCDP.js'
 import { ensureMasterSessionRunning, hasRestorableMasterPage, SessionBroker } from './SessionBroker.js'
 import { getMasterSessionSource, type MasterSessionSource } from './MasterSessionRegistry.js'
 import { getWebPlatformById } from '../../../utils/webPlatforms.js'
 
 export interface MasterSessionOpenOptions {
   resumePreviousConversation?: boolean
+  prepareSuperAssistant?: boolean
 }
 
 interface MasterSessionControllerDependencies {
@@ -18,9 +19,17 @@ interface MasterSessionControllerDependencies {
     debugPort: number,
     platformId: MasterSessionSource['platformId'],
   ) => Promise<boolean>
+  reloadPlatformPage: (
+    debugPort: number,
+    platformId: MasterSessionSource['platformId'],
+  ) => Promise<void>
+  ensureSuperAssistantExtension: (
+    debugPort: number,
+    platformId: string,
+  ) => Promise<{ extensionId: string; requiresPageReload: boolean }>
   navigateRelayPage: (debugPort: number, url: string) => Promise<void>
   getMasterSessionStatus: (sourceId: string) => Promise<{ hasValidSession: boolean }>
-  prepareSuperAssistant: (debugPort: number, platformId: string) => Promise<void>
+  prepareSuperAssistant: (debugPort: number, platformId: string, extensionId?: string) => Promise<void>
 }
 
 type MasterSessionOpenResult = {
@@ -46,12 +55,25 @@ export function createMasterSessionController(dependencies: MasterSessionControl
     const platformUrl = dependencies.getPlatformUrl(source.platformId)
     if (!platformUrl) throw new Error(`Unsupported Master Session platform "${source.platformId}".`)
 
-    const hasPreviousPlatformPage = resumePreviousConversation &&
-      await dependencies.hasRestorablePlatformPage(debugPort, source.platformId)
+    const prepareSuperAssistant = options.prepareSuperAssistant !== false
+    const hasPlatformPage = await dependencies.hasRestorablePlatformPage(debugPort, source.platformId)
+    const hasPreviousPlatformPage = resumePreviousConversation && hasPlatformPage
     if (!hasPreviousPlatformPage) {
       await dependencies.navigateRelayPage(debugPort, platformUrl)
     }
-    await dependencies.prepareSuperAssistant(debugPort, source.platformId)
+    const extension = prepareSuperAssistant
+      ? await dependencies.ensureSuperAssistantExtension(debugPort, source.platformId)
+      : undefined
+    if (extension?.requiresPageReload) {
+      await dependencies.reloadPlatformPage(debugPort, source.platformId)
+    }
+    if (prepareSuperAssistant) {
+      if (extension?.extensionId) {
+        await dependencies.prepareSuperAssistant(debugPort, source.platformId, extension.extensionId)
+      } else {
+        await dependencies.prepareSuperAssistant(debugPort, source.platformId)
+      }
+    }
 
     const status = await dependencies.getMasterSessionStatus(sourceId)
     return {
@@ -59,7 +81,7 @@ export function createMasterSessionController(dependencies: MasterSessionControl
       sourceName: source.name,
       debugPort,
       authenticated: status.hasValidSession,
-      superAssistantReady: true,
+      superAssistantReady: prepareSuperAssistant,
     }
   }
 
@@ -71,6 +93,7 @@ export function createMasterSessionController(dependencies: MasterSessionControl
       const openKey = [
         sourceId,
         options.resumePreviousConversation === true ? 'restore' : 'fresh',
+        options.prepareSuperAssistant === false ? 'without-sa' : 'with-sa',
       ].join(':')
       const pending = openingSources.get(openKey)
       if (pending) return pending
@@ -89,11 +112,18 @@ const masterSessionController = createMasterSessionController({
   getMasterSessionSource,
   getPlatformUrl: platformId => getWebPlatformById(platformId)?.url,
   hasRestorablePlatformPage: hasRestorableMasterPage,
+  reloadPlatformPage: (debugPort, platformId) => {
+    const platformUrl = getWebPlatformById(platformId)?.url
+    if (!platformUrl) throw new Error(`Unsupported Master Session platform "${platformId}".`)
+    return reloadRelayPage(debugPort, new URL(platformUrl).hostname)
+  },
+  ensureSuperAssistantExtension: (debugPort, platformId) =>
+    ensureSAExtensionLoaded(debugPort, platformId),
   navigateRelayPage,
   getMasterSessionStatus: sourceId => SessionBroker.getInstance().getMasterStatus(sourceId),
-  prepareSuperAssistant: async (debugPort, platformId) => {
+  prepareSuperAssistant: async (debugPort, platformId, extensionId) => {
     const { prepareSAAgentForWebRelay } = await import('../WebRelayProvider.js')
-    await prepareSAAgentForWebRelay(debugPort, undefined, platformId)
+    await prepareSAAgentForWebRelay(debugPort, extensionId, platformId)
   },
 })
 

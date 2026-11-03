@@ -1,0 +1,1 @@
+{"id":"2d55bead-be8f-4e72-a3f2-129db911cdba","status":"succeeded","createdAt":1793057081445,"target":"master","platformId":"master","request":{"type":"launch","target":"master","platformId":"master","masterSessionSourceIds":["anto"],"prepareSuperAssistant":true,"registerAsWorkspaceWorker":false},"finishedAt":1793057092625}

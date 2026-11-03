@@ -9,8 +9,9 @@
 // This module discovers local IDs and workspace metadata; short title excerpts may
 // be read from local transcripts when Antigravity has not saved a title.
 
-import { readdirSync, readFileSync, statSync, existsSync, openSync, readSync, closeSync } from 'fs'
+import { createReadStream, readdirSync, readFileSync, statSync, existsSync, openSync, readSync, closeSync } from 'fs'
 import { basename, dirname, join, resolve } from 'path'
+import { createInterface } from 'readline'
 import { fileURLToPath } from 'url'
 
 export interface LocalConversation {
@@ -36,6 +37,10 @@ export interface LocalConversation {
   model?: string
   /** Whether model metadata is available for this conversation without loading it. */
   modelStatus?: 'unverified' | 'verified'
+  /** Parent conversation and agent metadata for Antigravity subagent threads. */
+  parentConversationId?: string
+  parentConversationTitle?: string
+  agentName?: string
 }
 
 export interface ConversationScanResult {
@@ -44,6 +49,224 @@ export interface ConversationScanResult {
   conversations: LocalConversation[]
   error?: string
   scannedAt: number
+}
+
+export interface AntigravityConversationMessage {
+  id: string
+  conversationId: string
+  role: 'user' | 'assistant' | 'action' | 'status'
+  text: string
+  timestamp: number
+  source: 'antigravity'
+  eventType: string
+  truncated?: boolean
+}
+
+export interface AntigravityConversationHistoryPage {
+  conversationId: string
+  messages: AntigravityConversationMessage[]
+  totalMessages: number
+  offset: number
+  nextOffset: number
+  hasMore: boolean
+  skippedRecords: number
+  truncated: boolean
+}
+
+const MAX_ANTIGRAVITY_HISTORY_PAGE_SIZE = 100
+const MAX_ANTIGRAVITY_HISTORY_EVENTS = 20_000
+const MAX_ANTIGRAVITY_HISTORY_TEXT_LENGTH = 20_000
+
+function transcriptText(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  return value
+    .replace(/<USER_REQUEST>/g, '')
+    .replace(/<\/USER_REQUEST>/g, '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*$/g, '')
+    .trim()
+}
+
+function transcriptTimestamp(value: unknown): number {
+  if (typeof value !== 'string' && typeof value !== 'number') return 0
+  const timestamp = typeof value === 'number' ? value : Date.parse(value)
+  return Number.isFinite(timestamp) ? timestamp : 0
+}
+
+function createAntigravityHistoryMessage(
+  conversationId: string,
+  eventIndex: number,
+  stepIndex: unknown,
+  role: AntigravityConversationMessage['role'],
+  text: string,
+  timestamp: number,
+  eventType: string,
+): AntigravityConversationMessage | undefined {
+  if (!text) return undefined
+  return {
+    id: `${conversationId}:${typeof stepIndex === 'number' ? stepIndex : eventIndex}:${eventIndex}`,
+    conversationId,
+    role,
+    text: text.length > MAX_ANTIGRAVITY_HISTORY_TEXT_LENGTH
+      ? `${text.slice(0, MAX_ANTIGRAVITY_HISTORY_TEXT_LENGTH)}\n\n[Registro truncado para mostrarlo en Workspace.]`
+      : text,
+    timestamp,
+    source: 'antigravity',
+    eventType,
+    ...(text.length > MAX_ANTIGRAVITY_HISTORY_TEXT_LENGTH ? { truncated: true } : {}),
+  }
+}
+
+function parseAntigravityHistoryEvent(
+  conversationId: string,
+  eventIndex: number,
+  raw: string,
+): AntigravityConversationMessage[] | undefined {
+  const event = JSON.parse(raw) as Record<string, unknown>
+  const eventType = typeof event.type === 'string' ? event.type : ''
+  const stepIndex = event.step_index
+  const timestamp = transcriptTimestamp(event.created_at)
+  if (eventType === 'USER_INPUT') {
+    const message = createAntigravityHistoryMessage(
+      conversationId, eventIndex, stepIndex, 'user', transcriptText(event.content), timestamp, eventType,
+    )
+    return message ? [message] : []
+  }
+  if (eventType === 'GENERIC' && event.source === 'MODEL' && event.status !== 'RUNNING') {
+    const message = createAntigravityHistoryMessage(
+      conversationId, eventIndex, stepIndex,
+      event.status === 'ERROR' || event.status === 'INVALID' ? 'status' : 'assistant',
+      transcriptText(event.content) || (typeof event.error === 'string' ? event.error.trim() : ''),
+      timestamp,
+      eventType,
+    )
+    return message ? [message] : []
+  }
+  if (eventType === 'GENERIC') return []
+  if (eventType === 'PLANNER_RESPONSE' && event.source === 'MODEL' && Array.isArray(event.tool_calls)) {
+    const actions = event.tool_calls.flatMap(call =>
+      call && typeof call === 'object' && !Array.isArray(call) &&
+        typeof (call as Record<string, unknown>).name === 'string'
+        ? [(call as Record<string, unknown>).name as string]
+        : [],
+    )
+    const message = createAntigravityHistoryMessage(
+      conversationId,
+      eventIndex,
+      stepIndex,
+      'action',
+      actions.length ? `Acciones solicitadas: ${actions.join(', ')}` : '',
+      timestamp,
+      eventType,
+    )
+    return message ? [message] : []
+  }
+  if (eventType === 'ERROR_MESSAGE') {
+    const message = createAntigravityHistoryMessage(
+      conversationId,
+      eventIndex,
+      stepIndex,
+      'status',
+      transcriptText(event.content) || (typeof event.error === 'string' ? event.error.trim() : ''),
+      timestamp,
+      eventType,
+    )
+    return message ? [message] : []
+  }
+  if (eventType === 'SYSTEM_MESSAGE' || eventType === 'CHECKPOINT' || eventType === 'PLANNER_RESPONSE') {
+    return []
+  }
+  if (event.source === 'MODEL' && typeof event.content === 'string') {
+    const content = transcriptText(event.content)
+    const actionText = eventType && content && !content.startsWith(`${eventType}:`)
+      ? `${eventType}: ${content}`
+      : content
+    const message = createAntigravityHistoryMessage(
+      conversationId,
+      eventIndex,
+      stepIndex,
+      'action',
+      actionText || eventType || 'Acción',
+      timestamp,
+      eventType || 'ACTION',
+    )
+    return message ? [message] : []
+  }
+  return []
+}
+
+export async function readAntigravityConversationHistory(
+  conversationId: string,
+  offset = 0,
+  limit = 50,
+): Promise<AntigravityConversationHistoryPage> {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(conversationId)) {
+    throw new Error('Invalid Antigravity conversation ID.')
+  }
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > MAX_ANTIGRAVITY_HISTORY_EVENTS) {
+    throw new RangeError(`Antigravity history offset must be between 0 and ${MAX_ANTIGRAVITY_HISTORY_EVENTS}.`)
+  }
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_ANTIGRAVITY_HISTORY_PAGE_SIZE) {
+    throw new RangeError(`Antigravity history page size must be between 1 and ${MAX_ANTIGRAVITY_HISTORY_PAGE_SIZE}.`)
+  }
+  const pageLimit = Math.min(limit, MAX_ANTIGRAVITY_HISTORY_EVENTS - offset)
+  const transcriptPath = join(
+    process.env.HOME || process.env.USERPROFILE || '',
+    '.gemini', 'antigravity', 'brain', conversationId,
+    '.system_generated', 'logs', 'transcript.jsonl',
+  )
+  if (!existsSync(transcriptPath)) {
+    return {
+      conversationId,
+      messages: [],
+      totalMessages: 0,
+      offset,
+      nextOffset: offset,
+      hasMore: false,
+      skippedRecords: 0,
+      truncated: false,
+    }
+  }
+
+  const retained: AntigravityConversationMessage[] = []
+  let eventIndex = 0
+  let totalMessages = 0
+  let skippedRecords = 0
+  const retainCount = offset + pageLimit
+  const lines = createInterface({
+    input: createReadStream(transcriptPath, { encoding: 'utf8' }),
+    crlfDelay: Infinity,
+  })
+  for await (const line of lines) {
+    if (!line.trim()) continue
+    let parsed: AntigravityConversationMessage[] | undefined
+    try {
+      parsed = parseAntigravityHistoryEvent(conversationId, eventIndex, line)
+    } catch {
+      skippedRecords++
+    }
+    if (parsed?.length) {
+      for (const message of parsed) {
+        totalMessages++
+        retained.push(message)
+      }
+      if (retained.length > retainCount) retained.splice(0, retained.length - retainCount)
+    }
+    eventIndex++
+  }
+  const end = offset === 0 ? retained.length : Math.max(0, retained.length - offset)
+  const start = Math.max(0, end - pageLimit)
+  const messages = retained.slice(start, end)
+  const nextOffset = offset + messages.length
+  return {
+    conversationId,
+    messages,
+    totalMessages,
+    offset,
+    nextOffset,
+    hasMore: nextOffset < totalMessages && nextOffset < MAX_ANTIGRAVITY_HISTORY_EVENTS,
+    skippedRecords,
+    truncated: totalMessages > MAX_ANTIGRAVITY_HISTORY_EVENTS,
+  }
 }
 
 /**
@@ -102,6 +325,9 @@ interface AntigravitySummaryRow {
   workspace_uris: string
   not_fully_idle: number | boolean
   killed: number | boolean
+  parent_conversation_id?: string
+  nesting_depth?: number
+  agent_name?: string
 }
 
 interface AntigravitySummaries {
@@ -240,9 +466,25 @@ async function readAntigravitySummaries(databasePath: string): Promise<Antigravi
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'",
     )
     if (!table) return null
+    const schemaRows = getSqliteRows(database, 'PRAGMA table_info(conversation_summaries)')
+    const columnNames = new Set(schemaRows.flatMap(value => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('Antigravity conversation schema contained an unexpected SQLite row.')
+      }
+      const name = (value as Record<string, unknown>).name
+      if (typeof name !== 'string') {
+        throw new Error('Antigravity conversation schema contained an unexpected SQLite column.')
+      }
+      return [name]
+    }))
+    const relationshipColumns = ['parent_conversation_id', 'nesting_depth', 'agent_name']
+      .filter(column => columnNames.has(column))
+    const selectedColumns = [
+      'conversation_id', 'title', 'preview', 'step_count', 'last_modified_time',
+      'workspace_uris', 'not_fully_idle', 'killed', ...relationshipColumns,
+    ]
     const rawRows = getSqliteRows(database, `
-      SELECT conversation_id, title, preview, step_count, last_modified_time,
-             workspace_uris, not_fully_idle, killed
+      SELECT ${selectedColumns.join(', ')}
       FROM conversation_summaries
       ORDER BY last_modified_time DESC
     `)
@@ -259,7 +501,11 @@ async function readAntigravitySummaries(databasePath: string): Promise<Antigravi
       const workspaceUris = row.workspace_uris
       const notFullyIdle = row.not_fully_idle
       const killed = row.killed
+      const parentConversationId = row.parent_conversation_id
+      const nestingDepth = row.nesting_depth
+      const agentName = row.agent_name
       const numericStepCount = typeof stepCount === 'bigint' ? Number(stepCount) : stepCount
+      const numericNestingDepth = typeof nestingDepth === 'bigint' ? Number(nestingDepth) : nestingDepth
       if (
         typeof conversationId !== 'string' ||
         typeof title !== 'string' ||
@@ -269,7 +515,12 @@ async function readAntigravitySummaries(databasePath: string): Promise<Antigravi
         (typeof lastModifiedTime !== 'string' && typeof lastModifiedTime !== 'number') ||
         typeof workspaceUris !== 'string' ||
         (typeof notFullyIdle !== 'number' && typeof notFullyIdle !== 'bigint') ||
-        (typeof killed !== 'number' && typeof killed !== 'bigint')
+        (typeof killed !== 'number' && typeof killed !== 'bigint') ||
+        (parentConversationId !== undefined && parentConversationId !== null &&
+          typeof parentConversationId !== 'string') ||
+        (numericNestingDepth !== undefined && numericNestingDepth !== null &&
+          (typeof numericNestingDepth !== 'number' || !Number.isSafeInteger(numericNestingDepth))) ||
+        (agentName !== undefined && agentName !== null && typeof agentName !== 'string')
       ) {
         throw new Error('Antigravity conversation summary contained an unexpected SQLite value.')
       }
@@ -282,6 +533,11 @@ async function readAntigravitySummaries(databasePath: string): Promise<Antigravi
         workspace_uris: workspaceUris,
         not_fully_idle: notFullyIdle === 1 || notFullyIdle === 1n,
         killed: killed === 1 || killed === 1n,
+        ...(typeof parentConversationId === 'string' && parentConversationId
+          ? { parent_conversation_id: parentConversationId }
+          : {}),
+        ...(typeof numericNestingDepth === 'number' ? { nesting_depth: numericNestingDepth } : {}),
+        ...(typeof agentName === 'string' && agentName ? { agent_name: agentName } : {}),
       }
     })
     const ftsTable = getSqliteRow(database,
@@ -387,7 +643,21 @@ async function scanAntigravityConversations(
   if (existsSync(databasePath)) {
     const summaries = await readAntigravitySummaries(databasePath)
     if (summaries) {
-      const selectedRows = summaries.rows.slice(0, Math.max(0, limit))
+      const isSubagent = (row: AntigravitySummaryRow) =>
+        Boolean(row.parent_conversation_id) || (row.nesting_depth ?? 0) > 0 || Boolean(row.agent_name)
+      const mainRows = summaries.rows.filter(row => !isSubagent(row))
+      const subagentRows = summaries.rows.filter(isSubagent)
+      const normalizedLimit = Math.max(0, limit)
+      const selectedRows = [
+        ...mainRows.slice(0, normalizedLimit),
+        ...subagentRows.slice(0, Math.max(0, normalizedLimit - mainRows.length)),
+      ]
+      const titleForRow = (row: AntigravitySummaryRow) =>
+        row.title.trim() ||
+        summaries.indexedTitles.get(row.conversation_id) ||
+        getAntigravityPreviewTitle(row.preview) ||
+        `Chat ${row.conversation_id.slice(0, 8)}`
+      const titlesById = new Map(summaries.rows.map(row => [row.conversation_id, titleForRow(row)]))
       const conversations = await Promise.all(selectedRows.map(async row => {
         const workspacePath = getAntigravityProjectPath(row.workspace_uris)
         const summaryTitle = row.title.trim() || summaries.indexedTitles.get(row.conversation_id)
@@ -402,7 +672,9 @@ async function scanAntigravityConversations(
         return {
           id: row.conversation_id,
           platformId: 'antigravity',
-          title: summaryTitle || previewTitle || transcript?.title || `Chat ${row.conversation_id.slice(0, 8)}`,
+          title: summaryTitle || previewTitle ||
+            (row.agent_name ? `Subagente · ${row.agent_name}` : transcript?.title) ||
+            `Chat ${row.conversation_id.slice(0, 8)}`,
           lastActiveAt: Number.isFinite(modifiedAt) ? modifiedAt : 0,
           createdAt: transcript?.createdAt,
           projectPath,
@@ -412,6 +684,12 @@ async function scanAntigravityConversations(
             : undefined,
           isActive: Boolean(row.not_fully_idle) && !Boolean(row.killed),
           modelStatus: 'unverified',
+          ...(row.parent_conversation_id ? {
+            parentConversationId: row.parent_conversation_id,
+            parentConversationTitle: titlesById.get(row.parent_conversation_id) ??
+              `Chat ${row.parent_conversation_id.slice(0, 8)}`,
+          } : {}),
+          ...(row.agent_name ? { agentName: row.agent_name } : {}),
         } satisfies LocalConversation
       }))
       return {

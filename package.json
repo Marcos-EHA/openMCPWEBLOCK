@@ -9,9 +9,12 @@
   "files": [
     "bin/",
     "dist/cli.mjs",
+    "dist/openmcp-workspace-join.vsix",
     "README.md"
   ],
   "scripts": {
+    "workspace:migrate-canvas": "bun run scripts/migrateProjectCanvas.ts",
+    "workspace:mcp:bootstrap": "bun run scripts/workspaceMcpStdio.ts --bootstrap",
     "server:mcp": "bun run scripts/start-mcp-server.ts",
     "build": "bun run scripts/build.ts",
     "dev": "bun run build && node dist/cli.mjs",
@@ -133,6 +136,7 @@
   "devDependencies": {
     "@types/bun": "1.3.11",
     "@types/node": "25.5.0",
+    "@types/qrcode": "^1.5.5",
     "@types/react": "19.2.14",
     "puppeteer-core": "^25.11.0",
     "tsx": "^4.21.0",

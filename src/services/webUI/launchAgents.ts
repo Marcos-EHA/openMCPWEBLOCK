@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto'
 import { relayBus } from '../webRelay/orchestration/RelayBus.js'
 import { prepareSAAgentForWebRelay, verifyWebRelayStartup } from '../webRelay/WebRelayProvider.js'
+import { isDebugPortActive } from '../webRelay/ChromeCDP.js'
 import { closeMasterSession, SessionBroker } from '../webRelay/session/SessionBroker.js'
 import { verifyChatGPTAuth } from '../webRelay/session/ChatGPTAuthVerifier.js'
 import { openMasterSessionSource } from '../webRelay/session/MasterSessionController.js'
@@ -9,10 +10,16 @@ import {
   closeChromeBeforeProfileCopy,
   listChromeProfileSources,
 } from '../webRelay/session/ChromeProfileRegistry.js'
-import { getMinimumRelayCount, isWebCoordinatorRole, selectStartupReadyRelays } from '../webRelay/launchPolicy.js'
+import {
+  getMinimumRelayCount,
+  hasRequiredLaunchRoles,
+  isWebCoordinatorRole,
+  selectStartupReadyRelays,
+} from '../webRelay/launchPolicy.js'
 import type { AgentState } from '../webRelay/orchestration/types.js'
 import { sharedActivityJournal } from '../observability/SharedActivityJournal.js'
 import { workspaceInstanceLaunchHistoryStore } from './WorkspaceInstanceLaunchHistoryStore.js'
+import { isWebPromptDeliveryUnconfirmedError } from '../webRelay/WebPromptDelivery.js'
 
 interface LaunchOpts {
   platformId: string
@@ -30,8 +37,10 @@ interface LaunchOpts {
 interface LaunchResult {
   success: boolean
   readyAgents: AgentState[]
+  unconfirmedAgents?: AgentState[]
   failures: string[]
   error?: string
+  unknown?: boolean
 }
 
 const MAX_BATCH = 3
@@ -50,13 +59,26 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
   const requestedCoordinatorCount = purpose === 'agent' && opts.launchCoordinator !== false
     ? opts.coordinatorCount ?? 1
     : 0
-  if (!Number.isInteger(requestedCoordinatorCount) || requestedCoordinatorCount < 0 ||
-    requestedCoordinatorCount >= count) {
+  const minimumCount = getMinimumRelayCount(
+    purpose,
+    requestedCoordinatorCount > 0,
+    count > requestedCoordinatorCount,
+  )
+  if (!Number.isInteger(count) || count < minimumCount || count > 20) {
     return {
       success: false,
       readyAgents: [],
       failures: [],
-      error: 'El lanzamiento debe reservar al menos un Relay worker además de los orquestadores Web.',
+      error: `El lanzamiento requiere entre ${minimumCount} y 20 instancias Relay.`,
+    }
+  }
+  if (!Number.isInteger(requestedCoordinatorCount) || requestedCoordinatorCount < 0 ||
+    requestedCoordinatorCount > count) {
+    return {
+      success: false,
+      readyAgents: [],
+      failures: [],
+      error: 'La cantidad de orquestadores Web no puede superar el total de instancias Relay.',
     }
   }
   if (purpose === 'agent' && opts.launchCoordinator !== false && requestedCoordinatorCount === 0) {
@@ -67,9 +89,12 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
       error: 'El cerebro Web requiere al menos un candidato a orquestador.',
     }
   }
+  if (count === 0) return { success: true, readyAgents: [], failures: [] }
   const launchCoordinator = requestedCoordinatorCount > 0
   const failures: string[] = []
   const attempted: string[] = []
+  const unconfirmedAgentIds = new Set<string>()
+  const unconfirmedAgents: AgentState[] = []
   const openedMasterSources: string[] = []
   const say = (m: string) => { if (onProgress) onProgress(m) }
 
@@ -79,18 +104,42 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
 
   try {
     if (launchCoordinator) {
-      const existingCoordinator = (await relayBus.query({
+      const existingCoordinators = (await relayBus.query({
         type: 'query',
         name: 'agent:list',
-      })).find(agent =>
+      })).filter(agent =>
         isWebCoordinatorRole(agent.role) &&
-        agent.status !== 'stopped' &&
-        agent.status !== 'error',
+        !['stopped', 'error'].includes(agent.status),
       )
-      if (existingCoordinator) {
+      for (const existingCoordinator of existingCoordinators) {
+        if (existingCoordinator.status === 'lost') {
+          await relayBus.send({
+            type: 'command',
+            name: 'agent:stop',
+            payload: { agentId: existingCoordinator.agentId },
+          })
+          say(`Limpiado el registro perdido del orquestador Web ${existingCoordinator.agentId}.`)
+          continue
+        }
+        if (existingCoordinator.status === 'ready' && existingCoordinator.debugPort &&
+          existingCoordinator.activeExecutions === 0 && existingCoordinator.unknownExecutions === 0 &&
+          !(await isDebugPortActive(existingCoordinator.debugPort))) {
+          await relayBus.send({
+            type: 'command',
+            name: 'agent:stop',
+            payload: { agentId: existingCoordinator.agentId },
+          })
+          say(
+            `El orquestador Web registrado (${existingCoordinator.agentId}) no responde en CDP :` +
+            `${existingCoordinator.debugPort}; su registro obsoleto se limpió de forma segura.`,
+          )
+          continue
+        }
         throw new Error(
           `Ya existe un pool con orquestador Web registrado (${existingCoordinator.agentId}, ` +
-          `estado ${existingCoordinator.status}). Detén o retira ese pool antes de lanzar otro.`,
+          `estado ${existingCoordinator.status}${existingCoordinator.debugPort
+            ? `, CDP :${existingCoordinator.debugPort}`
+            : ''}). Detén o retira ese pool antes de lanzar otro.`,
         )
       }
     }
@@ -123,9 +172,6 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
       : []
     for (let index = 0; index < count; index++) {
       if (sessionModes[index] !== 'chrome-profile') continue
-      if (platformId !== 'chatgpt') {
-        throw new Error('Los perfiles locales de Chrome solo están disponibles para ChatGPT.')
-      }
       const profileId = chromeProfileDirectories[index]
       if (!profileId || !availableChromeProfiles.some(profile => profile.id === profileId)) {
         throw new Error(`Selecciona un perfil local de Chrome válido para la instancia ${index + 1}.`)
@@ -277,7 +323,7 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
             detail: `Preparando SuperAssistant · puerto ${agent.debugPort}`,
           })
           await prepareSAAgentForWebRelay(agent.debugPort, agent.saExtensionId, platformId)
-          if (agent.sessionMode === 'chrome-profile') {
+          if (agent.sessionMode === 'chrome-profile' && platformId === 'chatgpt') {
             const auth = await verifyChatGPTAuth(agent.debugPort, {
               timeoutMs: 3000,
               pollIntervalMs: 500,
@@ -294,11 +340,50 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
               )
             }
           }
-          if (purpose === 'agent') {
+        } catch (error) {
+          await workspaceInstanceLaunchHistoryStore.append({
+            instanceId: agent.agentId,
+            status: 'failed',
+            detail: `Falló la preparación de SuperAssistant · ${String(error)}`,
+          })
+          failures.push(
+            `${isWebCoordinatorRole(agent.role) ? 'orquestador Web' : agent.role ?? 'Relay'} ` +
+            `(${agent.agentId}, puerto ${agent.debugPort}): falló la preparación de SuperAssistant: ${String(error)}`,
+          )
+          await stopViaBus(agent.agentId)
+          continue
+        }
+        if (purpose === 'agent') {
+          try {
             say(agent.agentId + ': enviando instrucciones iniciales y esperando confirmacion')
             await verifyWebRelayStartup(agent)
             say(agent.agentId + ': instrucciones iniciales confirmadas; herramientas pendientes de validacion operativa')
+          } catch (error) {
+            const isUnconfirmed = isWebPromptDeliveryUnconfirmedError(error)
+            if (isUnconfirmed) {
+              unconfirmedAgentIds.add(agent.agentId)
+              unconfirmedAgents.push({ ...agent, status: 'startup_verifying' })
+            }
+            const detail = isUnconfirmed
+              ? `ACK de inicio no confirmado; el Relay permanece abierto para inspección y no se reintentará automáticamente: ${String(error)}`
+              : `falló la verificación de instrucciones iniciales: ${String(error)}`
+            failures.push(
+              `${isWebCoordinatorRole(agent.role) ? 'orquestador Web' : agent.role ?? 'Relay'} ` +
+              `(${agent.agentId}, puerto ${agent.debugPort}): ${detail}`,
+            )
+            await workspaceInstanceLaunchHistoryStore.append({
+              instanceId: agent.agentId,
+              status: isUnconfirmed ? 'unknown' : 'failed',
+              detail: isUnconfirmed
+                ? `ACK de inicio no confirmado; Relay conservado para inspección y sin reintento automático · ${String(error)}`
+                : `Falló la verificación de instrucciones iniciales · ${String(error)}`,
+            })
+            if (isUnconfirmed) break
+            await stopViaBus(agent.agentId)
+            continue
           }
+        }
+        try {
           preparedAgents.push(await relayBus.send({
             type: 'command',
             name: 'agent:sa-preparation-status',
@@ -315,10 +400,7 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
             status: 'failed',
             detail: `Falló la preparación · ${String(error)}`,
           })
-          failures.push(
-            `${isWebCoordinatorRole(agent.role) ? 'orquestador Web' : agent.role ?? 'Relay'} ` +
-            `(${agent.agentId}, puerto ${agent.debugPort}): falló la preparación de SuperAssistant: ${String(error)}`,
-          )
+          failures.push(`${agent.role ?? 'Relay'} (${agent.agentId}): no se pudo confirmar el estado listo: ${String(error)}`)
           await stopViaBus(agent.agentId)
         }
       }
@@ -330,6 +412,9 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
       const readyCoordinators = selectReady(coordinatorPlan)
       await stopUnavailable(coordinatorPlan, readyCoordinators)
       const preparedCoordinators = await prepareAgents(readyCoordinators)
+      if (unconfirmedAgentIds.size > 0) {
+        throw new Error('El ACK de inicio del orquestador quedó sin confirmar.')
+      }
       if (preparedCoordinators.length === 0) {
         throw new Error(
           `0/${coordinatorPlan.length} candidatos a orquestador Web pasaron los gates de inicio y SuperAssistant; ` +
@@ -343,13 +428,18 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
     const readyWorkers = selectReady(workerPlan)
     await stopUnavailable(workerPlan, readyWorkers)
     prepared.push(...await prepareAgents(readyWorkers))
+    if (unconfirmedAgentIds.size > 0) {
+      throw new Error('El ACK de inicio de un worker quedó sin confirmar.')
+    }
 
-    const min = getMinimumRelayCount(purpose, launchCoordinator)
+    const requiresWorker = workerPlan.length > 0
+    const min = getMinimumRelayCount(purpose, launchCoordinator, requiresWorker)
     const hasPreparedCoordinator = !launchCoordinator ||
       prepared.some(agent => isWebCoordinatorRole(agent.role))
-    const hasPreparedWorker = !launchCoordinator ||
-      prepared.some(agent => !isWebCoordinatorRole(agent.role))
-    if (prepared.length < min || !hasPreparedCoordinator || !hasPreparedWorker) {
+    const hasPreparedWorker = !requiresWorker ||
+      prepared.some(agent => agent.role?.startsWith('worker-'))
+    if (prepared.length < min ||
+      !hasRequiredLaunchRoles(prepared, launchCoordinator, requiresWorker)) {
       throw new Error(
         prepared.length + '/' + count + ' preparados (min ' + min + ')' +
         (!hasPreparedCoordinator
@@ -366,11 +456,30 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
     return { success: true, readyAgents: prepared, failures }
 
   } catch (err) {
-    for (const id of attempted) await stopViaBus(id)
+    for (const id of attempted) {
+      if (!unconfirmedAgentIds.has(id)) await stopViaBus(id)
+    }
     await closeTemporarilyOpenedMasterSources(openedMasterSources, failures)
-    recordLaunchWarnings(platformId, purpose, 'failed', failures, String(err))
+    const outcomeUnknown = unconfirmedAgentIds.size > 0
+    const errorMessage = outcomeUnknown
+      ? 'El ACK de inicio del Relay quedó sin confirmar. La instancia se conservó abierta para inspección; no se enviará otro prompt automáticamente.'
+      : String(err)
+    recordLaunchWarnings(
+      platformId,
+      purpose,
+      outcomeUnknown ? 'unknown' : 'failed',
+      failures,
+      errorMessage,
+    )
     const detail = failures.length ? `\nDetalles:\n${failures.join('\n')}` : ''
-    return { success: false, readyAgents: [], failures, error: `${String(err)}${detail}` }
+    return {
+      success: false,
+      readyAgents: [],
+      ...(unconfirmedAgents.length > 0 ? { unconfirmedAgents } : {}),
+      failures,
+      error: `${errorMessage}${detail}`,
+      ...(outcomeUnknown ? { unknown: true } : {}),
+    }
   }
 }
 
@@ -395,7 +504,7 @@ async function closeTemporarilyOpenedMasterSources(
 function recordLaunchWarnings(
   platformId: string,
   purpose: LaunchOpts['purpose'],
-  status: 'partial' | 'failed',
+  status: 'partial' | 'failed' | 'unknown',
   failures: string[],
   summary?: string,
 ): void {
@@ -414,7 +523,7 @@ function recordLaunchWarnings(
   for (const failure of failures) {
     sharedActivityJournal.append({
       source: 'orchestration',
-      event: 'relay:launch-instance-failure',
+      event: status === 'unknown' ? 'relay:launch-instance-unknown' : 'relay:launch-instance-failure',
       details: { platformId, purpose, failure },
     })
   }

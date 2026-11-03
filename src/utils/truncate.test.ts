@@ -1,4 +1,5 @@
 import { truncate, truncateToWidth, truncatePathMiddle } from './truncate.js'
+import { describe, expect, test } from 'bun:test'
 
 describe('truncate utilities', () => {
   test('truncate returns empty string for undefined input', () => {

@@ -39,4 +39,17 @@ describe('SuperAssistant Web Relay prompt', () => {
     const original = '[SuperAssistant Operational Instructions]\nUser task'
     expect(formatSuperAssistantPrompt(original, [{ name: 'Read' }])).toBe(original)
   })
+
+  test('gives a coordinator no tool protocol even when the prompt contains SA instructions', () => {
+    const prompt = formatSuperAssistantPrompt(
+      '[SuperAssistant Operational Instructions]\nDo not act',
+      [{ name: 'Bash' }],
+      false,
+    )
+
+    expect(prompt).toContain('You have no tools')
+    expect(prompt).toContain('must not emit tool-call protocols')
+    expect(prompt).not.toContain('<tool name="Bash">')
+    expect(prompt).toContain('[SuperAssistant Operational Instructions]')
+  })
 })

@@ -1,0 +1,144 @@
+{
+  "name": "openmcp-workspace-join",
+  "displayName": "OpenMCP Workspace Join",
+  "description": "Lets Copilot opt into an already-running OpenMCP Workspace per VS Code session, with grant-aware reconnect and permission-gated collaboration tools.",
+  "version": "0.1.10",
+  "publisher": "openmcp",
+  "engines": {
+    "vscode": "^1.99.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:openmcp-workspace-join.connect",
+    "onCommand:openmcp-workspace-join.disconnect",
+    "onCommand:openmcp-workspace-join.retry",
+    "onLanguageModelTool:openmcp_join_workspace",
+    "onLanguageModelTool:openmcp_workspace_action"
+  ],
+  "main": "./extension.js",
+  "files": [
+    "extension.js",
+    "join-flow.js",
+    "mcp-client.js",
+    "README.md",
+    "package.json"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "openmcp-workspace-join.connect",
+        "title": "OpenMCP Workspace: Connect for This Session"
+      },
+      {
+        "command": "openmcp-workspace-join.disconnect",
+        "title": "OpenMCP Workspace: Disconnect for This Session"
+      },
+      {
+        "command": "openmcp-workspace-join.retry",
+        "title": "OpenMCP Workspace: Connect or Retry"
+      }
+    ],
+    "languageModelTools": [
+      {
+        "name": "openmcp_join_workspace",
+        "toolReferenceName": "openmcp_join_workspace",
+        "displayName": "Join OpenMCP Workspace",
+        "modelDescription": "Workspace participation is opt-in for each VS Code session. Use this tool only when the user asks to connect or request a new permission set. It reuses a saved grant when available; otherwise the user confirms and the Workspace owner must approve unless Safe Mode approves it. The ID and provider are fixed by the extension; the only optional input is the requested permission subset.",
+        "userDescription": "Request owner-approved access to the already-running local OpenMCP Workspace.",
+        "canBeReferencedInPrompt": true,
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "capabilities": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "workspace.safe_read",
+                  "workspace.read",
+                  "workspace.collaborate",
+                  "instances.inspect",
+                  "instances.interact",
+                  "conversations.read",
+                  "conversations.interact",
+                  "canvas.write",
+                  "canvas.approve"
+                ]
+              },
+              "description": "Optional permissions to request. Defaults to workspace.read."
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "openmcp_workspace_action",
+        "toolReferenceName": "openmcp_workspace_action",
+        "displayName": "Use OpenMCP Workspace",
+        "modelDescription": "Use this tool only when the user asks to use OpenMCP Workspace. Invoking an action opts into Workspace for this VS Code session and restores a saved grant without requesting new access. Actions include reading shared state, inspecting registered web instances, claiming assigned tasks, completing tasks, and reading/posting shared messages. The Workspace checks the participant's current permissions for every action; the user must confirm the VS Code tool invocation.",
+        "userDescription": "Read or collaborate with the connected OpenMCP Workspace.",
+        "canBeReferencedInPrompt": true,
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "read_overview",
+                "read_state",
+                "list_instances",
+                "inspect_instance",
+                "send_instance_prompt",
+                "claim_tasks",
+                "complete_task",
+                "post_message",
+                "read_messages"
+              ]
+            },
+            "agentId": {
+              "type": "string",
+              "description": "Exact Relay agent ID for inspect_instance; use sourceId instead for a Master Session."
+            },
+            "sourceId": {
+              "type": "string",
+              "description": "Exact Master Session source ID for inspect_instance; use agentId instead for a Relay."
+            },
+            "prompt": {
+              "type": "string",
+              "description": "Prompt to send to the exact selected Relay or Master Session."
+            },
+            "taskId": {
+              "type": "string",
+              "description": "Exact task ID assigned to this participant."
+            },
+            "response": {
+              "type": "string",
+              "description": "Result for the claimed task. Provide exactly one of response or error."
+            },
+            "error": {
+              "type": "string",
+              "description": "Failure reason for the claimed task. Provide exactly one of response or error."
+            },
+            "text": {
+              "type": "string",
+              "description": "Message to publish in the shared Workspace."
+            },
+            "limit": {
+              "type": "number",
+              "description": "Maximum messages to read, from 1 to 100."
+            },
+            "afterTimestamp": {
+              "type": "number",
+              "description": "Only read messages newer than this epoch timestamp."
+            }
+          },
+          "required": ["action"],
+          "additionalProperties": false
+        }
+      }
+    ]
+  }
+}

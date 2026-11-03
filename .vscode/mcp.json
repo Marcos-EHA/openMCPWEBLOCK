@@ -1,0 +1,16 @@
+{
+  "servers": {
+    "openmcp-workspace": {
+      "type": "stdio",
+      "command": "bun",
+      "args": [
+        "run",
+        "scripts/workspaceMcpStdio.ts"
+      ],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "OPENMCP_PROJECT_ROOT": "${workspaceFolder}"
+      }
+    }
+  }
+}

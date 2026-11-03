@@ -173,17 +173,14 @@ export const ADAPTERS: Record<string, PlatformAdapter> = {
 (function() {
   const msgs = document.querySelectorAll(${JSON.stringify(CHATGPT_ASSISTANT_SELECTOR)});
   if (!msgs.length) return null;
-  for (var i = msgs.length - 1; i >= 0; i--) {
-    var m = msgs[i];
-    var md = m.matches('[data-markdown-text-style="assistant-message"]')
-      ? m
-      : m.querySelector('[data-markdown-text-style="assistant-message"], [data-assistant-markdown], .markdown, .prose');
-    var text = md ? md.innerText : m.innerText;
-    if (text && text.trim().length > 0) {
-      return text.replace(/^ChatGPT(\\s+Plus)?\\s+/i, '').trim();
-    }
-  }
-  return null;
+  var m = msgs[msgs.length - 1];
+  var md = m.matches('[data-markdown-text-style="assistant-message"]')
+    ? m
+    : m.querySelector('[data-markdown-text-style="assistant-message"], [data-assistant-markdown], .markdown, .prose');
+  var text = md ? md.innerText : m.innerText;
+  return text && text.trim().length > 0
+    ? text.replace(/^ChatGPT(\\s+Plus)?\\s+/i, '').trim()
+    : null;
 })()`,
     timeoutMs: 120_000,
     pollMs: 2000,
@@ -293,9 +290,9 @@ return true;
       style.visibility !== 'hidden' && style.display !== 'none';
   };
   const editor = Array.from(document.querySelectorAll(
-    'form textarea[name="message"][placeholder="Ask anything…"]'
+    'form textarea[name="message"]'
   )).find(isVisible);
-  if (!editor) return false;
+  if (!editor || editor.disabled || editor.readOnly) return false;
   editor.focus();
   const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
   if (setter) setter.call(editor, text); else editor.value = text;
@@ -311,9 +308,15 @@ return true;
     return rect.width > 0 && rect.height > 0 &&
       style.visibility !== 'hidden' && style.display !== 'none';
   };
-  const button = Array.from(document.querySelectorAll(
-    'form button[aria-label="Send message"]'
-  )).find(element => isVisible(element) && !element.disabled);
+  const form = Array.from(document.querySelectorAll(
+    'form textarea[name="message"]'
+  )).find(isVisible)?.closest('form');
+  const button = Array.from(form?.querySelectorAll(
+    'button[type="submit"], button[aria-label*="send" i], button[aria-label*="submit" i], ' +
+    'button[data-testid*="send" i], button[data-testid*="submit" i]'
+  ) ?? []).find(button =>
+    isVisible(button) && !button.disabled && button.getAttribute('aria-disabled') !== 'true'
+  );
   if (!button) return false;
   button.click();
   return true;

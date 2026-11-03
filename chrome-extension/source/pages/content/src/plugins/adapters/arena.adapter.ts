@@ -1,30 +1,12 @@
 import type { Root } from 'react-dom/client';
 import { BaseAdapterPlugin } from './base.adapter';
 import type { AdapterCapability, PluginContext } from '../plugin-types';
-
-const ARENA_INPUT_SELECTOR = 'form textarea[name="message"][placeholder="Ask anything…"]';
-const ARENA_ATTACH_SELECTOR = 'form button[aria-label="Add files"]';
-
-type ArenaInsertionPoint = { container: Element; insertAfter: Element };
-
-function isVisible(element: Element): boolean {
-  const style = window.getComputedStyle(element);
-  return style.display !== 'none' && style.visibility !== 'hidden' && element.getClientRects().length > 0;
-}
-
-export function findArenaInsertionPoint(doc: Document = document): ArenaInsertionPoint | null {
-  const input = Array.from(doc.querySelectorAll<HTMLTextAreaElement>(ARENA_INPUT_SELECTOR)).find(isVisible);
-  const composer = input?.closest('form');
-  if (!composer) return null;
-
-  const attachButton = Array.from(
-    composer.querySelectorAll<HTMLButtonElement>(ARENA_ATTACH_SELECTOR),
-  ).find(isVisible);
-  const actionContainer = attachButton?.parentElement;
-  if (!attachButton || !actionContainer) return null;
-
-  return { container: actionContainer, insertAfter: attachButton };
-}
+import {
+  findArenaInput,
+  findArenaInsertionPoint,
+  findArenaSendButton,
+  isSupportedArenaPath,
+} from './arena.adapter.selectors';
 
 export class ArenaAdapter extends BaseAdapterPlugin {
   readonly name = 'ArenaAdapter';
@@ -35,10 +17,19 @@ export class ArenaAdapter extends BaseAdapterPlugin {
   private observer: MutationObserver | null = null;
   private popoverContainer: HTMLElement | null = null;
   private popoverRoot: Root | null = null;
+  private compactControlStyles: HTMLStyleElement | null = null;
+  private popoverRefreshTimer: number | null = null;
+  private readonly refreshPopover = () => {
+    if (this.popoverRefreshTimer !== null) return;
+    this.popoverRefreshTimer = window.setTimeout(() => {
+      this.popoverRefreshTimer = null;
+      this.ensurePopover();
+    }, 100);
+  };
 
   isSupported(): boolean {
     return window.location.hostname === 'arena.ai' &&
-      window.location.pathname.replace(/\/+$/, '') === '/text/direct';
+      isSupportedArenaPath(window.location.pathname);
   }
 
   async initialize(context: PluginContext): Promise<void> {
@@ -48,8 +39,14 @@ export class ArenaAdapter extends BaseAdapterPlugin {
   async activate(): Promise<void> {
     if (this.currentStatus === 'active') return;
     await super.activate();
-    this.observer = new MutationObserver(() => this.ensurePopover());
-    this.observer.observe(document.documentElement, { childList: true, subtree: true });
+    this.installCompactControlStyles();
+    this.observer = new MutationObserver(this.refreshPopover);
+    this.observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+    });
+    window.addEventListener('resize', this.refreshPopover);
+    window.addEventListener('popstate', this.refreshPopover);
     this.ensurePopover();
   }
 
@@ -57,7 +54,15 @@ export class ArenaAdapter extends BaseAdapterPlugin {
     if (this.currentStatus === 'inactive' || this.currentStatus === 'disabled') return;
     this.observer?.disconnect();
     this.observer = null;
+    if (this.popoverRefreshTimer !== null) {
+      window.clearTimeout(this.popoverRefreshTimer);
+      this.popoverRefreshTimer = null;
+    }
+    window.removeEventListener('resize', this.refreshPopover);
+    window.removeEventListener('popstate', this.refreshPopover);
     this.removePopover();
+    this.compactControlStyles?.remove();
+    this.compactControlStyles = null;
     await super.deactivate();
   }
 
@@ -67,10 +72,8 @@ export class ArenaAdapter extends BaseAdapterPlugin {
   }
 
   async insertText(text: string, options?: { targetElement?: HTMLElement }): Promise<boolean> {
-    const input = options?.targetElement ?? Array.from(
-      document.querySelectorAll<HTMLTextAreaElement>(ARENA_INPUT_SELECTOR),
-    ).find(isVisible);
-    if (!(input instanceof HTMLTextAreaElement) || !input.isConnected) {
+    const input = options?.targetElement ?? findArenaInput();
+    if (!(input instanceof HTMLTextAreaElement) || !input.isConnected || input.disabled || input.readOnly) {
       this.context.logger.error('Could not find the Arena Direct Chat input');
       return false;
     }
@@ -85,13 +88,8 @@ export class ArenaAdapter extends BaseAdapterPlugin {
   }
 
   async submitForm(options?: { formElement?: HTMLFormElement }): Promise<boolean> {
-    const input = Array.from(
-      document.querySelectorAll<HTMLTextAreaElement>(ARENA_INPUT_SELECTOR),
-    ).find(isVisible);
-    const composer = options?.formElement ?? input?.closest('form');
-    const button = Array.from(
-      composer?.querySelectorAll<HTMLButtonElement>('button[aria-label="Send message"]') ?? [],
-    ).find(candidate => isVisible(candidate) && !candidate.disabled);
+    const composer = options?.formElement ?? findArenaInput()?.closest('form');
+    const button = findArenaSendButton(composer);
     if (!button) {
       this.context.logger.error('Could not find an enabled Arena Direct Chat send button');
       return false;
@@ -107,13 +105,29 @@ export class ArenaAdapter extends BaseAdapterPlugin {
       this.removePopover();
       return;
     }
-    if (this.popoverContainer?.isConnected) return;
-
-    this.disposeDisconnectedPopover();
-    if (document.getElementById('mcp-popover-container')) return;
-
     const insertionPoint = findArenaInsertionPoint();
     if (!insertionPoint) return;
+    const isAtInsertionPoint = (container: Element): boolean =>
+      container.parentElement === insertionPoint.container &&
+      container.nextElementSibling === insertionPoint.insertBefore;
+    if (this.popoverContainer?.isConnected) {
+      if (isAtInsertionPoint(this.popoverContainer)) return;
+      insertionPoint.container.insertBefore(this.popoverContainer, insertionPoint.insertBefore);
+      return;
+    }
+    if (this.popoverContainer) {
+      insertionPoint.container.insertBefore(this.popoverContainer, insertionPoint.insertBefore);
+      return;
+    }
+
+    const existingContainer = document.getElementById('mcp-popover-container');
+    if (existingContainer) {
+      if (isAtInsertionPoint(existingContainer)) {
+        this.popoverContainer = existingContainer as HTMLElement;
+        return;
+      }
+      existingContainer.remove();
+    }
 
     const container = document.createElement('div');
     container.id = 'mcp-popover-container';
@@ -122,9 +136,33 @@ export class ArenaAdapter extends BaseAdapterPlugin {
     container.style.flex = '0 0 auto';
     container.style.alignItems = 'center';
     container.style.margin = '0 4px';
-    insertionPoint.container.insertBefore(container, insertionPoint.insertAfter.nextSibling);
+    insertionPoint.container.insertBefore(container, insertionPoint.insertBefore);
     this.popoverContainer = container;
     void this.renderPopover(container);
+  }
+
+  private installCompactControlStyles(): void {
+    document.getElementById('mcp-arena-compact-control-styles')?.remove();
+    const style = document.createElement('style');
+    style.id = 'mcp-arena-compact-control-styles';
+    style.textContent = `
+      #mcp-popover-container[data-adapter="ArenaAdapter"] .mcp-main-button {
+        box-sizing: border-box !important;
+        width: 36px !important;
+        min-width: 36px !important;
+        height: 36px !important;
+        padding: 0 !important;
+        margin: 0 !important;
+        font-size: 0 !important;
+      }
+      #mcp-popover-container[data-adapter="ArenaAdapter"] .mcp-main-button img {
+        width: 20px !important;
+        height: 20px !important;
+        margin: 0 !important;
+      }
+    `;
+    (document.head ?? document.documentElement).appendChild(style);
+    this.compactControlStyles = style;
   }
 
   private async renderPopover(container: HTMLElement): Promise<void> {
@@ -194,14 +232,6 @@ export class ArenaAdapter extends BaseAdapterPlugin {
       },
       updateUI: update,
     };
-  }
-
-  private disposeDisconnectedPopover(): void {
-    if (this.popoverContainer && !this.popoverContainer.isConnected) {
-      this.popoverRoot?.unmount();
-      this.popoverRoot = null;
-      this.popoverContainer = null;
-    }
   }
 
   private removePopover(): void {

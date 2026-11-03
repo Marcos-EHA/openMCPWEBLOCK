@@ -1014,7 +1014,7 @@ function getVSCodeIDECommandByParentProcess(): string | null {
     return null
   }
 }
-async function getVSCodeIDECommand(ideType: IdeType): Promise<string | null> {
+export async function getVSCodeIDECommand(ideType: IdeType): Promise<string | null> {
   const parentExecutable = getVSCodeIDECommandByParentProcess()
   if (parentExecutable) {
     // Verify the parent executable actually exists

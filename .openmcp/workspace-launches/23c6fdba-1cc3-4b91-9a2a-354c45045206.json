@@ -1,0 +1,1 @@
+{"id":"23c6fdba-1cc3-4b91-9a2a-354c45045206","status":"succeeded","createdAt":1793640271210,"target":"master","platformId":"master","request":{"type":"launch","target":"master","platformId":"master","masterSessionSourceIds":["empresarioclaude"],"prepareSuperAssistant":true,"registerAsWorkspaceWorker":false},"finishedAt":1793640288647}

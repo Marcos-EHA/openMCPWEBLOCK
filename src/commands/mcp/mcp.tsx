@@ -19,8 +19,10 @@ import {
   type McpExecutionMode,
 } from '../../utils/config.js';
 import { sendWebPrompt } from '../../services/webRelay/WebRelayProvider.js';
+import { isWebPromptDeliveryUnconfirmedError } from '../../services/webRelay/WebPromptDelivery.js';
 import { MCP_PORT } from '../../services/mcpServer/mcpPort.js';
 import { runCoordinatedWebTask, type WebRelayCoordinatorEvent } from '../../services/webRelay/WebRelayCoordinator.js';
+import { resolveApiOrchestratorModel } from '../../services/webRelay/apiOrchestratorModels.js';
 import { getConfiguredMcpServerNames, getMcpConfigByName } from '../../services/mcp/config.js';
 import { validateMcpModeConnectivity } from '../../services/mcp/client.js';
 import { useOrchestratorState } from '../../hooks/useOrchestratorState.js';
@@ -197,8 +199,9 @@ function MCPAgentTask({
       ),
       coordinatorAgentId: config.webRelayCoordinatorAgentId,
       orchestratorBrain: config.webRelayOrchestratorBrain ?? 'api',
-      sendPrompt: (prompt, targetPlatformId, agentId) =>
-        sendWebPrompt(prompt, targetPlatformId, agentId),
+      apiOrchestratorModel: resolveApiOrchestratorModel(config.webRelayOrchestratorModel),
+      sendPrompt: (prompt, targetPlatformId, agentId, options) =>
+        sendWebPrompt(prompt, targetPlatformId, agentId, options),
       onEvent: event => {
         if (event.type === 'task-started') taskTraceId = event.taskId
         setEvents(previous => [...previous, event])
@@ -236,7 +239,9 @@ function MCPAgentTask({
       onCompleteRef.current(sections.join('\n\nâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€\n\n'))
     }).catch(error => {
       const detail = error instanceof Error ? error.message : String(error)
-      onCompleteRef.current(`No se pudo completar la coordinaciÃ³n Web Relay: ${detail}`)
+      onCompleteRef.current(isWebPromptDeliveryUnconfirmedError(error)
+        ? `Entrega sin confirmar. Inspecciona la conversación de la instancia antes de decidir si reintentas: ${detail}`
+        : `No se pudo completar la coordinación Web Relay: ${detail}`)
     })
   }, [platformId, state.agents, task])
 
@@ -256,6 +261,12 @@ function MCPAgentTask({
         return `Worker ${event.agentId}: respuesta recibida.`
       case 'worker-error':
         return `Worker ${event.agentId}: error â€” ${event.error}`
+      case 'worker-uncertain':
+        return `Worker ${event.agentId}: entrega sin confirmar; inspecciona la conversación antes de decidir si reintentas. ${event.error}`
+      case 'coordinator-uncertain':
+        return `Coordinador ${event.agentId}: ${event.stage === 'planning' ? 'plan' : 'revisión'} sin confirmar; inspecciona la conversación antes de decidir si reintentas. ${event.error}`
+      case 'worker-blocked':
+        return `Worker ${event.agentId}: no ejecutado; requiere ${event.dependencies.join(', ')}. ${event.reason}`
       case 'review-started':
         return `Coordinador ${event.agentId}: revisando el avance de los workers.`
       case 'review-response':
@@ -317,6 +328,25 @@ function MCPAgentTask({
         break
       case 'worker-error':
         panels.set(event.agentId, { ...panel, role: 'worker', status: 'Error', error: event.error })
+        break
+      case 'worker-uncertain':
+        panels.set(event.agentId, {
+          ...panel,
+          role: 'worker',
+          status: 'Entrega sin confirmar; no reintentes sin inspeccionar la conversación',
+          error: event.error,
+        })
+        break
+      case 'coordinator-uncertain':
+        panels.set(event.agentId, {
+          ...panel,
+          role: 'coordinador',
+          status: `${event.stage === 'planning' ? 'Plan' : 'Revisión'} sin confirmar; inspecciona la conversación antes de reintentar`,
+          error: event.error,
+        })
+        break
+      case 'worker-blocked':
+        panels.set(event.agentId, { ...panel, role: 'worker', status: 'Bloqueado', error: event.reason })
         break
       case 'review-started':
         panels.set(event.agentId, { ...panel, role: 'coordinador', status: 'Supervisando resultados' })
@@ -652,8 +682,9 @@ export async function call(onDone: LocalJSXCommandOnDone, _context: unknown, arg
     }
     if (parts[0] === 'workspace') {
       const { workspaceCmd } = await import('./workspaceCommand.js');
-      const result = workspaceCmd(parts.slice(1).join(' '));
-      onDone(result);
+      void workspaceCmd(parts.slice(1).join(' ')).then(onDone).catch(error => {
+        onDone(error instanceof Error ? error.message : String(error));
+      });
       return null;
     }
     if (parts[0] === 'recover') {

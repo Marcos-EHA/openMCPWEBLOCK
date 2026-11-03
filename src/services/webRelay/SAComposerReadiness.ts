@@ -4,6 +4,15 @@ export const SA_COMPOSER_BUTTON_SELECTOR =
   '#mcp-popover-container button[aria-label^="Ajustes MCP"], ' +
   '#mcp-popover-container button[aria-label^="MCP Settings"]'
 
+export function isSACompactComposerReady(
+  platformId: string,
+  state: { visible?: boolean; compact?: boolean; insideComposer?: boolean } | undefined,
+): boolean {
+  if (!state?.visible) return false
+  return !['chatgpt', 'arena'].includes(platformId) ||
+    (state.compact === true && state.insideComposer === true)
+}
+
 /** Shared with browser regression tests and the runtime readiness gate. */
 export const SA_COMPOSER_READINESS_SCRIPT = `(() => {
   const button = document.querySelector(${JSON.stringify(SA_COMPOSER_BUTTON_SELECTOR)});

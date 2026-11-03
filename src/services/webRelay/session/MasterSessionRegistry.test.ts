@@ -5,7 +5,9 @@ import path from 'node:path'
 import {
   createMasterSessionSource,
   getMasterSessionSource,
+  getOrCreateMasterSessionSource,
   listMasterSessionSources,
+  removeMasterSessionSource,
 } from './MasterSessionRegistry.js'
 
 const originalLocalAppData = process.env.LOCALAPPDATA
@@ -47,8 +49,36 @@ describe('MasterSessionRegistry', () => {
 
   test('rejects duplicate names and resolves unknown IDs explicitly', () => {
     createMasterSessionSource('Cuenta Norte')
-    expect(() => createMasterSessionSource(' cuenta   norte ')).toThrow('already exists')
+    expect(() => createMasterSessionSource(' cuenta   norte ')).toThrow(
+      'already exists as "Cuenta Norte" (cuenta-norte). Reuse it with /mcp master-session open cuenta-norte',
+    )
     expect(() => getMasterSessionSource('missing')).toThrow('Unknown Master Session source')
+  })
+
+  test('reuses a registered source for retrying preparation and rejects cross-platform reuse', () => {
+    const created = getOrCreateMasterSessionSource('Claude Retry', 'claude')
+    const retried = getOrCreateMasterSessionSource(' claude   retry ', 'claude')
+
+    expect(created.created).toBe(true)
+    expect(retried).toEqual({ source: created.source, created: false })
+    expect(listMasterSessionSources().filter(source => source.id === created.source.id)).toHaveLength(1)
+    expect(() => getOrCreateMasterSessionSource('Claude Retry', 'chatgpt'))
+      .toThrow('already exists as claude (claude-retry); it cannot be reused for chatgpt')
+  })
+
+  test('removes a source from the registry without deleting its Chrome profile', () => {
+    const source = createMasterSessionSource('Cancelled Registration', 'claude')
+    const profilePath = path.join(temporaryDataDir, 'openMCPWEBLOCK', source.profileDir)
+
+    expect(removeMasterSessionSource(source.id)).toEqual(source)
+    expect(listMasterSessionSources()).not.toContainEqual(source)
+    expect(fs.existsSync(profilePath)).toBe(true)
+    expect(() => getMasterSessionSource(source.id)).toThrow('Unknown Master Session source')
+  })
+
+  test('protects the default Master Session from removal', () => {
+    expect(() => removeMasterSessionSource('loco-verde')).toThrow('cannot be removed')
+    expect(listMasterSessionSources().map(source => source.id)).toContain('loco-verde')
   })
 
   test('creates platform-isolated Claude sources and defaults legacy entries to ChatGPT', () => {
@@ -84,6 +114,34 @@ describe('MasterSessionRegistry', () => {
       profileDir: path.join('master-sessions', 'astra-gpt'),
       debugPort: 9400,
       platformId: 'chatx',
+    })
+    expect(fs.existsSync(path.join(temporaryDataDir, 'openMCPWEBLOCK', source.profileDir, 'Default'))).toBe(true)
+    expect(listMasterSessionSources()).toContainEqual(source)
+  })
+
+  test('creates an isolated Kimi Master Session source', () => {
+    const source = createMasterSessionSource('Kimi Personal', 'kimi')
+
+    expect(source).toEqual({
+      id: 'kimi-personal',
+      name: 'Kimi Personal',
+      profileDir: path.join('master-sessions', 'kimi-personal'),
+      debugPort: 9400,
+      platformId: 'kimi',
+    })
+    expect(fs.existsSync(path.join(temporaryDataDir, 'openMCPWEBLOCK', source.profileDir, 'Default'))).toBe(true)
+    expect(listMasterSessionSources()).toContainEqual(source)
+  })
+
+  test('creates an isolated Arena.ai Master Session source', () => {
+    const source = createMasterSessionSource('Arena Research', 'arena')
+
+    expect(source).toEqual({
+      id: 'arena-research',
+      name: 'Arena Research',
+      profileDir: path.join('master-sessions', 'arena-research'),
+      debugPort: 9400,
+      platformId: 'arena',
     })
     expect(fs.existsSync(path.join(temporaryDataDir, 'openMCPWEBLOCK', source.profileDir, 'Default'))).toBe(true)
     expect(listMasterSessionSources()).toContainEqual(source)

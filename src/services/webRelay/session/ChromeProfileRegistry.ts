@@ -12,6 +12,8 @@ export interface ChromeProfileSource {
   name: string
 }
 
+export const BROWSER_PROFILE_MASTER_SOURCE_ID = 'openmcp-browser-profile-master'
+
 export interface ChromeLocalState {
   os_crypt?: Record<string, unknown>
   profile?: {
@@ -78,6 +80,37 @@ export function getChromeUserDataDirectory(): string {
   return path.join(localAppData, 'Google', 'Chrome', 'User Data')
 }
 
+export function getBrowserProfileMasterUserDataDirectory(): string {
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
+  return path.join(localAppData, 'openMCPWEBLOCK', 'browser-profile-master')
+}
+
+function getChromeProfileSourceLocation(profileId: string): {
+  name: string
+  userDataDirectory: string
+  profileDirectory: string
+} | undefined {
+  if (profileId === BROWSER_PROFILE_MASTER_SOURCE_ID) {
+    const userDataDirectory = getBrowserProfileMasterUserDataDirectory()
+    const profileDirectory = path.join(userDataDirectory, 'Default')
+    if (!fs.existsSync(path.join(profileDirectory, 'Preferences'))) return undefined
+    return {
+      name: 'Perfil Maestro de navegador',
+      userDataDirectory,
+      profileDirectory,
+    }
+  }
+  if (profileId !== 'Default' && !/^Profile \d+$/u.test(profileId)) return undefined
+  const profile = listChromeProfileSources().find(item => item.id === profileId)
+  if (!profile) return undefined
+  const userDataDirectory = getChromeUserDataDirectory()
+  return {
+    name: profile.name,
+    userDataDirectory,
+    profileDirectory: path.join(userDataDirectory, profileId),
+  }
+}
+
 export function parseChromeProfileSources(state: ChromeLocalState): ChromeProfileSource[] {
   const profileInfo = state.profile?.info_cache
   if (!profileInfo || typeof profileInfo !== 'object' || Array.isArray(profileInfo)) return []
@@ -99,19 +132,28 @@ export function parseChromeProfileSources(state: ChromeLocalState): ChromeProfil
 }
 
 export function listChromeProfileSources(): ChromeProfileSource[] {
-  if (process.platform !== 'win32') return []
-  const localStatePath = path.join(getChromeUserDataDirectory(), 'Local State')
-  if (!fs.existsSync(localStatePath)) return []
-
-  let state: ChromeLocalState
-  try {
-    state = JSON.parse(fs.readFileSync(localStatePath, 'utf8')) as ChromeLocalState
-  } catch (error) {
-    throw new Error(
-      `No se pudo leer el registro de perfiles de Chrome: ${error instanceof Error ? error.message : String(error)}`,
-    )
+  let profiles: ChromeProfileSource[] = []
+  if (process.platform === 'win32') {
+    const localStatePath = path.join(getChromeUserDataDirectory(), 'Local State')
+    if (fs.existsSync(localStatePath)) {
+      let state: ChromeLocalState
+      try {
+        state = JSON.parse(fs.readFileSync(localStatePath, 'utf8')) as ChromeLocalState
+      } catch (error) {
+        throw new Error(
+          `No se pudo leer el registro de perfiles de Chrome: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+      profiles = parseChromeProfileSources(state)
+    }
   }
-  return parseChromeProfileSources(state)
+  if (process.platform === 'win32' && getChromeProfileSourceLocation(BROWSER_PROFILE_MASTER_SOURCE_ID)) {
+    profiles.push({
+      id: BROWSER_PROFILE_MASTER_SOURCE_ID,
+      name: 'Perfil Maestro de navegador',
+    })
+  }
+  return profiles
 }
 
 export function getBlockingChromeProfileProcessIds(
@@ -148,7 +190,41 @@ export function getBlockingChromeProfileProcessIds(
   return blockingProcessIds
 }
 
-async function listBlockingDefaultChromeProcessIds(userDataDirectory: string): Promise<number[]> {
+export function getChromeProfileProcessIds(
+  processes: unknown,
+  userDataDirectory: string,
+): number[] {
+  const processList = Array.isArray(processes) ? processes : [processes]
+  const normalizedUserDataDirectory = path.resolve(userDataDirectory).replace(/\\/g, '/').toLowerCase()
+  const matchingProcessIds: number[] = []
+  for (const processInfo of processList) {
+    if (processInfo === null || typeof processInfo !== 'object') {
+      throw new Error('No se pudo confirmar el estado del perfil Chrome.')
+    }
+    const processRecord = processInfo as Record<string, unknown>
+    const processId = processRecord.processId
+    const commandLine = processRecord.commandLine
+    if (
+      typeof processId !== 'number' ||
+      (commandLine !== null && commandLine !== undefined && typeof commandLine !== 'string')
+    ) {
+      throw new Error('No se pudo confirmar el estado del perfil Chrome.')
+    }
+    const command = typeof commandLine === 'string' ? commandLine : ''
+    const normalizedCommand = command.replace(/\\/g, '/').toLowerCase()
+    const userDataArgument = normalizedCommand.match(/--user-data-dir=(?:"([^"]+)"|([^\s"]+))/u)
+    const processUserDataDirectory = userDataArgument?.[1] ?? userDataArgument?.[2]
+    if (
+      processUserDataDirectory &&
+      path.resolve(processUserDataDirectory).replace(/\\/g, '/').toLowerCase() === normalizedUserDataDirectory
+    ) {
+      matchingProcessIds.push(processId)
+    }
+  }
+  return matchingProcessIds
+}
+
+async function listChromeProcesses(): Promise<unknown> {
   let stdout: string
   try {
     const result = await execFile('powershell.exe', [
@@ -164,21 +240,31 @@ async function listBlockingDefaultChromeProcessIds(userDataDirectory: string): P
     stdout = result.stdout
   } catch (error) {
     throw new Error(
-      `No se pudo comprobar si Chrome está usando el perfil normal; no se copiará por seguridad. ` +
+      `No se pudo comprobar si Chrome está usando el perfil seleccionado; no se copiará por seguridad. ` +
       `${error instanceof Error ? error.message : String(error)}`,
     )
   }
-  let processes: unknown
   try {
-    processes = JSON.parse(stdout.trim() || '[]')
+    return JSON.parse(stdout.trim() || '[]')
   } catch (error) {
     throw new Error(
       `No se pudo interpretar el estado de Chrome; no se copiará el perfil por seguridad. ` +
       `${error instanceof Error ? error.message : String(error)}`,
     )
   }
+}
+
+async function listBlockingDefaultChromeProcessIds(userDataDirectory: string): Promise<number[]> {
+  const processes = await listChromeProcesses()
   const blockingProcessIds = getBlockingChromeProfileProcessIds(processes, userDataDirectory)
   return blockingProcessIds
+}
+
+export async function listChromeProfileProcessIdsUsingUserDataDirectory(
+  userDataDirectory: string,
+): Promise<number[]> {
+  if (process.platform !== 'win32') return []
+  return getChromeProfileProcessIds(await listChromeProcesses(), userDataDirectory)
 }
 
 function formatBlockingChromeMessage(blockingProcessIds: number[]): string {
@@ -193,26 +279,21 @@ function formatBlockingChromeMessage(blockingProcessIds: number[]): string {
   )
 }
 
-async function assertDefaultChromeIsClosed(userDataDirectory: string): Promise<void> {
-  const blockingProcessIds = await listBlockingDefaultChromeProcessIds(userDataDirectory)
-  if (blockingProcessIds.length > 0) {
-    throw new Error(formatBlockingChromeMessage(blockingProcessIds))
-  }
-}
-
 export async function closeChromeBeforeProfileCopy(profileId: string): Promise<void> {
   if (process.platform !== 'win32') {
     throw new Error('La copia aislada de perfiles locales de Chrome está disponible por ahora en Windows.')
   }
-  if (profileId !== 'Default' && !/^Profile \d+$/u.test(profileId)) {
-    throw new Error('El perfil local de Chrome seleccionado no es válido.')
-  }
-  if (!listChromeProfileSources().some(profile => profile.id === profileId)) {
+  const profileSource = getChromeProfileSourceLocation(profileId)
+  if (!profileSource) {
     throw new Error('El perfil de Chrome seleccionado ya no está disponible.')
   }
 
-  const userDataDirectory = getChromeUserDataDirectory()
-  const blockingProcessIds = await listBlockingDefaultChromeProcessIds(userDataDirectory)
+  const userDataDirectory = profileSource.userDataDirectory
+  const managedProfile = profileId === BROWSER_PROFILE_MASTER_SOURCE_ID
+  const findProcesses = () => managedProfile
+    ? listChromeProfileProcessIdsUsingUserDataDirectory(userDataDirectory)
+    : listBlockingDefaultChromeProcessIds(userDataDirectory)
+  const blockingProcessIds = await findProcesses()
   if (blockingProcessIds.length === 0) return
 
   const escapedUserDataDirectory = userDataDirectory.replace(/'/g, "''")
@@ -243,10 +324,10 @@ export async function closeChromeBeforeProfileCopy(profileId: string): Promise<v
 
   for (let attempt = 0; attempt < 20; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 500))
-    if ((await listBlockingDefaultChromeProcessIds(userDataDirectory)).length === 0) return
+    if ((await findProcesses()).length === 0) return
   }
 
-  const remainingProcessIds = await listBlockingDefaultChromeProcessIds(userDataDirectory)
+  const remainingProcessIds = await findProcesses()
   throw new Error(
     `OpenMCP solicitó el cierre normal de Chrome, pero el proceso sigue activo. ` +
     `${formatBlockingChromeMessage(remainingProcessIds)} No se forzó ni terminó ningún proceso.`,
@@ -257,19 +338,22 @@ export async function assertChromeProfileCopyAllowed(profileId: string): Promise
   if (process.platform !== 'win32') {
     throw new Error('La copia aislada de perfiles locales de Chrome está disponible por ahora en Windows.')
   }
-  if (profileId !== 'Default' && !/^Profile \d+$/u.test(profileId)) {
-    throw new Error('El perfil local de Chrome seleccionado no es válido.')
-  }
-  const profileSource = listChromeProfileSources().find(profile => profile.id === profileId)
+  const profileSource = getChromeProfileSourceLocation(profileId)
   if (!profileSource) throw new Error('El perfil de Chrome seleccionado ya no está disponible.')
-  await assertDefaultChromeIsClosed(getChromeUserDataDirectory())
+  const blockingProcessIds = profileId === BROWSER_PROFILE_MASTER_SOURCE_ID
+    ? await listChromeProfileProcessIdsUsingUserDataDirectory(profileSource.userDataDirectory)
+    : await listBlockingDefaultChromeProcessIds(profileSource.userDataDirectory)
+  if (blockingProcessIds.length > 0) {
+    throw new Error(formatBlockingChromeMessage(blockingProcessIds))
+  }
 }
 
 export function inspectChromeProfileCopy(
   profileId: string,
   relayUserDataDirectory: string,
 ): ChromeProfileCopyDiagnostics {
-  if (profileId !== 'Default' && !/^Profile \d+$/u.test(profileId)) {
+  if (profileId !== BROWSER_PROFILE_MASTER_SOURCE_ID &&
+    profileId !== 'Default' && !/^Profile \d+$/u.test(profileId)) {
     throw new Error('El perfil local de Chrome seleccionado no es válido.')
   }
   const markerPath = path.join(relayUserDataDirectory, '.openmcp-chrome-profile-copy.json')
@@ -357,11 +441,9 @@ export async function copyChromeProfileToRelay(
   if (process.platform !== 'win32') {
     throw new Error('La copia aislada de perfiles locales de Chrome está disponible por ahora en Windows.')
   }
-  if (profileId !== 'Default' && !/^Profile \d+$/u.test(profileId)) {
-    throw new Error('El perfil local de Chrome seleccionado no es válido.')
-  }
-
-  const userDataDirectory = getChromeUserDataDirectory()
+  const profileSource = getChromeProfileSourceLocation(profileId)
+  if (!profileSource) throw new Error('El perfil de Chrome seleccionado ya no está disponible.')
+  const userDataDirectory = profileSource.userDataDirectory
   const markerPath = path.join(relayUserDataDirectory, '.openmcp-chrome-profile-copy.json')
   if (fs.existsSync(markerPath)) {
     let marker: { profileId?: string } | undefined
@@ -377,10 +459,7 @@ export async function copyChromeProfileToRelay(
   }
 
   await assertChromeProfileCopyAllowed(profileId)
-  const profileSource = listChromeProfileSources().find(profile => profile.id === profileId)
-  if (!profileSource) throw new Error('El perfil de Chrome seleccionado ya no está disponible.')
-
-  const sourceProfileDirectory = path.join(userDataDirectory, profileId)
+  const sourceProfileDirectory = profileSource.profileDirectory
   if (!fs.existsSync(path.join(sourceProfileDirectory, 'Preferences'))) {
     throw new Error(`El perfil Chrome "${profileSource.name}" no contiene una configuración completa.`)
   }
@@ -416,7 +495,8 @@ export async function copyChromeProfileToRelay(
     }
     await fs.promises.copyFile(sourceLocalState, path.join(relayUserDataDirectory, 'Local State'))
     const localState = JSON.parse(fs.readFileSync(sourceLocalState, 'utf8')) as ChromeLocalState
-    const info = localState.profile?.info_cache?.[profileId]
+    const info = localState.profile?.info_cache?.[profileId] ??
+      (profileId === BROWSER_PROFILE_MASTER_SOURCE_ID ? { name: 'OpenMCP Browser Profile Master' } : undefined)
     if (!info) throw new Error('Chrome ya no tiene metadatos para el perfil seleccionado.')
     remapCopiedLocalState(path.join(relayUserDataDirectory, 'Local State'), info)
     const cookieDatabaseCandidates = [

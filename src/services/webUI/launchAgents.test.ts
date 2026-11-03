@@ -3,12 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentState } from '../webRelay/orchestration/types.js'
+import { WebPromptDeliveryUnconfirmedError } from '../webRelay/WebPromptDelivery.js'
 import { sharedActivityJournal } from '../observability/SharedActivityJournal.js'
 import { workspaceInstanceLaunchHistoryStore } from './WorkspaceInstanceLaunchHistoryStore.js'
 
 const control = {
   handshakes: [] as Array<{ agentId: string; role?: string; startsAtVerification: number }>,
   failingHandshakeRoles: new Set<string>(),
+  unconfirmedHandshakeRoles: new Set<string>(),
   starts: [] as Array<{
     agentId: string
     platformId: string
@@ -22,6 +24,7 @@ const control = {
   failingPorts: new Set<number>(),
   failingStartRoles: new Set<string>(),
   profileAuthStatus: 'authenticated' as 'authenticated' | 'loginRequired' | 'unknown',
+  profileAuthChecks: 0,
   masterActive: true,
   masterAuthenticated: true,
   openedMasterSources: [] as string[],
@@ -29,6 +32,7 @@ const control = {
   closedChromeProfileCopies: [] as string[],
   chromeProfileCloseError: undefined as string | undefined,
   existingAgents: [] as AgentState[],
+  activePorts: new Set<number>(),
   restartResult: undefined as AgentState | undefined,
 }
 
@@ -100,7 +104,36 @@ test('launches two selected workers plus one Web coordinator without duplicating
   expect(control.starts.map(start => start.role)).toEqual(['primary', 'worker-1', 'worker-2'])
 })
 
+test('launches a Web coordinator by itself for direct conversation', async () => {
+  const result = await launchWebRelayAgents({
+    platformId: 'chatgpt',
+    purpose: 'agent',
+    launchCoordinator: true,
+    coordinatorCount: 1,
+    count: 1,
+    sessionModes: ['clean'],
+  })
+
+  expect(result.success).toBe(true)
+  expect(result.readyAgents.map(agent => agent.role)).toEqual(['primary'])
+  expect(control.starts.map(start => start.role)).toEqual(['primary'])
+})
+
+test('prepares an API coordinator without launching Relay workers', async () => {
+  const result = await launchWebRelayAgents({
+    platformId: 'chatgpt',
+    purpose: 'agent',
+    launchCoordinator: false,
+    count: 0,
+    sessionModes: [],
+  })
+
+  expect(result).toEqual({ success: true, readyAgents: [], failures: [] })
+  expect(control.starts).toEqual([])
+})
+
 test('refuses to launch another Web coordinator while one is still registered', async () => {
+  control.activePorts.add(9400)
   control.existingAgents.push({
     agentId: 'existing-primary',
     platformId: 'chatgpt',
@@ -124,6 +157,34 @@ test('refuses to launch another Web coordinator while one is still registered', 
   expect(result.success).toBe(false)
   expect(result.error).toContain('Ya existe un pool con orquestador Web registrado (existing-primary')
   expect(control.starts).toEqual([])
+  expect(control.stops).toEqual([])
+})
+
+test('cleans up a ready Web coordinator whose CDP endpoint is dead before launching a replacement', async () => {
+  control.existingAgents.push({
+    agentId: 'stale-primary',
+    platformId: 'chatgpt',
+    role: 'primary',
+    sessionMode: 'clean',
+    status: 'ready',
+    debugPort: 9400,
+    activeExecutions: 0,
+    unknownExecutions: 0,
+    createdAt: Date.now(),
+  })
+
+  const result = await launchWebRelayAgents({
+    platformId: 'chatgpt',
+    purpose: 'agent',
+    launchCoordinator: true,
+    count: 1,
+    sessionModes: ['clean'],
+  })
+
+  expect(result.success).toBe(true)
+  expect(control.stops).toEqual(['stale-primary'])
+  expect(control.starts.map(start => start.role)).toEqual(['primary'])
+  expect(result.readyAgents).toHaveLength(1)
 })
 
 test('closes a Master Session opened only to transfer an authenticated launch session', async () => {
@@ -351,6 +412,10 @@ mock.module('../webRelay/orchestration/RelayBus.js', () => ({
   relayBus: { send, query },
 }))
 
+mock.module('../webRelay/ChromeCDP.js', () => ({
+  isDebugPortActive: async (port: number) => control.activePorts.has(port),
+}))
+
 const verifyWebRelayStartup = mock(async (agent: AgentState) => {
   control.handshakes.push({
     agentId: agent.agentId, role: agent.role,
@@ -358,6 +423,9 @@ const verifyWebRelayStartup = mock(async (agent: AgentState) => {
   })
   if (control.failingHandshakeRoles.has(agent.role ?? '')) {
     throw new Error('Startup acknowledgement rejected for ' + agent.role)
+  }
+  if (control.unconfirmedHandshakeRoles.has(agent.role ?? '')) {
+    throw new WebPromptDeliveryUnconfirmedError('Timeout waiting for response. Delivery is unconfirmed.')
   }
   return {
     agentId: agent.agentId, instanceId: agent.instanceId,
@@ -373,17 +441,20 @@ mock.module('../webRelay/WebRelayProvider.js', () => ({
 }))
 
 mock.module('../webRelay/session/ChatGPTAuthVerifier.js', () => ({
-  verifyChatGPTAuth: async () => ({
-    status: control.profileAuthStatus,
-    hasSessionCookie: control.profileAuthStatus === 'authenticated',
-    hasLoginElements: control.profileAuthStatus === 'loginRequired',
-    hasAccountIndicator: control.profileAuthStatus === 'authenticated',
-    hasComposer: true,
-    hasPlusBtn: false,
-    reason: control.profileAuthStatus === 'authenticated'
-      ? 'Account indicator verified'
-      : 'No active session token cookie present in relay cookie jar',
-  }),
+  verifyChatGPTAuth: async () => {
+    control.profileAuthChecks++
+    return {
+      status: control.profileAuthStatus,
+      hasSessionCookie: control.profileAuthStatus === 'authenticated',
+      hasLoginElements: control.profileAuthStatus === 'loginRequired',
+      hasAccountIndicator: control.profileAuthStatus === 'authenticated',
+      hasComposer: true,
+      hasPlusBtn: false,
+      reason: control.profileAuthStatus === 'authenticated'
+        ? 'Account indicator verified'
+        : 'No active session token cookie present in relay cookie jar',
+    }
+  },
 }))
 
 mock.module('../webRelay/session/SessionBroker.js', () => ({
@@ -445,6 +516,7 @@ beforeEach(async () => {
   control.saStatusChanges.length = 0
   control.handshakes.length = 0
   control.failingHandshakeRoles.clear()
+  control.unconfirmedHandshakeRoles.clear()
   verifyWebRelayStartup.mockClear()
   control.failingPorts.clear()
   control.failingStartRoles.clear()
@@ -455,7 +527,9 @@ beforeEach(async () => {
   control.closedChromeProfileCopies.length = 0
   control.chromeProfileCloseError = undefined
   control.profileAuthStatus = 'authenticated'
+  control.profileAuthChecks = 0
   control.existingAgents.length = 0
+  control.activePorts.clear()
   control.restartResult = undefined
   send.mockClear()
   query.mockClear()
@@ -499,6 +573,27 @@ describe('Web UI Relay launch SA gates', () => {
     expect(control.starts).toHaveLength(1)
     expect(control.starts[0]?.sessionMode).toBe('chrome-profile')
     expect(control.starts[0]?.chromeProfileDirectory).toBe('Profile 2')
+    expect(control.closedChromeProfileCopies).toEqual(['Profile 2'])
+  })
+
+  test('allows a copied Chrome profile for another web provider without claiming ChatGPT auth verification', async () => {
+    const result = await launchWebRelayAgents({
+      platformId: 'chatx',
+      purpose: 'user',
+      count: 1,
+      sessionModes: ['chrome-profile'],
+      chromeProfileDirectories: ['Profile 2'],
+      allowChromeProfileCopy: true,
+    })
+
+    expect(result.success).toBe(true)
+    expect(control.starts).toHaveLength(1)
+    expect(control.starts[0]).toMatchObject({
+      platformId: 'chatx',
+      sessionMode: 'chrome-profile',
+      chromeProfileDirectory: 'Profile 2',
+    })
+    expect(control.profileAuthChecks).toBe(0)
     expect(control.closedChromeProfileCopies).toEqual(['Profile 2'])
   })
 
@@ -813,6 +908,63 @@ describe('startup acknowledgement launch gates', () => {
     expect(control.starts.map(item => item.role)).toEqual(['primary'])
     expect(control.saStatusChanges.filter(item => !item.preparing)).toEqual([])
     expect(result.failures.some(item => item.includes('Startup acknowledgement rejected'))).toBe(true)
+  })
+
+  test('preserves the Relay and reports unknown when startup delivery is unconfirmed', async () => {
+    control.unconfirmedHandshakeRoles.add('primary')
+    const result = await launchWebRelayAgents({
+      platformId: 'chatgpt', purpose: 'agent', count: 2,
+      launchCoordinator: true, sessionModes: ['clean', 'clean'],
+    })
+
+    const coordinator = control.starts[0]!
+    expect(result.success).toBe(false)
+    expect(result.unknown).toBe(true)
+    expect(result.error).toContain('ACK de inicio')
+    expect(result.unconfirmedAgents).toMatchObject([{
+      agentId: coordinator.agentId,
+      status: 'startup_verifying',
+    }])
+    expect(control.starts.map(item => item.role)).toEqual(['primary'])
+    expect(control.stops).not.toContain(coordinator.agentId)
+    expect(control.saStatusChanges.filter(item => !item.preparing)).toEqual([])
+    expect((await workspaceInstanceLaunchHistoryStore.list(coordinator.agentId))[0]).toMatchObject({
+      status: 'unknown',
+      detail: expect.stringContaining('Relay conservado para inspección'),
+    })
+  })
+
+  test('stops the launch batch after an unconfirmed coordinator candidate', async () => {
+    control.unconfirmedHandshakeRoles.add('primary')
+    const result = await launchWebRelayAgents({
+      platformId: 'chatgpt', purpose: 'agent', count: 3,
+      launchCoordinator: true, coordinatorCount: 2,
+      sessionModes: ['clean', 'clean', 'clean'],
+    })
+
+    const uncertainCoordinator = control.starts.find(item => item.role === 'primary')!
+    const unusedCandidate = control.starts.find(item => item.role === 'orchestrator-2')!
+    expect(result.unknown).toBe(true)
+    expect(control.handshakes.map(item => item.role)).toEqual(['primary'])
+    expect(control.starts.map(item => item.role)).toEqual(['primary', 'orchestrator-2'])
+    expect(control.stops).toContain(unusedCandidate.agentId)
+    expect(control.stops).not.toContain(uncertainCoordinator.agentId)
+  })
+
+  test('does not report success when a worker handshake remains unconfirmed', async () => {
+    control.unconfirmedHandshakeRoles.add('worker-1')
+    const result = await launchWebRelayAgents({
+      platformId: 'chatgpt', purpose: 'agent', count: 2,
+      launchCoordinator: true, sessionModes: ['clean', 'clean'],
+    })
+
+    const coordinator = control.starts.find(item => item.role === 'primary')!
+    const uncertainWorker = control.starts.find(item => item.role === 'worker-1')!
+    expect(result.success).toBe(false)
+    expect(result.unknown).toBe(true)
+    expect(result.unconfirmedAgents?.map(agent => agent.agentId)).toEqual([uncertainWorker.agentId])
+    expect(control.stops).toContain(coordinator.agentId)
+    expect(control.stops).not.toContain(uncertainWorker.agentId)
   })
 
   test('does not mark a worker ready when its acknowledgement fails', async () => {

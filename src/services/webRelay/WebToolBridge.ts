@@ -15,6 +15,7 @@
 
 import { randomUUID } from 'crypto'
 import type { Tool } from '../../Tool.js'
+import { zodToJsonSchema } from '../../utils/zodToJsonSchema.js'
 
 // â”€â”€â”€ Side-effect taxonomy â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -78,11 +79,23 @@ export function formatToolDefinitions(tools: Tool[]): string {
   if (!tools || tools.length === 0) return ''
 
   const toolDefs = tools.map(tool => {
-    const params = tool.inputSchema?.properties
-      ? Object.entries(tool.inputSchema.properties as Record<string, any>)
-          .map(([name, schema]: [string, any]) => {
-            const required = (tool.inputSchema?.required as string[] || []).includes(name)
-            return `    <parameter name="${name}" type="${schema.type || 'string'}" required="${required}">${schema.description || ''}</parameter>`
+    const inputSchema = (
+      tool.inputJSONSchema ?? zodToJsonSchema(tool.inputSchema)
+    ) as Record<string, unknown>
+    const properties = inputSchema.properties
+    const requiredProperties = Array.isArray(inputSchema.required)
+      ? inputSchema.required.filter((name): name is string => typeof name === 'string')
+      : []
+    const params = properties && typeof properties === 'object' && !Array.isArray(properties)
+      ? Object.entries(properties as Record<string, unknown>)
+          .map(([name, definition]) => {
+            const schema = definition && typeof definition === 'object' && !Array.isArray(definition)
+              ? definition as Record<string, unknown>
+              : {}
+            const type = typeof schema.type === 'string' ? schema.type : 'string'
+            const description = typeof schema.description === 'string' ? schema.description : ''
+            const required = requiredProperties.includes(name)
+            return `    <parameter name="${name}" type="${type}" required="${required}">${description}</parameter>`
           })
           .join('\n')
       : ''
@@ -132,7 +145,15 @@ export function formatSuperAssistantPrompt(
       required?: string[]
     }
   }>,
+  allowTools = true,
 ): string {
+  if (!allowTools) {
+    return `[Web Relay coordinator instructions]\n` +
+      `Act as a coordinator and provide a plan or recommendation only. You have no tools, cannot execute operations, ` +
+      `and must not emit tool-call protocols. Any action that changes state requires explicit user authorization.\n\n` +
+      userPrompt
+  }
+
   if (
     userPrompt.includes('[SuperAssistant Operational Instructions]') ||
     userPrompt.includes('<system>\nYou are SuperAssistant')
@@ -313,9 +334,9 @@ function resolveAllowedDirectories(): string[] {
   })
 }
 
-export async function executeToolCall(
+export async function executeToolCall<T extends { name: string }>(
   toolCall: ParsedToolCall,
-  tools: Tool[],
+  tools: T[],
   /** Agent/instance scope. Required for dedup to be per-agent rather than global. */
   callScope?: string,
 ): Promise<ToolResult> {
@@ -382,9 +403,17 @@ export async function executeToolCall(
   }
 
   try {
-    // Use the tool's call method if available
-    if (typeof (tool as any).call === 'function') {
-      const result = await (tool as any).call(toolCall.input)
+    const callMethod: unknown = Reflect.get(tool, 'call')
+    const executeMethod: unknown = Reflect.get(tool, 'execute')
+    if (typeof callMethod === 'function' || typeof executeMethod === 'function') {
+      let result: unknown
+      if (typeof callMethod === 'function') {
+        result = await Reflect.apply(callMethod, tool, [toolCall.input])
+      } else if (typeof executeMethod === 'function') {
+        result = await Reflect.apply(executeMethod, tool, [toolCall.input])
+      } else {
+        throw new Error(`Tool "${toolCall.name}" has no executable implementation.`)
+      }
       const output = typeof result === 'string' 
         ? result 
         : JSON.stringify(result, null, 2)
@@ -456,4 +485,3 @@ export const WEB_MODE_CORE_TOOLS = [
 export function filterToolsForWebMode(tools: Tool[]): Tool[] {
   return tools.filter(t => WEB_MODE_CORE_TOOLS.includes(t.name))
 }
-

@@ -194,7 +194,7 @@ export async function runStartupCheck(port: number = CDP_PORT): Promise<StartupC
         result.login.platform = 'arena'
         const directChatReady = await cdp.evaluate(
           `location.pathname.replace(/\\/+$/, '') === '/text/direct' &&
-            !!document.querySelector('form textarea[name="message"][placeholder="Ask anything…"]')`
+            !!document.querySelector('form textarea[name="message"]')`
         )
         result.login.detected = directChatReady === true
         result.messages.push(
@@ -266,7 +266,7 @@ export async function runStartupCheck(port: number = CDP_PORT): Promise<StartupC
             ? '✓ ChatHub composer ready; account sign-in status is not verified'
             : '⚠ ChatHub composer is not ready; sign-in may be required'
         )
-      } else if (urlStr.includes('kimi.com')) {
+      } else if (/^https?:\/\/(?:www\.)?kimi\.(?:ai|com)(?:\/|$)/i.test(urlStr)) {
         result.login.platform = 'kimi'
         const composerReady = await cdp.evaluate(
           `!!document.querySelector('.chat-input-editor[contenteditable="true"], [role="textbox"].chat-input-editor')`

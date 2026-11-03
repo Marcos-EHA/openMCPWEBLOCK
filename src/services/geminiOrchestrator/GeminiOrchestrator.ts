@@ -72,6 +72,7 @@ function formatRetryDelay(delayMs: number): string {
 export interface GeminiOrchestratorConfig {
   apiKey?: string
   model?: string
+  allowModelFallback?: boolean
   projectDir?: string
   systemPrompt?: string
   requestTimeoutMs?: number
@@ -115,6 +116,7 @@ export class GeminiOrchestrator {
     this.config = {
       apiKey: config.apiKey || process.env.CENTINELA_API_KEY || process.env.GEMINI_API_KEY || projectSettings.apiKey || '',
       model: config.model || process.env.GEMINI_MODEL || projectSettings.model || DEFAULT_GEMINI_MODEL,
+      allowModelFallback: config.allowModelFallback ?? true,
       projectDir,
       systemPrompt: config.systemPrompt || this.defaultSystemPrompt(projectDir),
       requestTimeoutMs: config.requestTimeoutMs && config.requestTimeoutMs > 0
@@ -251,6 +253,7 @@ export class GeminiOrchestrator {
     let resp = await this.fetchWithTimeout(url, body)
 
     if (
+      this.config.allowModelFallback !== false &&
       !resp.ok &&
       this.config.model.includes('3.8') &&
       (resp.status === 400 || resp.status === 404) &&

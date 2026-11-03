@@ -1,0 +1,1 @@
+{"id":"2269184f-1264-476b-a9a2-8c75fa0461ba","status":"succeeded","createdAt":1793647818428,"target":"master","platformId":"master","request":{"type":"launch","target":"master","platformId":"master","masterSessionSourceIds":["932"],"prepareSuperAssistant":true,"registerAsWorkspaceWorker":false},"finishedAt":1793647829805}

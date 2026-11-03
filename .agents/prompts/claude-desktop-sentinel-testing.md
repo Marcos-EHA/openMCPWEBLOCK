@@ -35,7 +35,7 @@ Implementación:
 - `src/services/webRelay/orchestration/SentinelEvidence.ts`
 - `src/services/webRelay/orchestration/SentinelEvidence.test.ts`
 - `QUICK_START_WEB_RELAY.md`
-- `.agents/BLOQUEANTES.md`
+- Registro canónico del Lienzo (`workspace_canvas_get_register`)
 
 El escaneo de salud de Sentinel es pasivo; no ejecuta herramientas ni certifica ausencia de foco.
 
@@ -56,7 +56,7 @@ Primero averiguar qué superficies de observación están realmente disponibles 
 
 Prompt:
 
-> Continúa T-025 usando `.agents/prompts/claude-desktop-sentinel-testing.md`, `.agents/ESTADO.md`, `.agents/TAREAS.md` y `.agents/BLOQUEANTES.md`; no empieces desde cero. Haz únicamente un inventario de solo lectura de las superficies de navegador y puertos CDP que puedes observar ahora. Determina si puedes observar el Chrome que contiene la conversación activa, sin asumir que una página `about:blank` representa ese Chrome. Si no puedes acceder, dilo claramente. No enfoques, navegues, hagas clic, abras ni cierres ventanas; no envíes prompts ni ejecutes herramientas; no leas cookies, storage ni contenido de chats; no modifiques código. Devuelve: (1) superficies disponibles, (2) ventanas/puertos observables con identidad verificada o “no verificada”, (3) límites, (4) si es seguro pasar a una siguiente fase. Detente al terminar este inventario.
+> Continúa T-025 usando `.agents/prompts/claude-desktop-sentinel-testing.md` y consulta el estado del proyecto con `workspace_canvas_get_register`; no empieces desde cero. Haz únicamente un inventario de solo lectura de las superficies de navegador y puertos CDP que puedes observar ahora. Determina si puedes observar el Chrome que contiene la conversación activa, sin asumir que una página `about:blank` representa ese Chrome. Si no puedes acceder, dilo claramente. No enfoques, navegues, hagas clic, abras ni cierres ventanas; no envíes prompts ni ejecutes herramientas en las instancias inspeccionadas; no leas cookies, storage ni contenido de chats; no modifiques código. Devuelve: (1) superficies disponibles, (2) ventanas/puertos observables con identidad verificada o “no verificada”, (3) límites, (4) si es seguro pasar a una siguiente fase. Detente al terminar este inventario.
 
 ### Fase 2 — Revisión de la evidencia existente
 
@@ -64,7 +64,7 @@ Ejecutar solo después de revisar y aceptar el inventario de Fase 1.
 
 Prompt:
 
-> Lee la evidencia ya guardada para T-025 y la sección `Evidencia y diagnóstico de llamadas MCP` de Sentinel. No abras ni controles ventanas y no ejecutes herramientas. Compara el registro durable con `.agents/BLOQUEANTES.md`; identifica solo discrepancias, afirmaciones que excedan la evidencia o el próximo dato mínimo que falta. No edites archivos. Devuelve una lista breve separando observado, inferido y no observable.
+> Lee la evidencia ya guardada para T-025 y consulta el registro del Lienzo con `workspace_canvas_get_register`. No abras ni controles ventanas ni ejecutes herramientas en las instancias inspeccionadas. Identifica solo discrepancias, afirmaciones que excedan la evidencia o el próximo dato mínimo que falta. No edites archivos. Devuelve una lista breve separando observado, inferido y no observable.
 
 ### Fase 3 — Preflight de una sola instancia
 
@@ -115,6 +115,6 @@ Prompt:
 - Preservar el prompt Original de SuperAssistant; cualquier prompt de prueba debe ser explícitamente personalizado y aprobado.
 - No cambiar `ExecutionRegistry`, `mcp-client.ts`, router o bridge para “arreglar” la prueba sin evidencia nueva y autorización específica.
 - No tocar ventanas autenticadas, enviar mensajes ni ejecutar tools sin autorización explícita del usuario para esa fase.
-- Anotar la evidencia obtenida en Sentinel y en `.agents/BLOQUEANTES.md` solo después de verificarla; no convertir inferencias en hechos.
+- Anotar la evidencia obtenida en Sentinel y en el Lienzo solo después de verificarla; usa `workspace_canvas_create_blocker` para registrarla como `review` y no la marques activa sin evidencia. No convertir inferencias en hechos.
 - Claude web es una plataforma seleccionable, pero su soporte en Chrome real aún requiere validación; la transferencia Master está soportada actualmente solo para ChatGPT.
 - El pool/orquestador usa hoy una plataforma seleccionada globalmente; no declarar soporte de un pool mixto ChatGPT+Claude sin implementación y prueba específicas.
