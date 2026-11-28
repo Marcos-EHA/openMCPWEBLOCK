@@ -1,5 +1,14 @@
 {
   "mcpServers": {
+    "elias-context": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "C:\\Users\\elias\\Gits\\elias-context-mcp\\index.js"
+      ],
+      "disabled": false,
+      "description": "Elias Context v7.5 — Memoria evolutiva p1..pN, Shoal + BM25 local, Gobernador de RAM y HUD nativo"
+    },
     "superassistant-proxy": {
       "type": "http",
       "url": "http://localhost:3006/mcp",
@@ -14,8 +23,8 @@
         "claude-mem",
         "start"
       ],
-      "disabled": false,
-      "description": "Persistent memory server - saves context across sessions"
+      "disabled": true,
+      "description": "Persistent memory server - replaced by elias-context"
     },
     "chrome-devtools-mcp": {
       "type": "stdio",
@@ -25,7 +34,7 @@
         "chrome-devtools-mcp"
       ],
       "disabled": true,
-      "description": "Chrome DevTools automation - deterministic browser control"
+      "description": "Chrome DevTools automation - managed on-demand via elias-context"
     }
   }
 }
