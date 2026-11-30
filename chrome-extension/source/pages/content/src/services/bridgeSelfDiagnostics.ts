@@ -18,6 +18,12 @@ import { isQuotedProtocolBlock } from '../render_prescript/src/parser/protocolGu
 import { isFresh, shouldPersist } from './bridgeDiagnosticsGuards';
 import { createSnapshotChannel } from './snapshotChannel';
 import { collectTailTextElements } from './tailTextScan';
+import {
+  DEFAULT_HEAL_GOVERNOR_CONFIG,
+  createHealGovernorState,
+  decideHeal,
+  describeHealGovernor,
+} from './healGovernor';
 
 export type DiagnosticSeverity = 'ok' | 'warning' | 'error';
 
@@ -177,7 +183,8 @@ let lastMainTextSnapshot = '';
 let lastMainTextChangeAt = Date.now();
 let watchdogRunning = false;
 let watchdogTimerId: number | null = null;
-let autoUnstickTriggeredForTurnAt = 0;
+// Backoff and circuit-breaker state of the proactive heal (see healGovernor.ts). Manual heals never touch it.
+let healGovernorState = createHealGovernorState();
 let cachedSharedLaunches: InstanceLaunchHistoryEntry[] = [];
 let reloadCountRecordedForBoot = false;
 
@@ -1107,8 +1114,17 @@ export async function runBridgeSelfHeal(options?: {
   reason?: string;
   /** Report the caller computed a moment ago (the watchdog tick that found the problem), so the heal does not inspect the DOM twice. */
   reportBefore?: BridgeHealthReport;
+  /** The caller accepts the reconnect side effects (steps 4-6), e.g. the Workspace tool. Heals a person asked for already imply it. */
+  allowReconnect?: boolean;
+  /** Set by the watchdog when its governor judged the symptom stubborn enough for steps 4-6 to run in a proactive heal. */
+  escalated?: boolean;
 }): Promise<BridgeHealResult> {
   const actionsTaken: string[] = [];
+  // A heal nobody asked for (the watchdog) only touches what is local and safe, unless the governor escalated it:
+  // remounting the UI, force-reconnecting MCP and delegating to the subsystems have effects the person can feel,
+  // and the old watchdog fired them as a side effect on every pass. Manual heals (panel button, Workspace tool) keep every step.
+  const proactive = options?.reason === 'proactive_watchdog';
+  const allowIntrusive = !proactive || options?.escalated === true || options?.allowReconnect === true;
   // Heal decisions must see the real current state, never a cached one.
   const before = options?.reportBefore ?? inspectBridgeHealth(undefined, { force: true });
 
@@ -1207,8 +1223,8 @@ export async function runBridgeSelfHeal(options?: {
       }
     }
 
-    // 4. Re-mount compact button or Sidebar if missing
-    if (!before.uiMount.compactButtonVisible || !before.uiMount.sidebarMounted) {
+    // 4. Re-mount compact button or Sidebar if missing (intrusive: a proactive heal only does it when escalated)
+    if (allowIntrusive && (!before.uiMount.compactButtonVisible || !before.uiMount.sidebarMounted)) {
       window.dispatchEvent(new Event('resize'));
       const activeManager = (window as any).activeSidebarManager;
       if (activeManager && typeof activeManager.show === 'function' && !before.uiMount.sidebarMounted) {
@@ -1225,14 +1241,14 @@ export async function runBridgeSelfHeal(options?: {
       }
     }
 
-    // 5. Reconnect MCP client if disconnected
-    if (!before.network.mcpConnected) {
+    // 5. Reconnect MCP client if disconnected (intrusive)
+    if (allowIntrusive && !before.network.mcpConnected) {
       document.dispatchEvent(new CustomEvent('mcp:force-reconnect'));
       actionsTaken.push('Se solicitó reconexión con el servidor MCP local');
     }
 
-    // 6. Delegate additional safe self-healing / mitigation to specialized subsystems only when issues exist
-    if (before.issues.length > 0) {
+    // 6. Delegate additional safe self-healing / mitigation to specialized subsystems only when issues exist (intrusive)
+    if (allowIntrusive && before.issues.length > 0) {
       for (const subKey of ['__openmcpNetworkDiagnostics', '__openmcpFluidityDiagnostics', '__openmcpAdapterDiagnostics']) {
         try {
           const subObj = (window as any)[subKey];
@@ -1262,8 +1278,10 @@ export async function runBridgeSelfHeal(options?: {
   }
 
   const realRepairsApplied = actionsTaken.length > 0;
-  // Verification after acting must be a fresh read, not the report cached before the repair.
-  const reportAfter = inspectBridgeHealth(undefined, { force: true });
+  // Verification after acting must be a fresh read, not the report cached before the repair. A proactive heal that
+  // changed nothing has nothing to verify: the report the watchdog just built is still the truth, and a second full
+  // scan on every pass over an unresolved symptom is the cost the governor exists to avoid.
+  const reportAfter = realRepairsApplied || !proactive ? inspectBridgeHealth(undefined, { force: true }) : before;
   publishBridgeHealth(reportAfter);
   const unresolvedIssues = reportAfter.issues.map(i => ({
     title: i.title,
@@ -1299,6 +1317,7 @@ export async function runBridgeSelfHeal(options?: {
     reason: options?.reason || 'manual_or_auto',
     actionsCount: actionsTaken.length,
     overallStatusAfter: reportAfter.overallStatus,
+    intrusive: allowIntrusive,
   });
 
   return {
@@ -1314,23 +1333,58 @@ function currentWatchdogIntervalMs(): number {
   return document.hidden ? WATCHDOG_HIDDEN_INTERVAL_MS : WATCHDOG_VISIBLE_INTERVAL_MS;
 }
 
+/** Stable keys the heal governor tracks, with the wording used when its circuit opens. */
+const HEAL_SYMPTOM_LABELS: Record<string, string> = {
+  unrendered_call: 'tarjeta de herramienta sin renderizar',
+  missed_auto_exec_card: 'tarjeta sin autoejecución',
+  quota_pressure: 'poco espacio en el almacenamiento local',
+};
+
+/** What the proactive heal answers: unrendered calls, a visual card that missed auto-execution, storage quota pressure. */
+function collectHealSymptoms(report: BridgeHealthReport): string[] {
+  const symptoms: string[] = [];
+  if (report.callFlow.unrenderedCallCandidates > 0) symptoms.push('unrendered_call');
+  if (report.components.some(c => c.id === 'auto_execution' && c.status === 'warning' && c.canAutoHeal)) {
+    symptoms.push('missed_auto_exec_card');
+  }
+  if (report.storage.quotaPressure) symptoms.push('quota_pressure');
+  return symptoms;
+}
+
+/** One line in the activity log when the governor stops retrying a symptom. Later probes never repeat it. */
+function announceHealPaused(symptoms: string[]): void {
+  const labels = symptoms.map(symptom => HEAL_SYMPTOM_LABELS[symptom] ?? symptom);
+  const everyMinutes = Math.round(DEFAULT_HEAL_GOVERNOR_CONFIG.openForMs / 60_000);
+  pushSidebarLog({
+    level: 'warn',
+    category: 'system',
+    event: 'BRIDGE_SELF_HEAL',
+    summary: `Autorreparación en pausa: persiste ${labels.join('; ')} tras ${DEFAULT_HEAL_GOVERNOR_CONFIG.maxAttempts} intentos. Se reintentará una vez cada ${everyMinutes} min o al cambiar de conversación; la reparación manual del panel Salud sigue disponible.`,
+    details: { sintomas: symptoms },
+  });
+  recordExecutionDiagnostic('BRIDGE_HEAL_CIRCUIT_OPEN', { symptoms: symptoms.join(',') });
+}
+
 /** One watchdog pass: inspect (cached), publish for the panels, and auto-heal only when a safe condition is present. */
 function runWatchdogTick(): void {
   try {
     const report = inspectBridgeHealth();
     publishBridgeHealth(report);
-    // Auto-heal unrendered calls, missed visual card auto-execution, or storage quota pressure safely.
     // No heal inside the boot grace window: the early ticks only record the baseline and publish, exactly as before the first heal could run (4.5s).
-    const missedAutoExecCard = report.components.some(
-      c => c.id === 'auto_execution' && c.status === 'warning' && c.canAutoHeal,
-    );
-    if (
-      Date.now() - BOOT_TIMESTAMP >= WATCHDOG_HEAL_GRACE_MS &&
-      (report.callFlow.unrenderedCallCandidates > 0 || missedAutoExecCard || report.storage.quotaPressure) &&
-      Date.now() - autoUnstickTriggeredForTurnAt > 6_000
-    ) {
-      autoUnstickTriggeredForTurnAt = Date.now();
-      void runBridgeSelfHeal({ reason: 'proactive_watchdog', reportBefore: report });
+    const now = Date.now();
+    if (now - BOOT_TIMESTAMP < WATCHDOG_HEAL_GRACE_MS) return;
+    // Auto-heal unrendered calls, missed visual card auto-execution, or storage quota pressure safely. The governor
+    // bounds it: backoff between runs, a circuit breaker for a symptom the heal cannot fix, and the intrusive steps
+    // only for a symptom that resisted several light runs. Healthy ticks are reported too, so recoveries are noticed.
+    const plan = decideHeal(healGovernorState, {
+      now,
+      contextKey: window.location.pathname,
+      symptoms: collectHealSymptoms(report),
+    });
+    healGovernorState = plan.state;
+    if (plan.decision.opened.length > 0) announceHealPaused(plan.decision.opened);
+    if (plan.decision.run) {
+      void runBridgeSelfHeal({ reason: 'proactive_watchdog', reportBefore: report, escalated: plan.decision.intrusive });
     }
   } catch {
     // Never break page execution
@@ -1359,7 +1413,10 @@ export function startProactiveBridgeWatchdog(): void {
   // Expose to window so /mcp workspace (via CDP) can inspect and self-heal even if UI failed to mount
   (window as any).__openmcpBridgeDiagnostics = {
     inspect: (opts?: { force?: boolean }) => inspectBridgeHealth(undefined, { force: opts?.force === true }),
-    heal: (opts?: { forceUnstickSubmit?: boolean; reason?: string }) => runBridgeSelfHeal(opts),
+    heal: (opts?: { forceUnstickSubmit?: boolean; reason?: string; allowReconnect?: boolean }) =>
+      runBridgeSelfHeal(opts),
+    /** Read-only view of the proactive heal's backoff and circuit breaker (Health panel, CDP checks). */
+    governor: () => describeHealGovernor(healGovernorState, Date.now()),
   };
 
   if (watchdogRunning) return;

@@ -638,3 +638,162 @@ describe('diagnostics watchdog: storage write throttling', () => {
     expect(await bootAndRead()).toBe(2);
   });
 });
+
+describe('proactive heal: backoff, circuit breaker and escalation wired into the watchdog', () => {
+  type GovernorView = {
+    contextKey: string;
+    symptoms: {
+      symptom: string;
+      attempts: number;
+      escalations: number;
+      circuit: 'closed' | 'open' | 'half_open';
+      nextAttemptAt: number;
+    }[];
+  };
+  const governor = () =>
+    page.evaluate(() => (window as any).__openmcpBridgeDiagnostics.governor()) as Promise<GovernorView>;
+  const attemptsOf = async () => (await governor()).symptoms[0]?.attempts ?? 0;
+  // The effects only the intrusive steps have: 4 (remount: `resize`), 5 (`mcp:force-reconnect`) and 6 (the subsystems' heal).
+  const watchIntrusiveEffects = () =>
+    page.evaluate(() => {
+      const w = window as any;
+      w.__intrusive = { resize: 0, reconnect: 0, delegated: 0 };
+      window.addEventListener('resize', () => w.__intrusive.resize++);
+      document.addEventListener('mcp:force-reconnect', () => w.__intrusive.reconnect++);
+      w.__openmcpNetworkDiagnostics = {
+        heal: () => {
+          w.__intrusive.delegated++;
+        },
+      };
+    });
+  const intrusiveEffects = () =>
+    page.evaluate(() => ({ ...(window as any).__intrusive })) as Promise<{
+      resize: number;
+      reconnect: number;
+      delegated: number;
+    }>;
+  const effectsOf = (count: number) => ({ resize: count, reconnect: count, delegated: count });
+  const pausedNotices = () =>
+    page.evaluate(
+      () =>
+        (((window as any).__mcpSidebarLogStore?.entries ?? []) as { event: string; summary: string }[]).filter(
+          entry => entry.event === 'BRIDGE_SELF_HEAL' && entry.summary.includes('en pausa'),
+        ).length,
+    );
+  // Whole visible ticks, so each one sees the page like a real tick, and the microtasks of a heal settle in between.
+  const runFor = async (ms: number) => {
+    for (let elapsed = 0; elapsed < ms; elapsed += VISIBLE_MS) await clock.advance(VISIBLE_MS);
+  };
+  // Stops on the tick whose run reached `attempts`, before the next one can happen.
+  const runUntilAttempts = async (attempts: number) => {
+    for (let elapsed = 0; elapsed < 900_000 && (await attemptsOf()) < attempts; elapsed += VISIBLE_MS) {
+      await clock.advance(VISIBLE_MS);
+    }
+    expect(await attemptsOf()).toBe(attempts);
+  };
+  // A card nobody executes on a live conversation, with the MCP link down: a symptom the heal cannot fix (nothing here
+  // handles the click) and one where every intrusive step has something to do.
+  const stickCard = async () => {
+    await startAndRecord();
+    await watchIntrusiveEffects();
+    await clock.advance(FIRST_TICK_MS + 500); // the first tick takes the boot baseline
+    await page.evaluate(() => {
+      // Published only now: a new connection state re-arms the watchdog at once, so the baseline tick would come
+      // after the card, and a card already in the DOM at the baseline does not count as stuck.
+      (window as any).__bsd.setBridgeConnectionState({ isConnected: false, connectionStatus: 'disconnected' });
+      (window as any).__mcpAutomationState = { autoExecute: true };
+      document
+        .querySelector('main')!
+        .insertAdjacentHTML('beforeend', '<div class="function-block"><button class="execute-button">Run</button></div>');
+      document.querySelector('main p')!.textContent = 'live text after boot';
+    });
+  };
+
+  it('runs light first, escalates a bounded number of times, then opens the circuit and says so once', async () => {
+    await stickCard();
+    await runUntilAttempts(3);
+    expect(await intrusiveEffects()).toEqual(effectsOf(0)); // three light runs: nothing the person can feel yet
+    await runUntilAttempts(4);
+    expect(await intrusiveEffects()).toEqual(effectsOf(1)); // the first escalation
+    await runUntilAttempts(5);
+    expect(await intrusiveEffects()).toEqual(effectsOf(1)); // light again, after a longer wait
+    await runUntilAttempts(6);
+    expect((await governor()).symptoms).toMatchObject([
+      { symptom: 'missed_auto_exec_card', attempts: 6, escalations: 2, circuit: 'open' },
+    ]);
+    expect(await pausedNotices()).toBe(0); // the circuit is reported on the next look, not on the run that exhausted it
+    await runFor(VISIBLE_MS);
+    expect(await pausedNotices()).toBe(1);
+  });
+
+  it('stays quiet for half an hour: a handful of runs instead of one every nine seconds', async () => {
+    await stickCard();
+    await runFor(1_800_000);
+    const [symptom] = (await governor()).symptoms;
+    // Six runs to open the circuit, then one probe per ten minutes. The old fixed 6s limit ran about 200 heals in that time.
+    expect(symptom!.attempts).toBeGreaterThanOrEqual(6);
+    expect(symptom!.attempts).toBeLessThanOrEqual(8);
+    expect(symptom!.circuit).toBe('open');
+    const effects = await intrusiveEffects();
+    expect(effects.resize).toBeLessThanOrEqual(4); // the escalation cap
+    expect(effects).toEqual(effectsOf(effects.resize)); // the three intrusive steps always go together
+    expect(await pausedNotices()).toBe(1); // the probes never repeat the notice
+  });
+
+  it('starts over in another conversation', async () => {
+    await stickCard();
+    await runUntilAttempts(6);
+    await runFor(VISIBLE_MS);
+    expect((await governor()).symptoms[0]!.circuit).toBe('open');
+
+    await page.evaluate(() => history.pushState({}, '', '/c/other'));
+    await runFor(VISIBLE_MS);
+    const view = await governor();
+    expect(view.contextKey).toBe('/c/other');
+    expect(view.symptoms).toMatchObject([
+      { symptom: 'missed_auto_exec_card', attempts: 1, escalations: 0, circuit: 'closed' },
+    ]);
+  });
+
+  it('ends the episode once the symptom is gone, so the next one starts fresh', async () => {
+    await stickCard();
+    await runUntilAttempts(3);
+    await page.evaluate(() => document.querySelector('.function-block')!.remove());
+    await runFor(3 * VISIBLE_MS); // absent for longer than the recovery window
+    expect((await governor()).symptoms).toEqual([]);
+    await page.evaluate(() => {
+      document
+        .querySelector('main')!
+        .insertAdjacentHTML('beforeend', '<div class="function-block"><button class="execute-button">Run</button></div>');
+      document.querySelector('main p')!.textContent = 'live text again';
+    });
+    await runUntilAttempts(1);
+  });
+
+  it('leaves a heal that a person asked for alone: every step runs and the governor is not consulted', async () => {
+    await stickCard();
+    await runUntilAttempts(6);
+    await runFor(VISIBLE_MS); // circuit open: the watchdog itself stays away now
+    const effectsBefore = await intrusiveEffects();
+    const [before] = (await governor()).symptoms;
+    await page.evaluate(() => {
+      (window as any).__manual = (window as any).__openmcpBridgeDiagnostics.heal({});
+    });
+    await clock.advance(1_000); // a heal may wait on the synthetic clock
+    await page.evaluate(async () => {
+      await (window as any).__manual;
+      return true;
+    });
+    expect(await intrusiveEffects()).toEqual({
+      resize: effectsBefore.resize + 1,
+      reconnect: effectsBefore.reconnect + 1,
+      delegated: effectsBefore.delegated + 1,
+    });
+    const [after] = (await governor()).symptoms;
+    expect([after!.attempts, after!.escalations, after!.circuit]).toEqual([
+      before!.attempts,
+      before!.escalations,
+      before!.circuit,
+    ]);
+  });
+});
