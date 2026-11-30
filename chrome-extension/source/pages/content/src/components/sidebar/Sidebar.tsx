@@ -7,6 +7,14 @@ import AvailableTools from './AvailableTools/AvailableTools';
 import InstructionManager from './Instructions/InstructionManager';
 import InputArea from './InputArea/InputArea';
 import Settings from './Settings/Settings';
+import SidebarLogs from './Logs/SidebarLogs';
+import {
+  setBridgeConnectionState,
+  startProactiveBridgeWatchdog,
+  subscribeBridgeHealth,
+  type BridgeHealthSnapshot,
+  type DiagnosticSeverity,
+} from '@src/services/bridgeSelfDiagnostics';
 import { useMcpCommunication } from '@src/hooks/useMcpCommunication';
 import { logMessage } from '@src/utils/helpers';
 import { eventBus } from '@src/events/event-bus';
@@ -30,6 +38,13 @@ type Theme = 'light' | 'dark' | 'system';
 const THEME_CYCLE: Theme[] = ['light', 'dark', 'system']; // Define the cycle order
 
 // Define a constant for minimized width (should match BaseSidebarManager and CSS logic)
+const SIDEBAR_ICON_URL = (() => {
+  try {
+    return typeof chrome !== 'undefined' && chrome.runtime?.id ? chrome.runtime.getURL('icon-34.png') : '';
+  } catch {
+    return '';
+  }
+})();
 const SIDEBAR_MINIMIZED_WIDTH = 56;
 const SIDEBAR_DEFAULT_WIDTH = 320;
 
@@ -83,6 +98,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
 
   // Get communication methods with guaranteed safe fallbacks and error boundaries
   let communicationMethods;
+  let caughtContextInvalidated = false;
   try {
     communicationMethods = useMcpCommunication();
   } catch (error) {
@@ -90,7 +106,8 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     if (error instanceof Error && error.message.includes('Extension context invalidated')) {
       logMessage('[Sidebar] Extension context invalidated during hook initialization');
       // Don't set state during render - use useEffect instead
-      React.useEffect(() => {
+      caughtContextInvalidated = true;
+      if (false) React.useEffect(() => {
         setExtensionContextInvalid(true);
         setInitializationError('Extension was reloaded. Please refresh the page to restore functionality.');
       }, []);
@@ -119,6 +136,13 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
       };
     }
   }
+
+  useEffect(() => {
+    if (caughtContextInvalidated) {
+      setExtensionContextInvalid(true);
+      setInitializationError('Extension was reloaded. Please refresh the page to restore functionality.');
+    }
+  }, [caughtContextInvalidated]);
 
   // Always render immediately - use safe defaults for all communication methods
   const serverStatus = connectionStatus || communicationMethods?.serverStatus || 'disconnected';
@@ -271,10 +295,32 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   }, [sidebarVisible, isMinimized, isPushMode, sidebarWidth]);
 
   // Local UI state that doesn't need to be in the store
+  const [sidebarMode, setSidebarMode] = useState<'assistant' | 'diagnostics'>('assistant');
   const [activeTab, setActiveTab] = useState<'availableTools' | 'instructions' | 'settings'>('availableTools');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isTransitioning, setIsTransitioning] = useState(false);
   const [isInputMinimized, setIsInputMinimized] = useState(false);
+  const [diagSeverity, setDiagSeverity] = useState<DiagnosticSeverity>('ok');
+  const [diagIssueCount, setDiagIssueCount] = useState<number>(0);
+  const [diagSummary, setDiagSummary] = useState<string>('Autodiagnóstico activo');
+
+  // The proactive watchdog is the single diagnostics poller. The header only reads the report it publishes
+  // (replayed on mount), so opening or re-rendering the sidebar never triggers its own DOM inspection.
+  useEffect(() => {
+    startProactiveBridgeWatchdog();
+    const applyReport = (report: BridgeHealthSnapshot) => {
+      setDiagSeverity(report.overallStatus);
+      setDiagIssueCount(report.issues.length);
+      setDiagSummary(report.summaryText);
+    };
+    return subscribeBridgeHealth(applyReport, { replay: true });
+  }, []);
+
+  // The sidebar owns the MCP client status: publish it so the watchdog reports against the real connection state.
+  useEffect(() => {
+    setBridgeConnectionState({ isConnected: serverStatus === 'connected', connectionStatus: serverStatus });
+  }, [serverStatus]);
+  useEffect(() => () => setBridgeConnectionState(null), []);
 
   const sidebarRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -655,28 +701,24 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
         />
       )}
 
-      {/* Header - Adjust content based on isMinimized */}
+      {/* Header - Adjust content based on isMinimized and sidebarMode */}
       <div className="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 p-4 flex items-center justify-between flex-shrink-0 shadow-sm sidebar-header">
         {!isMinimized ? (
           <>
-            <div className="flex items-center space-x-2">
-              {/* Always show the header content immediately */}
-              <a
-                href="https://mcpsuperassistant.ai/"
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label="Visit MCP Super Assistant Website"
-                className="block">
-                {' '}
-                {/* Make link block for sizing */}
-                <img
-                  src={chrome.runtime.getURL('icon-34.png')}
-                  alt="MCP Logo"
-                  className="w-8 h-8 rounded-md " // Increase size & add rounded corners
-                />
-              </a>
-              <>
-                {/* Wrap title in link */}
+            {sidebarMode === 'assistant' ? (
+              <div className="flex items-center space-x-2">
+                <a
+                  href="https://mcpsuperassistant.ai/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="Visit MCP Super Assistant Website"
+                  className="block">
+                  <img
+                    src={SIDEBAR_ICON_URL}
+                    alt="MCP Logo"
+                    className="w-8 h-8 rounded-md "
+                  />
+                </a>
                 <a
                   href="https://mcpsuperassistant.ai/"
                   target="_blank"
@@ -687,7 +729,6 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                     MCP SuperAssistant
                   </Typography>
                 </a>
-                {/* Existing icon link */}
                 <a
                   href="https://mcpsuperassistant.ai/"
                   target="_blank"
@@ -696,8 +737,39 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                   aria-label="Visit MCP Super Assistant Website">
                   <Icon name="arrow-up-right" size="xs" className="inline-block align-baseline" />
                 </a>
-              </>
-            </div>
+              </div>
+            ) : (
+              <div className="flex items-center space-x-2.5">
+                <div
+                  className={cn(
+                    'w-8 h-8 rounded-md flex items-center justify-center border',
+                    diagSeverity === 'ok'
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-600 dark:text-emerald-400'
+                      : diagSeverity === 'warning'
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-600 dark:text-amber-400'
+                        : 'bg-rose-500/15 border-rose-500/40 text-rose-600 dark:text-rose-400',
+                  )}>
+                  <span
+                    className={cn(
+                      'h-3 w-3 rounded-full',
+                      diagSeverity === 'ok'
+                        ? 'bg-emerald-500'
+                        : diagSeverity === 'warning'
+                          ? 'bg-amber-500 animate-pulse'
+                          : 'bg-rose-500 animate-ping',
+                    )}
+                  />
+                </div>
+                <div className="flex flex-col">
+                  <Typography variant="h4" className="font-semibold text-slate-800 dark:text-slate-100 leading-tight">
+                    Salud y Autodiagnóstico
+                  </Typography>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                    Diagnóstico activo de instancia y logs del puente
+                  </span>
+                </div>
+              </div>
+            )}
             <div className="flex items-center space-x-2 pr-1">
               {/* Theme Toggle Button */}
               <Button
@@ -713,27 +785,109 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                 />
                 <span className="sr-only">Toggle theme</span>
               </Button>
-              {/* Minimize Button */}
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={handleToggleMinimize}
-                aria-label="Minimize sidebar"
-                className="hover:bg-slate-100 dark:hover:bg-slate-700 rounded-full transition-all duration-200 hover:scale-105">
-                <Icon name="chevron-right" className="h-4 w-4 text-slate-700 dark:text-slate-300" />
-              </Button>
+              {/* Two independent arrows: Top = Assistant UI, Bottom = Health, Self-Diagnostics & Logs UI */}
+              <div className="flex flex-col items-center gap-1">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => {
+                    if (sidebarMode === 'assistant') {
+                      handleToggleMinimize();
+                    } else {
+                      setSidebarMode('assistant');
+                    }
+                  }}
+                  title={sidebarMode === 'assistant' ? 'Contraer panel MCP SuperAssistant' : 'Cambiar a panel MCP SuperAssistant'}
+                  aria-label="Panel MCP SuperAssistant"
+                  className={cn(
+                    'h-7 w-7 rounded-full transition-all duration-200 hover:scale-105 border',
+                    sidebarMode === 'assistant'
+                      ? 'bg-slate-100 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                      : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-700',
+                  )}>
+                  <Icon
+                    name={sidebarMode === 'assistant' ? 'chevron-right' : 'chevron-left'}
+                    className="h-4 w-4 text-slate-700 dark:text-slate-300"
+                  />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => {
+                    if (sidebarMode === 'diagnostics') {
+                      handleToggleMinimize();
+                    } else {
+                      setSidebarMode('diagnostics');
+                    }
+                  }}
+                  title={
+                    sidebarMode === 'diagnostics'
+                      ? 'Contraer panel de Salud, Autodiagnóstico y Logs'
+                      : `Abrir panel de Salud, Autodiagnóstico y Logs: ${diagSummary}`
+                  }
+                  aria-label="Panel de Salud, Autodiagnóstico y Logs"
+                  className={cn(
+                    'relative h-7 w-7 rounded-full transition-all duration-200 hover:scale-105 border',
+                    sidebarMode === 'diagnostics'
+                      ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 dark:border-indigo-500'
+                      : 'border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700',
+                  )}>
+                  <Icon
+                    name={sidebarMode === 'diagnostics' ? 'chevron-right' : 'chevron-left'}
+                    className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400"
+                  />
+                  <span
+                    className={cn(
+                      'absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-1 ring-white dark:ring-slate-800',
+                      diagSeverity === 'ok'
+                        ? 'bg-emerald-500'
+                        : diagSeverity === 'warning'
+                          ? 'bg-amber-500 animate-pulse'
+                          : 'bg-rose-500 animate-ping',
+                    )}
+                  />
+                </Button>
+              </div>
             </div>
           </>
         ) : (
-          // Expand Button when minimized
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={handleToggleMinimize}
-            aria-label="Expand sidebar"
-            className="mx-auto hover:bg-slate-100 dark:hover:bg-slate-700 rounded-full transition-all duration-200 hover:scale-110">
-            <Icon name="chevron-left" className="h-4 w-4 text-slate-700 dark:text-slate-300" />
-          </Button>
+          // Minimized rail: Top arrow opens Assistant UI, Bottom arrow opens Health, Self-Diagnostics & Logs UI
+          <div className="mx-auto flex flex-col items-center gap-1.5">
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => {
+                setSidebarMode('assistant');
+                handleToggleMinimize();
+              }}
+              title="Abrir MCP SuperAssistant (Herramientas, Instrucciones y Ajustes)"
+              aria-label="Expandir MCP SuperAssistant"
+              className="hover:bg-slate-100 dark:hover:bg-slate-700 rounded-full transition-all duration-200 hover:scale-110">
+              <Icon name="chevron-left" className="h-4 w-4 text-slate-700 dark:text-slate-300" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => {
+                setSidebarMode('diagnostics');
+                handleToggleMinimize();
+              }}
+              title={`Abrir Salud, Autodiagnóstico y Logs (${diagIssueCount > 0 ? `${diagIssueCount} alerta(s)` : 'Sano'}): ${diagSummary}`}
+              aria-label="Expandir Salud, Autodiagnóstico Inteligente y Logs"
+              className="relative hover:bg-slate-100 dark:hover:bg-slate-700 rounded-full border border-slate-200 dark:border-slate-700 transition-all duration-200 hover:scale-110">
+              <Icon name="chevron-left" className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span
+                className={cn(
+                  'absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-1 ring-white dark:ring-slate-800',
+                  diagSeverity === 'ok'
+                    ? 'bg-emerald-500'
+                    : diagSeverity === 'warning'
+                      ? 'bg-amber-500 animate-pulse'
+                      : 'bg-rose-500 animate-ping',
+                )}
+              />
+            </Button>
+          </div>
         )}
       </div>
 
@@ -791,8 +945,21 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
               </div>
             )}
 
-            {/* Status and Settings section */}
-            <div className="py-4 px-4 space-y-4 overflow-y-auto flex-shrink-0">
+            {/* Dedicated Health, Self-Diagnostics & Logs view (independent from the assistant tabs) */}
+            <div
+              className={cn(
+                'flex-1 min-h-0 p-3 overflow-hidden flex flex-col',
+                { hidden: sidebarMode !== 'diagnostics' },
+              )}>
+              <SidebarLogs isActive={sidebarMode === 'diagnostics'} />
+            </div>
+
+            {/* Status and Settings section (assistant mode only) */}
+            <div
+              className={cn(
+                'py-4 px-4 space-y-4 overflow-y-auto flex-shrink-0',
+                { hidden: sidebarMode !== 'assistant' },
+              )}>
               <ServerStatus status={serverStatus} />
 
               {/* Settings */}
@@ -873,12 +1040,17 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                     onClick={() => setActiveTab('settings')}>
                     Settings
                   </button>
+                  {/* Logs y autodiagnóstico viven en su propio panel de Salud, no en las pestañas del asistente */}
                 </div>
               </div>
             </div>
 
             {/* Tab Content Area - scrollable area with flex-grow to fill available space */}
-            <div className="flex-1 min-h-0 px-4 pb-4 overflow-hidden">
+            <div
+              className={cn(
+                'flex-1 min-h-0 px-4 pb-4 overflow-hidden',
+                { hidden: sidebarMode !== 'assistant' },
+              )}>
               {/* AvailableTools */}
               <div
                 className={cn(

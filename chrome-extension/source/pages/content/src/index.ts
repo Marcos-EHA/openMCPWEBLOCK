@@ -38,6 +38,7 @@ import {
 // Import the automation service
 import { initializeAllServices, cleanupAllServices } from './services';
 import { startPageConversationCapture, stopPageConversationCapture } from './services/pageConversationCapture';
+import { startProactiveBridgeWatchdog } from './services/bridgeSelfDiagnostics';
 import { createLogger } from '@extension/shared/lib/logger';
 
 // Add this as a global recovery mechanism for the sidebar
@@ -48,11 +49,13 @@ recordExecutionDiagnostic('RUNTIME_IDENTITY', {
   runtimeUrl: chrome.runtime.getURL('content/index.iife.js'),
   buildMarker: EXECUTION_DIAGNOSTIC_BUILD_MARKER,
 });
+startProactiveBridgeWatchdog();
 
 function setupSidebarRecovery(): void {
   // Watch for the case where push mode is enabled but sidebar isn't visible
   const recoveryInterval = setInterval(() => {
     try {
+      if (typeof chrome === 'undefined' || !chrome.runtime?.id) { clearInterval(recoveryInterval); return; }
       // Check if there's an active sidebar manager
       const sidebarManager = (window as any).activeSidebarManager;
       if (!sidebarManager) return;
@@ -74,6 +77,15 @@ function setupSidebarRecovery(): void {
           sidebarManager.setPushContentMode(false);
         }
         return;
+      }
+
+      const currentShadowHost = sidebarManager.getShadowHost();
+      if (currentShadowHost && !currentShadowHost.isConnected && document.body) {
+        logMessage('[SidebarRecovery] Detected detached sidebar shadow host, re-attaching to document.body');
+        document.body.appendChild(currentShadowHost);
+        currentShadowHost.style.display = 'block';
+        currentShadowHost.style.opacity = '1';
+        currentShadowHost.classList.add('initialized');
       }
 
       // Check if push mode is enabled but host is invisible or missing
@@ -115,10 +127,10 @@ function setupSidebarRecovery(): void {
     } catch (error) {
       logger.error('[SidebarRecovery] Error:', error);
     }
-  }, 1000); // Check every second
+  }, 3000); // Check every 3 seconds (URL changes don't need 1s precision)
 
   // Clean up when navigating away
-  window.addEventListener('unload', () => {
+  window.addEventListener('pagehide', () => {
     clearInterval(recoveryInterval);
   });
 
@@ -160,7 +172,8 @@ try {
 }
 
 // Set up URL change detection
-setInterval(() => {
+const urlChangeInterval = setInterval(() => {
+  if (typeof chrome === 'undefined' || !chrome.runtime?.id) { clearInterval(urlChangeInterval); return; }
   const currentUrl = window.location.href;
   if (currentUrl !== lastUrl) {
     logMessage(`[Analytics] URL changed from ${lastUrl} to ${currentUrl}`);
@@ -316,12 +329,16 @@ function collectDemographicData(): { [key: string]: any } {
   }
 }
 
+// Improved initialization strategy for the function call renderer
+let rendererInitialized = false;
+
 // Initialize the renderer at the earliest possible moment (styles are injected automatically)
 // This ensures function call blocks are hidden before they can be seen by the user
 (function instantInitialize() {
   try {
     // This will set up early observers to hide function blocks before they render
     initializeRenderer();
+    rendererInitialized = true;
     logMessage('Function call renderer initialized immediately at script load');
   } catch (error) {
     logger.error('Error in immediate renderer initialization:', error);
@@ -411,7 +428,7 @@ eventBus.on('connection:status-changed', ({ status }: { status: ConnectionStatus
 });
 
 // Improved initialization strategy for the function call renderer
-let rendererInitialized = false;
+
 
 // More robust initialization with retries if immediate initialization failed
 const initRendererWithRetry = (retries = 3, delay = 300) => {
