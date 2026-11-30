@@ -39,6 +39,10 @@ beforeEach(async () => {
       failLaunchResponseAfterAccept: false,
       memory: null as any,
       mcpExecutionMode: 'web',
+      arenaMasterActive: false,
+      useAiMasterActive: false,
+      completeMasterOnLaunch: false,
+      statusRequests: 0,
       localInstances: [{
         id: 'local-antigravity-1',
         platformId: 'antigravity',
@@ -60,9 +64,17 @@ beforeEach(async () => {
       }, {
         id: 'another-master', name: 'Another Master', platformId: 'chatgpt',
         debugPort: 9401, workspaceWorker: false, statusPending: true,
+      }, {
+        id: 'geral83-arena', name: 'Geral83-Arena', platformId: 'arena',
+        debugPort: 9432, workspaceWorker: false, statusPending: true,
+      }, {
+        id: 'useai-master', name: 'Use AI Personal', platformId: 'useai',
+        debugPort: 9433, workspaceWorker: false, statusPending: true,
       }],
     }), { status: 200 })
-    if (url === '/api/status') return new Response(JSON.stringify({
+    if (url === '/api/status') {
+      state.statusRequests++
+      return new Response(JSON.stringify({
         agents: state.agents,
         mcpExecutionMode: state.mcpExecutionMode,
         platforms: [
@@ -79,6 +91,14 @@ beforeEach(async () => {
         }, {
           id: 'another-master', name: 'Another Master', platformId: 'chatgpt',
           debugPort: 9401, active: false, authenticated: false,
+        }, {
+          id: 'geral83-arena', name: 'Geral83-Arena', platformId: 'arena',
+          debugPort: 9432, active: state.arenaMasterActive, authenticated: false,
+          canConverse: true, authenticationState: 'unverified',
+        }, {
+          id: 'useai-master', name: 'Use AI Personal', platformId: 'useai',
+          debugPort: 9433, active: state.useAiMasterActive, authenticated: false,
+          canConverse: true, authenticationState: 'unverified',
         }], chromeProfiles: [{ id: 'Profile 2', name: 'Elias Google' }],
         apiOrchestratorModels: [
           { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
@@ -93,6 +113,7 @@ beforeEach(async () => {
           installed: true, launchMethod: 'spawn',
         }],
       }), { status: 200 })
+    }
       if (url === '/api/launch-operations') {
         if (state.failHistory) throw new Error('simulated connection loss')
         return new Response(JSON.stringify({ operations: state.operations }), { status: 200 })
@@ -112,9 +133,11 @@ beforeEach(async () => {
       if (url === '/api/launch?async=1') {
         const body = JSON.parse(String(init?.body))
         state.posts.push(body)
+        const completesMasterLaunch = body.target === 'master' && state.completeMasterOnLaunch
+        if (completesMasterLaunch) state.useAiMasterActive = true
         const operation = {
           id: body.requestId,
-          status: body.target === 'local' ? 'succeeded' : 'running',
+          status: body.target === 'local' || completesMasterLaunch ? 'succeeded' : 'running',
           createdAt: Date.now(),
           target: body.target,
           platformId: body.platformId,
@@ -186,6 +209,70 @@ describe('recoverable launch dialog', () => {
       masterSessionSourceIds: ['astra-gpt'],
     })
     await page.evaluate(() => (window as any).__releaseWorkspaceStatus?.())
+  })
+
+  test('does not present Arena Direct Chat availability as verified account authentication', async () => {
+    await page.evaluate(() => { (window as any).__launchTest.arenaMasterActive = true })
+    await open()
+    await page.select('#launch-target', 'master')
+    await page.waitForFunction(() =>
+      document.querySelector('#launch-masters')?.textContent?.includes('Geral83-Arena'),
+    )
+    const masterList = await page.$eval('#launch-masters', node => node.textContent || '')
+    expect(masterList).toContain('Direct Chat disponible; autenticación no verificada')
+    expect(masterList).not.toContain('Geral83-Arena · arena · :9432 · autenticada')
+  })
+
+  test('lists and launches a ready Use AI Master without claiming authentication', async () => {
+    await page.evaluate(() => { (window as any).__launchTest.useAiMasterActive = true })
+    await open()
+    await page.select('#launch-target', 'master')
+    await page.waitForFunction(() =>
+      document.querySelector('#launch-masters')?.textContent?.includes('Use AI composer disponible'),
+    )
+    const masterList = await page.$eval('#launch-masters', node => node.textContent || '')
+    expect(masterList).toContain('Use AI Personal · useai · :9433 · Use AI composer disponible; autenticación no verificada')
+    expect(masterList).not.toContain('Use AI Personal · useai · :9433 · autenticada')
+
+    await page.click('#launch-masters input[value="useai-master"]')
+    await page.waitForFunction(() => !(document.querySelector('#launch-submit') as HTMLButtonElement).disabled)
+    await page.click('#launch-submit')
+    await page.waitForFunction(() => (window as any).__launchTest.posts.length === 1)
+    expect(await page.evaluate(() => (window as any).__launchTest.posts[0])).toMatchObject({
+      target: 'master',
+      masterSessionSourceIds: ['useai-master'],
+    })
+  })
+
+  test('refreshes the Use AI source status after a Master launch completes', async () => {
+    await page.evaluate(() => { (window as any).__launchTest.completeMasterOnLaunch = true })
+    await open()
+    await page.select('#launch-target', 'master')
+    await page.waitForFunction(() =>
+      document.querySelector('#launch-masters input[value="useai-master"]') &&
+      document.querySelector('#launch-masters')?.textContent?.includes('se abrirá al lanzar'),
+    )
+    const statusRequestsBeforeLaunch = await page.evaluate(() =>
+      (window as any).__launchTest.statusRequests as number,
+    )
+
+    await page.click('#launch-masters input[value="useai-master"]')
+    await page.click('#launch-submit')
+    await page.waitForFunction(() =>
+      document.querySelector('#launch-masters')?.textContent
+        ?.includes('Use AI composer disponible; autenticación no verificada'),
+    )
+
+    const result = await page.evaluate(() => ({
+      masterText: document.querySelector('#launch-masters input[value="useai-master"]')
+        ?.closest('label')?.textContent?.trim() || '',
+      statusRequests: (window as any).__launchTest.statusRequests as number,
+      launchCount: (window as any).__launchTest.posts.length as number,
+    }))
+    expect(result.masterText).toContain('Use AI composer disponible; autenticación no verificada')
+    expect(result.masterText).not.toContain('se abrirá al lanzar')
+    expect(result.statusRequests).toBeGreaterThan(statusRequestsBeforeLaunch)
+    expect(result.launchCount).toBe(1)
   })
 
   test('opens the persistent browser Profile Master independently from provider Master Sessions', async () => {
@@ -1555,5 +1642,188 @@ describe('recoverable launch dialog', () => {
       prepareSuperAssistant: true,
       registerAsWorkspaceWorker: false,
     })
+  })
+})
+
+describe('Master Session extension version selector', () => {
+  const versions = [
+    { id: 'estable-1', label: 'Estable', manifestVersion: '1.2.3', supportsArena: true },
+    { id: 'vieja-sin-arena', label: 'Vieja', manifestVersion: '0.9.0', supportsArena: false },
+  ]
+  const selectorFor = (id: string) => '#launch-masters select[data-extension-for="' + id + '"]'
+  const valueOf = (id: string) => page.$eval(selectorFor(id), node => (node as HTMLSelectElement).value)
+  const isDisabled = (id: string) => page.$eval(selectorFor(id), node => (node as HTMLSelectElement).disabled)
+  const mastersText = () => page.$eval('#launch-masters', node => node.textContent || '')
+
+  // Envuelve el fetch simulado de la pagina: los endpoints nuevos responden aqui y las listas de sesiones
+  // Master vuelven con la build a la que cada fuente esta fijada (el servidor real siempre envia
+  // extensionVersion, con 'default' cuando no hay ninguna fijada).
+  async function mockExtensionVersions(options: {
+    versions?: any[]
+    versionsStatus?: number
+    pinned?: Record<string, string>
+    saveStatus?: number
+    saveError?: string
+  } = {}) {
+    await page.evaluate(opts => {
+      const state = (window as any).__launchTest
+      state.extensionVersionPosts = []
+      const originalFetch = window.fetch.bind(window)
+      window.fetch = (async (input: URL | RequestInfo, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/sa-extension-versions') {
+          const failed = Boolean(opts.versionsStatus) && opts.versionsStatus !== 200
+          return new Response(
+            JSON.stringify(failed ? { error: 'catalog unavailable' } : { extensionVersions: opts.versions || [] }),
+            { status: opts.versionsStatus || 200 },
+          )
+        }
+        if (url === '/api/master-sessions/extension-version') {
+          const body = JSON.parse(String(init?.body))
+          state.extensionVersionPosts.push(body)
+          if (opts.saveStatus && opts.saveStatus !== 200) {
+            return new Response(JSON.stringify({ error: opts.saveError || 'rejected' }), { status: opts.saveStatus })
+          }
+          return new Response(JSON.stringify({
+            ok: true,
+            masterSession: { id: body.sourceId, extensionVersion: body.extensionVersion || 'default' },
+          }), { status: 200 })
+        }
+        const response = await originalFetch(input, init)
+        if (url === '/api/master-sessions' || url === '/api/status') {
+          const data = await response.json()
+          const pinned = opts.pinned || {}
+          return new Response(JSON.stringify({
+            ...data,
+            masterSessions: (data.masterSessions || []).map((session: any) => ({
+              ...session,
+              extensionVersion: pinned[session.id] || 'default',
+            })),
+          }), { status: response.status })
+        }
+        return response
+      }) as typeof window.fetch
+    }, options)
+  }
+
+  async function openMasterList() {
+    await open()
+    await page.select('#launch-target', 'master')
+    await page.waitForSelector('#launch-masters input[value="astra-gpt"]')
+    await page.waitForFunction(() => !document.querySelector('#launch-masters')?.textContent?.includes('comprobando estado…'))
+  }
+
+  async function waitUntilSelectorEnabled(id: string) {
+    await page.waitForFunction(
+      (selector: string) => (document.querySelector(selector) as HTMLSelectElement | null)?.disabled === false,
+      {},
+      selectorFor(id),
+    )
+  }
+
+  test('offers the default and every saved build for each Master Session and saves the chosen one', async () => {
+    await mockExtensionVersions({ versions })
+    await openMasterList()
+    await waitUntilSelectorEnabled('astra-gpt')
+
+    expect(await page.$$eval(selectorFor('astra-gpt') + ' option', options =>
+      options.map(option => (option as HTMLOptionElement).value))).toEqual(['default', 'estable-1', 'vieja-sin-arena'])
+    expect(await page.$eval(selectorFor('astra-gpt') + ' option[value="estable-1"]', node => node.textContent))
+      .toBe('Estable · v1.2.3')
+    expect(await valueOf('astra-gpt')).toBe('default')
+
+    await page.select(selectorFor('astra-gpt'), 'estable-1')
+    await page.waitForFunction(() => (window as any).__launchTest.extensionVersionPosts.length === 1)
+    expect(await page.evaluate(() => (window as any).__launchTest.extensionVersionPosts[0]))
+      .toEqual({ sourceId: 'astra-gpt', extensionVersion: 'estable-1' })
+    await page.waitForFunction(() => document.querySelector('#launch-masters')?.textContent?.includes('Guardado.'))
+    expect(await mastersText()).toContain('Se usará la próxima vez que se abra esta sesión.')
+    expect(await valueOf('astra-gpt')).toBe('estable-1')
+    expect(await valueOf('another-master')).toBe('default')
+
+    await page.select(selectorFor('astra-gpt'), 'default')
+    await page.waitForFunction(() => (window as any).__launchTest.extensionVersionPosts.length === 2)
+    expect(await page.evaluate(() => (window as any).__launchTest.extensionVersionPosts[1]))
+      .toEqual({ sourceId: 'astra-gpt', extensionVersion: null })
+  })
+
+  test('shows the build already saved for each Master Session, even when it left the catalog', async () => {
+    await mockExtensionVersions({ versions, pinned: { 'another-master': 'estable-1', 'useai-master': 'borrada' } })
+    await openMasterList()
+    await waitUntilSelectorEnabled('astra-gpt')
+
+    expect(await valueOf('another-master')).toBe('estable-1')
+    expect(await valueOf('astra-gpt')).toBe('default')
+    expect(await valueOf('useai-master')).toBe('borrada')
+    expect(await page.$eval(selectorFor('useai-master') + ' option:checked', node => node.textContent))
+      .toBe('borrada (ya no está en el catálogo)')
+  })
+
+  test('explains that no builds are saved yet and leaves the selector off without blocking the launch', async () => {
+    await mockExtensionVersions({ versions: [] })
+    await openMasterList()
+    await page.waitForFunction(() =>
+      document.querySelector('#launch-masters')?.textContent?.includes('Todavía no hay versiones guardadas'))
+
+    expect(await isDisabled('astra-gpt')).toBe(true)
+    expect(await page.$$eval(selectorFor('astra-gpt') + ' option', options => options.length)).toBe(1)
+    await page.click('#launch-masters input[value="astra-gpt"]')
+    await page.waitForFunction(() => !(document.querySelector('#launch-submit') as HTMLButtonElement).disabled)
+  })
+
+  test('does not offer a build without Arena Direct Chat to an Arena session', async () => {
+    await mockExtensionVersions({ versions })
+    await openMasterList()
+    await waitUntilSelectorEnabled('geral83-arena')
+
+    const disabledValues = (id: string) => page.$$eval(selectorFor(id) + ' option:disabled', options =>
+      options.map(option => (option as HTMLOptionElement).value))
+    expect(await disabledValues('geral83-arena')).toEqual(['vieja-sin-arena'])
+    expect(await disabledValues('astra-gpt')).toEqual([])
+    expect(await page.$eval(selectorFor('geral83-arena') + ' option[value="vieja-sin-arena"]', node => node.textContent))
+      .toBe('Vieja · v0.9.0 · sin Arena Direct Chat')
+  })
+
+  test('restores the previous choice and shows the server message when saving fails', async () => {
+    await mockExtensionVersions({
+      versions,
+      saveStatus: 400,
+      saveError: 'La versión "estable-1" no existe en el catálogo.',
+    })
+    await openMasterList()
+    await waitUntilSelectorEnabled('astra-gpt')
+
+    await page.select(selectorFor('astra-gpt'), 'estable-1')
+    await page.waitForFunction(() => (window as any).__launchTest.extensionVersionPosts.length === 1)
+    await page.waitForFunction(() =>
+      document.querySelector('#launch-error')?.textContent?.includes('no existe en el catálogo'))
+
+    expect(await valueOf('astra-gpt')).toBe('default')
+    expect(await isDisabled('astra-gpt')).toBe(false)
+    expect(await mastersText()).not.toContain('Guardado.')
+  })
+
+  test('tells the user to reopen a session that is already open', async () => {
+    await page.evaluate(() => { (window as any).__launchTest.arenaMasterActive = true })
+    await mockExtensionVersions({ versions })
+    await openMasterList()
+    await waitUntilSelectorEnabled('geral83-arena')
+    expect(await mastersText()).toContain('Direct Chat disponible')
+
+    await page.select(selectorFor('geral83-arena'), 'estable-1')
+    await page.waitForFunction(() =>
+      document.querySelector('#launch-masters')?.textContent?.includes('Cierra y vuelve a abrir esta sesión'))
+  })
+
+  test('keeps the launch usable when the saved builds cannot be loaded', async () => {
+    await mockExtensionVersions({ versionsStatus: 500 })
+    await openMasterList()
+    await page.waitForFunction(() =>
+      document.querySelector('#launch-masters')?.textContent?.includes('No se pudieron cargar las versiones.'))
+
+    expect(await isDisabled('astra-gpt')).toBe(true)
+    expect(await page.$eval('#launch-error', node => node.textContent || '')).not.toContain('versiones')
+    await page.click('#launch-masters input[value="astra-gpt"]')
+    await page.waitForFunction(() => !(document.querySelector('#launch-submit') as HTMLButtonElement).disabled)
   })
 })

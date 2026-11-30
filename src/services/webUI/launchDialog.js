@@ -32,6 +32,9 @@ function createLaunchDialog(initialOptions = {}) {
       .launch-profile-name{color:#d5cbff;font-size:12px;font-weight:650}
       .launch-check{display:flex;align-items:center;gap:8px;padding:8px 4px;color:#dce5f4}
       .launch-check input{accent-color:#a995ff}
+      .launch-ext{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:0 4px 8px 30px;color:#9baac1;font-size:12px}
+      .launch-ext select{width:auto;min-width:210px;max-width:100%;min-height:30px;padding:4px 8px}
+      .launch-ext-status{color:#9baac1}
       .launch-error{min-height:18px;margin-top:10px;color:#ff9494;white-space:pre-wrap}
       .launch-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
       .launch-actions button{padding:8px 14px;border:1px solid #425575;border-radius:7px;background:#17243a;color:#dce5f4;cursor:pointer}
@@ -278,8 +281,55 @@ function createLaunchDialog(initialOptions = {}) {
       'Este flujo inicia solo el coordinador; puedes añadir agentes de trabajo después.'
   }
   const target = byId('launch-target')
-  if (['adapt', 'chrome-profile', 'master', 'local'].includes(initialOptions.target)) {
+  if (['adapt', 'chrome-profile', 'master', 'local', 'relay'].includes(initialOptions.target)) {
     target.value = initialOptions.target
+  }
+  if (initialOptions.role === 'error-resolver' || initialOptions.errorContext) {
+    const banner = document.createElement('section')
+    banner.id = 'launch-error-context-banner'
+    banner.className = 'launch-section'
+    banner.style.cssText = 'border-color:#d29922;background:#1c160c;margin-bottom:12px'
+    const roleField = document.createElement('label')
+    roleField.className = 'launch-field'
+    const roleLabel = document.createElement('span')
+    roleLabel.textContent = 'Rol asignado al iniciar'
+    const roleSelect = document.createElement('select')
+    roleSelect.id = 'launch-instance-role'
+    for (const [val, txt] of [
+      ['error-resolver', '🛠 Instancia encargada de errores (por defecto)'],
+      ['worker', 'Agente general del Workspace'],
+      ['qa-verifier', 'Verificador QA y regresión'],
+    ]) {
+      const opt = document.createElement('option')
+      opt.value = val
+      opt.textContent = txt
+      roleSelect.appendChild(opt)
+    }
+    roleSelect.value = initialOptions.role || 'error-resolver'
+    roleField.append(roleLabel, roleSelect)
+    const info = document.createElement('p')
+    info.className = 'launch-help'
+    info.style.margin = '4px 0 0'
+    info.textContent = initialOptions.errorContext?.title
+      ? `Incidencia vinculada: ${initialOptions.errorContext.title}. Puedes lanzar cualquier tipo de instancia (Relay Web, Master o Local) para atenderla.`
+      : 'Lanzamiento preconfigurado con el rol «Instancia encargada de errores» por defecto.'
+    banner.append(roleField, info)
+    if (initialOptions.errorContext?.prompt) {
+      const copyPromptBtn = document.createElement('button')
+      copyPromptBtn.type = 'button'
+      copyPromptBtn.style.cssText = 'margin-top:8px;padding:5px 10px;border:1px solid #d29922;border-radius:6px;background:#2d2110;color:#ffe0a0;cursor:pointer;font-size:11px'
+      copyPromptBtn.textContent = '✎ Dejar diagnóstico preparado en Conversación'
+      copyPromptBtn.addEventListener('click', () => {
+        const promptInput = document.getElementById('prompt')
+        if (promptInput) {
+          promptInput.value = initialOptions.errorContext.prompt
+          promptInput.dispatchEvent(new Event('input', { bubbles: true }))
+          copyPromptBtn.textContent = '✓ Diagnóstico preparado en el cuadro de conversación'
+        }
+      })
+      banner.appendChild(copyPromptBtn)
+    }
+    byId('launch-target-field').before(banner)
   }
   const platform = byId('launch-platform')
   const purpose = byId('launch-purpose')
@@ -298,6 +348,10 @@ function createLaunchDialog(initialOptions = {}) {
   const summaryDetails = byId('launch-summary-details')
   let options = { platforms: [], masterSessions: [], chromeProfiles: [], localPlatforms: [], localInstances: [], agents: [], apiOrchestratorModels: [], mcpExecutionMode: 'api' }
   let plans = []
+  let saExtensionVersions = []
+  let saExtensionVersionsState = 'loading'
+  let extensionVersionErrorText = ''
+  const extensionVersionNotes = new Map()
   let coordinatorPlans = [{
     mode: target.value === 'chrome-profile' ? 'chrome-profile' : 'clean',
     sourceId: '',
@@ -310,6 +364,7 @@ function createLaunchDialog(initialOptions = {}) {
   let closed = false
   let refreshTimer
   let latestOperations = []
+  const masterLaunchesAwaitingStatusRefresh = new Set()
   let missingPendingLaunch = false
   let localCoordinatorConversations = []
   let verifiedLocalCoordinator
@@ -570,6 +625,10 @@ function createLaunchDialog(initialOptions = {}) {
       const result = await response.json()
       if (!Array.isArray(result.operations)) throw new Error('El servidor no devolvio un historial valido.')
       const operations = result.operations
+      const completedMasterLaunches = operations.filter(operation =>
+        masterLaunchesAwaitingStatusRefresh.has(operation.id) &&
+        !['running', 'unknown'].includes(operation.status),
+      )
       const previousOperationStates = latestOperations.map(operation =>
         `${operation.id}:${operation.status}`,
       ).join('|')
@@ -578,6 +637,17 @@ function createLaunchDialog(initialOptions = {}) {
       ).join('|')
       error.textContent = ''
       latestOperations = operations
+      if (completedMasterLaunches.length > 0) {
+        for (const operation of completedMasterLaunches) {
+          masterLaunchesAwaitingStatusRefresh.delete(operation.id)
+        }
+        try {
+          await refreshMasterSessionStatuses()
+        } catch (caught) {
+          error.textContent = 'La apertura Master terminó, pero no se pudo actualizar su estado: ' +
+            (caught instanceof Error ? caught.message : String(caught))
+        }
+      }
       for (const operation of operations) {
         const operationScope = launchScopeForPayload(operation)
         const savedOperation = pendingLaunch(operationScope)
@@ -620,7 +690,9 @@ function createLaunchDialog(initialOptions = {}) {
       submit.textContent = submitting ? 'Lanzamiento pendiente' : launchButtonLabel()
       renderLaunchButton()
       if (operations.some(operation =>
-        operation.status === 'running' && sameLaunchScope(operation, selectedScope),
+        operation.status === 'running' &&
+          (masterLaunchesAwaitingStatusRefresh.has(operation.id) ||
+            sameLaunchScope(operation, selectedScope)),
       ) || missing) {
         refreshTimer = setTimeout(() => { void refreshLaunches() }, 2000)
       }
@@ -716,7 +788,7 @@ function createLaunchDialog(initialOptions = {}) {
   }
   document.addEventListener('keydown', onKey)
 
-  const supportsMaster = platformId => platformId === 'chatgpt' || platformId === 'claude'
+  const supportsMaster = platformId => platformId === 'chatgpt' || platformId === 'claude' || platformId === 'arena'
   const coordinatesTasks = () => purpose.value === 'agent'
   const launchesWebCoordinator = () => purpose.value === 'agent' && coordinator.value === 'web'
   const launchesLocalCoordinator = () => purpose.value === 'agent' && coordinator.value === 'local'
@@ -1062,6 +1134,99 @@ function createLaunchDialog(initialOptions = {}) {
     renderLaunchButton()
   }
 
+  function renderMasterExtensionRow(source) {
+    const row = document.createElement('div')
+    row.className = 'launch-ext'
+    const caption = document.createElement('span')
+    caption.textContent = 'Extensión:'
+    const select = document.createElement('select')
+    select.setAttribute('aria-label', `Versión de la extensión para ${source.name}`)
+    select.dataset.extensionFor = source.id
+    const status = document.createElement('span')
+    status.className = 'launch-ext-status'
+    const current = source.extensionVersion || 'default'
+    const addOption = (value, text, disabled) => {
+      const option = document.createElement('option')
+      option.value = value
+      option.textContent = text
+      option.disabled = disabled === true
+      select.appendChild(option)
+    }
+    addOption('default', 'Predeterminada (la build actual)')
+    let currentListed = current === 'default'
+    for (const version of saExtensionVersions) {
+      const withoutArena = source.platformId === 'arena' && version.supportsArena === false
+      addOption(
+        version.id,
+        [
+          version.label || version.id,
+          version.manifestVersion ? `v${version.manifestVersion}` : '',
+          withoutArena ? 'sin Arena Direct Chat' : '',
+        ].filter(Boolean).join(' · '),
+        withoutArena && version.id !== current,
+      )
+      if (version.id === current) currentListed = true
+    }
+    if (!currentListed) {
+      addOption(current, saExtensionVersionsState === 'ready' ? `${current} (ya no está en el catálogo)` : current)
+    }
+    select.value = current
+    if (saExtensionVersionsState === 'loading') {
+      select.disabled = true
+      status.textContent = 'Cargando versiones…'
+    } else if (saExtensionVersionsState === 'error') {
+      select.disabled = true
+      status.textContent = 'No se pudieron cargar las versiones.'
+    } else if (!saExtensionVersions.length && current === 'default') {
+      select.disabled = true
+      status.textContent = 'Todavía no hay versiones guardadas de la extensión: se usa la predeterminada.'
+    } else {
+      status.textContent = extensionVersionNotes.get(source.id) || ''
+    }
+    select.addEventListener('change', () => { void saveMasterExtensionVersion(source, select, status) })
+    row.append(caption, select, status)
+    return row
+  }
+
+  async function saveMasterExtensionVersion(source, select, status) {
+    const previous = source.extensionVersion || 'default'
+    const requested = select.value
+    select.disabled = true
+    status.textContent = 'Guardando…'
+    try {
+      const response = await fetch('/api/master-sessions/extension-version', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceId: source.id,
+          extensionVersion: requested === 'default' ? null : requested,
+        }),
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        throw new Error(data.error || `No se pudo guardar la versión de la extensión (HTTP ${response.status}).`)
+      }
+      source.extensionVersion = data.masterSession && data.masterSession.extensionVersion
+        ? data.masterSession.extensionVersion
+        : requested
+      const note = source.active
+        ? 'Guardado. Cierra y vuelve a abrir esta sesión para que use esta versión.'
+        : 'Guardado. Se usará la próxima vez que se abra esta sesión.'
+      extensionVersionNotes.set(source.id, note)
+      status.textContent = note
+      if (extensionVersionErrorText && error.textContent === extensionVersionErrorText) error.textContent = ''
+      extensionVersionErrorText = ''
+    } catch (caught) {
+      extensionVersionNotes.delete(source.id)
+      select.value = previous
+      status.textContent = ''
+      extensionVersionErrorText = caught instanceof Error ? caught.message : String(caught)
+      error.textContent = extensionVersionErrorText
+    } finally {
+      select.disabled = false
+    }
+  }
+
   function renderMasterSessions() {
     masters.replaceChildren()
     if (!options.masterSessions.length) {
@@ -1083,11 +1248,18 @@ function createLaunchDialog(initialOptions = {}) {
       const state = source.statusPending
         ? ' · comprobando estado…'
         : source.active
-          ? (source.authenticated ? ' · autenticada' : ' · requiere inicio de sesión')
+          ? source.authenticationState === 'unverified'
+              ? source.platformId === 'useai' && source.canConverse
+                ? ' · Use AI composer disponible; autenticación no verificada'
+                : source.platformId === 'arena' && source.canConverse
+                  ? ' · Direct Chat disponible; autenticación no verificada'
+              : ' · autenticación no verificada'
+            : (source.authenticated ? ' · autenticada' : ' · requiere inicio de sesión')
           : ' · se abrirá al lanzar'
       text.textContent = `${source.name} · ${source.platformId} · :${source.debugPort}${state}`
       label.append(input, text)
       masters.appendChild(label)
+      masters.appendChild(renderMasterExtensionRow(source))
     }
     masters.querySelectorAll('input').forEach(input => input.addEventListener('change', () => {
       renderLaunchHistory(latestOperations, missingPendingLaunch)
@@ -1095,6 +1267,26 @@ function createLaunchDialog(initialOptions = {}) {
       renderLaunchButton()
       void refreshLaunches()
     }))
+  }
+
+  async function refreshMasterSessionStatuses() {
+    const response = await fetch('/api/status', {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(10_000),
+    })
+    const data = await response.json()
+    if (!response.ok) {
+      throw new Error(data.error || `No se pudo consultar el estado (HTTP ${response.status}).`)
+    }
+    if (!Array.isArray(data.masterSessions)) {
+      throw new Error('El servidor no devolvió estados válidos para las sesiones Master.')
+    }
+    options.masterSessions = data.masterSessions
+    masterSessionsReady = true
+    renderMasterSessions()
+    renderProfiles()
+    renderLaunchSummary()
+    renderLaunchButton()
   }
 
   function renderTarget() {
@@ -1299,6 +1491,9 @@ function createLaunchDialog(initialOptions = {}) {
       requestId = request.id
       localStorage.setItem(scopedPendingKey(payloadScope), JSON.stringify(request))
       await sendStoredLaunch(request)
+      if (payload.target === 'master') {
+        masterLaunchesAwaitingStatusRefresh.add(requestId)
+      }
     } catch (caught) {
       if (pendingLaunch(payloadScope)?.id !== requestId) requestId = undefined
       error.textContent = caught instanceof Error ? caught.message : String(caught)
@@ -1596,6 +1791,23 @@ function createLaunchDialog(initialOptions = {}) {
     .catch(caught => {
       if (closed) return
       error.textContent = caught instanceof Error ? caught.message : String(caught)
+    })
+
+  fetch('/api/sa-extension-versions', { cache: 'no-store' })
+    .then(response => {
+      if (!response.ok) throw new Error(`No se pudieron cargar las versiones de la extensión (HTTP ${response.status}).`)
+      return response.json()
+    })
+    .then(data => {
+      if (closed) return
+      saExtensionVersions = Array.isArray(data.extensionVersions) ? data.extensionVersions : []
+      saExtensionVersionsState = 'ready'
+      renderMasterSessions()
+    })
+    .catch(() => {
+      if (closed) return
+      saExtensionVersionsState = 'error'
+      renderMasterSessions()
     })
 
   fetch('/api/status')

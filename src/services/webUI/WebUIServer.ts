@@ -21,6 +21,7 @@ import {
   type CanvasIdeaStatus,
   MAX_CANVAS_IMAGE_BYTES,
   type CanvasTaskImage,
+  type CanvasBlockerStatus,
   type CanvasTaskStatus,
 } from '../collaboration/ProjectCanvasStore.js'
 import { getProjectNoteContent, getProjectWorkspacePayload, projectPageHtml } from './projectNotes.js'
@@ -72,6 +73,12 @@ export interface LaunchRequest {
   registerAsWorkspaceWorker?: boolean
   /** Legacy launch flag; SA preparation is now mandatory and this only requests worker registration. */
   prepareSuperAssistant?: boolean
+  /** When true, appends newly launched relay workers to the existing pool instead of replacing it. */
+  appendToPool?: boolean
+  /** Marks the launched instance(s) as subagent workers delegated by Sentinel or the user. */
+  subagent?: boolean
+  /** Starting worker index offset when appending subagent workers to an existing pool. */
+  workerRoleOffset?: number
 }
 
 function readLimitedBinaryBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
@@ -201,7 +208,7 @@ export class WebUIServer {
     onWorkspaceContextRequest?: (offset: number, limit: number) => Promise<unknown>
     onWorkspaceContextClear?: () => Promise<void>
     onWorkspaceOrchestratorHistoryRequest?: (limit: number) => Promise<unknown>
-    onWorkspaceActivityRequest?: (afterSequence: number, limit: number) => Promise<unknown>
+    onWorkspaceActivityRequest?: (afterSequence: number, limit: number, scope?: string) => Promise<unknown>
     onWorkspaceMcpEndpointRequest?: () => Promise<{ reachable: boolean; endpoint: string }>
     onWorkspaceMcpConnectionsRequest?: () => Promise<unknown>
     onWorkspaceMcpInviteCreate?: (capabilities: string[]) => unknown | Promise<unknown>
@@ -243,6 +250,7 @@ export class WebUIServer {
       componentId?: string
     }) => Promise<unknown>
     onWorkspaceCanvasReportReview?: (reportId: string) => Promise<unknown>
+    onWorkspaceCanvasBlockerUpdate?: (id: string, status: CanvasBlockerStatus) => Promise<unknown>
     onWorkspaceCanvasTaskCreate?: (title: string, description: string) => Promise<unknown>
     onWorkspaceCanvasTaskUpdate?: (id: string, status: CanvasTaskStatus) => Promise<unknown>
     onWorkspaceCanvasImageCreate?: (
@@ -273,6 +281,13 @@ export class WebUIServer {
     ) => Promise<CanvasIdea>
     onStatusRequest?: () => Promise<any>
     onMasterSessionSourcesRequest?: () => unknown | Promise<unknown>
+    /** Frozen SuperAssistant builds (SAExtensionCatalog) that a Master Session source can be pinned to. */
+    onSAExtensionVersionsRequest?: () => unknown | Promise<unknown>
+    /** Pin (version id) or clear (null) the SuperAssistant build of a Master Session source; applies at its next launch. */
+    onMasterSessionExtensionVersionUpdate?: (
+      sourceId: string,
+      extensionVersion: string | null,
+    ) => unknown | Promise<unknown>
     onWorkspaceJoin?: (participant: {
       id: string
       provider: string
@@ -291,6 +306,36 @@ export class WebUIServer {
       messages: WorkspaceInstanceChatMessage[]
       launchProposal?: LaunchRequest
     }>
+    onSentinelConfigGet?: () => Promise<unknown>
+    onSentinelConfigUpdate?: (update: {
+      brain?: 'api' | 'web' | 'local'
+      targetInstanceId?: string
+      localConversationId?: string
+      model?: string
+    }) => Promise<unknown>
+    onSentinelAssimilate?: (options: {
+      focus?: string
+      instanceIds?: string[]
+      targetAgentId?: string
+      synthesizeWithBrain?: boolean
+    }) => Promise<unknown>
+    onSentinelSubagent?: (request: {
+      action: 'launch' | 'delegate'
+      target?: 'relay' | 'local'
+      platformId?: string
+      count?: number
+      sessionMode?: 'clean' | 'authenticated' | 'chrome-profile'
+      masterSessionSourceId?: string
+      initialTask?: string
+      assimilateContext?: boolean
+      assimilateContextFirst?: boolean
+      allowLowMemoryLaunch?: boolean
+      instanceId?: string
+      agentId?: string
+      taskPrompt?: string
+      task?: string
+      includeAssimilatedContext?: boolean
+    }) => Promise<unknown>
     onSentinelSuggestion?: (text: string) => Promise<string>
     onSentinelScan?: () => Promise<unknown>
     onSentinelConversationReview?: (agentId: string) => Promise<string>
@@ -340,8 +385,21 @@ export class WebUIServer {
       conversationId: string,
       limit: number,
     ) => Promise<WorkspaceInstanceChatMessage[]>
-    onInstanceChatContext?: (instanceId: string) => Promise<{
+    onInstanceChatContext?: (instanceId: string, requestedConversationId?: string) => Promise<{
       conversationId?: string
+      activeConversationId?: string
+      recognizedConversations?: Array<{
+        conversationId: string
+        title: string
+        conversationUrl?: string
+        activeInBrowser: boolean
+        selected: boolean
+        hasCapturedMessages: boolean
+        capturedMessageCount: number
+        workspaceMessageCount: number
+        capturedAt?: string
+        source: 'live-tab' | 'persisted-snapshot' | 'workspace-store' | 'sidebar-only'
+      }>
       ready: boolean
       reason?: string
       observedMessages?: ConversationMessage[]
@@ -625,7 +683,8 @@ export class WebUIServer {
         res.end(JSON.stringify({ error: 'afterSequence must be non-negative and limit must be between 1 and 100.' }))
         return
       }
-      void this.handlers.onWorkspaceActivityRequest(afterSequence, limit).then(activity => {
+      const scope = parsedUrl.searchParams.get('scope') ?? undefined
+      void this.handlers.onWorkspaceActivityRequest(afterSequence, limit, scope).then(activity => {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(activity))
       }).catch(error => {
@@ -1035,6 +1094,67 @@ export class WebUIServer {
         res.writeHead(500, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
       })
+    } else if (pathname === '/api/sa-extension-versions' && method === 'GET') {
+      res.setHeader('Cache-Control', 'no-store')
+      if (!isSameOriginReadRequest(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'SuperAssistant extension versions require a same-origin local Web UI request.' }))
+        return
+      }
+      if (!this.handlers.onSAExtensionVersionsRequest) {
+        res.writeHead(503, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'SuperAssistant extension versions are not available.' }))
+        return
+      }
+      const listVersions = this.handlers.onSAExtensionVersionsRequest
+      // Promise.resolve().then(...) turns a synchronous throw from the handler into the 500 below.
+      void Promise.resolve().then(() => listVersions()).then(versions => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ extensionVersions: versions }))
+      }).catch(error => {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+      })
+    } else if (pathname === '/api/master-sessions/extension-version' && method === 'POST') {
+      if (!isSameOriginRequest(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Changing a Master Session extension version requires a same-origin local Web UI request.' }))
+        return
+      }
+      this.readBody(req, body => {
+        // extensionVersion must be sent explicitly (a version id, or null to clear the pin): an omitted
+        // field is a malformed request, never a silent "clear".
+        if (
+          typeof body.sourceId !== 'string' || !body.sourceId.trim() || body.sourceId.length > 100 ||
+          (body.extensionVersion !== null &&
+            (typeof body.extensionVersion !== 'string' || body.extensionVersion.length > 100))
+        ) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({
+            error: 'sourceId (string) and extensionVersion (a version id, or null to clear the pin) are required.',
+          }))
+          return
+        }
+        const updateVersion = this.handlers.onMasterSessionExtensionVersionUpdate
+        if (!updateVersion) {
+          res.writeHead(503, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'Master Session extension versions are not available.' }))
+          return
+        }
+        // Promise.resolve().then(...): the registry setter throws synchronously, and a throw inside this
+        // readBody callback would be swallowed by readBody's catch-all and answered with the wrong error.
+        void Promise.resolve().then(
+          () => updateVersion(body.sourceId, body.extensionVersion),
+        ).then(masterSession => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, masterSession }))
+        }).catch(error => {
+          // The inputs are the only realistic failure here (unknown source, unknown or malformed
+          // version), so the message goes back as a 400 the UI can show as-is.
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+        })
+      })
     } else if (pathname === '/api/status' && this.handlers.onStatusRequest) {
       void this.handlers.onStatusRequest().then(s => {
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -1113,6 +1233,24 @@ export class WebUIServer {
         res.writeHead(500, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
       })
+    } else if (pathname === '/api/workspace/sentinel-config' && method === 'GET') {
+      if (!isSameOriginReadRequest(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Sentinel configuration requires a same-origin local request.' }))
+        return
+      }
+      if (!this.handlers.onSentinelConfigGet) {
+        res.writeHead(503, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Sentinel configuration is not available.' }))
+        return
+      }
+      void this.handlers.onSentinelConfigGet().then(config => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(config))
+      }).catch(error => {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+      })
     } else if (pathname === '/api/workspace/instance-chat' && method === 'GET') {
       if (!isSameOriginReadRequest(req)) {
         res.writeHead(403, { 'Content-Type': 'application/json' })
@@ -1147,7 +1285,8 @@ export class WebUIServer {
         return
       }
       const instanceId = parsedUrl.searchParams.get('instanceId')?.trim()
-      if (!instanceId || instanceId.length > 150) {
+      const conversationId = parsedUrl.searchParams.get('conversationId')?.trim() || undefined
+      if (!instanceId || instanceId.length > 150 || (conversationId && conversationId.length > 200)) {
         res.writeHead(400, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'A valid instanceId is required.' }))
         return
@@ -1157,7 +1296,7 @@ export class WebUIServer {
         res.end(JSON.stringify({ error: 'Instance chat context is not available.' }))
         return
       }
-      void this.handlers.onInstanceChatContext(instanceId).then(context => {
+      void this.handlers.onInstanceChatContext(instanceId, conversationId).then(context => {
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
         res.end(JSON.stringify(context))
       }).catch(error => {
@@ -1171,13 +1310,14 @@ export class WebUIServer {
         return
       }
       const sourceId = parsedUrl.searchParams.get('sourceId')?.trim()
-      if (!sourceId || sourceId.length > 100) {
+      const conversationId = parsedUrl.searchParams.get('conversationId')?.trim() || undefined
+      if (!sourceId || sourceId.length > 100 || (conversationId && conversationId.length > 200)) {
         res.writeHead(400, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'A valid sourceId is required.' }))
         return
       }
       void import('./WebSessionContextAggregator.js').then(async ({ getWebSessionContext }) => {
-        const context = await getWebSessionContext(sourceId)
+        const context = await getWebSessionContext(sourceId, conversationId ? { conversationId } : undefined)
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
         res.end(JSON.stringify(context))
       }).catch(error => {
@@ -1237,13 +1377,14 @@ export class WebUIServer {
         return
       }
       const sourceId = parsedUrl.searchParams.get('sourceId')?.trim()
-      if (!sourceId || sourceId.length > 100) {
+      const conversationId = parsedUrl.searchParams.get('conversationId')?.trim() || undefined
+      if (!sourceId || sourceId.length > 100 || (conversationId && conversationId.length > 200)) {
         res.writeHead(400, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'A valid sourceId is required.' }))
         return
       }
       void import('./WebSessionContextAggregator.js').then(async ({ getWebSessionContext, generateCopyableContext }) => {
-        const context = await getWebSessionContext(sourceId)
+        const context = await getWebSessionContext(sourceId, conversationId ? { conversationId } : undefined)
         const text = generateCopyableContext(context)
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
         res.end(JSON.stringify({ text }))
@@ -1259,7 +1400,8 @@ export class WebUIServer {
         return
       }
       const instanceId = parsedUrl.searchParams.get('instanceId')?.trim()
-      if (!instanceId || instanceId.length > 150) {
+      const requestedConversationId = parsedUrl.searchParams.get('conversationId')?.trim() || undefined
+      if (!instanceId || instanceId.length > 150 || (requestedConversationId && requestedConversationId.length > 200)) {
         res.writeHead(400, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'A valid instanceId is required.' }))
         return
@@ -1268,7 +1410,7 @@ export class WebUIServer {
       if (instanceId.startsWith('master-session:')) {
         const sourceId = instanceId.slice('master-session:'.length)
         void import('./WebSessionContextAggregator.js').then(async ({ getWebSessionContext }) => {
-          const context = await getWebSessionContext(sourceId)
+          const context = await getWebSessionContext(sourceId, requestedConversationId ? { conversationId: requestedConversationId } : undefined)
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
           res.end(JSON.stringify(context))
         }).catch(error => {
@@ -1326,72 +1468,123 @@ export class WebUIServer {
             : agent?.status === 'ready' && typeof agent.debugPort === 'number' && agent.debugPort > 0
           const platformId = localInst?.platformId || agent?.platformId || latestConversation?.platformId ||
             previousSnapshots[0]?.platformId || (isLocal ? 'local' : 'unknown')
-          let conversationId: string | undefined = isLocal
+          let activeConversationId: string | undefined = isLocal
             ? (localInst?.conversationId || latestConversation?.conversationId)
             : undefined
+          let conversationId: string | undefined = requestedConversationId || activeConversationId
+          let capturedSnapshot: ConversationSnapshot | null = null
           let liveSnapshot: ConversationSnapshot | null = null
           let snapshotError: string | undefined
           if (!isLocal && active && agent?.debugPort) {
             try {
               const { getActiveWebConversationId } = await import('../webRelay/WebRelayProvider.js')
-              conversationId = await getActiveWebConversationId(agent.debugPort, agent.platformId)
+              activeConversationId = await getActiveWebConversationId(agent.debugPort, agent.platformId)
+              if (!requestedConversationId) {
+                conversationId = activeConversationId
+              }
             } catch (error) {
-              snapshotError = error instanceof Error ? error.message : String(error)
+              if (!requestedConversationId) {
+                snapshotError = error instanceof Error ? error.message : String(error)
+              }
             }
             try {
               const { getWebConversationIdFromUrl } = await import('../webRelay/WebRelayProvider.js')
-              const { captureWebConversationSnapshot } = await import('./WebSessionConversationSnapshot.js')
+              const { captureWebConversationSnapshot, resolveSnapshotConversation } = await import('./WebSessionConversationSnapshot.js')
               const captured = await captureWebConversationSnapshot(agent.debugPort, agent.platformId, instanceId)
+              capturedSnapshot = captured
               try {
                 snapshotStore.persistSnapshotWithTabs(captured)
               } catch (error) {
                 snapshotError = `La conversación se reconoció, pero no se pudo guardar el snapshot: ${error instanceof Error ? error.message : String(error)}`
               }
-              const { resolveSnapshotConversation } = await import('./WebSessionConversationSnapshot.js')
-              if (conversationId) {
-                const selection = resolveSnapshotConversation(
+              const targetConvId = requestedConversationId || activeConversationId
+              if (targetConvId) {
+                const persistedAfterCapture = snapshotStore.getPersistedSnapshots(instanceId)
+                const persistedSelection = resolveSnapshotConversation(
+                  persistedAfterCapture,
+                  agent.platformId,
+                  getWebConversationIdFromUrl,
+                  targetConvId,
+                )
+                const liveSelection = resolveSnapshotConversation(
                   [captured],
                   agent.platformId,
                   getWebConversationIdFromUrl,
-                  conversationId,
+                  targetConvId,
                 )
-                if (selection.match) {
+                const chosenMatch = (persistedSelection.match && persistedSelection.match.tab.messages.length > 0)
+                  ? persistedSelection.match
+                  : (liveSelection.match ?? persistedSelection.match)
+                if (chosenMatch) {
+                  conversationId = chosenMatch.conversationId
                   liveSnapshot = {
-                    ...selection.match.snapshot,
-                    conversationUrl: selection.match.tab.tabUrl,
-                    messages: selection.match.tab.messages,
-                    pageTitle: selection.match.tab.tabTitle,
-                    truncated: isCaptureCut(selection.match.tab.messages),
-                    tabs: [selection.match.tab],
+                    ...chosenMatch.snapshot,
+                    conversationUrl: chosenMatch.tab.tabUrl,
+                    messages: chosenMatch.tab.messages,
+                    pageTitle: chosenMatch.tab.tabTitle,
+                    truncated: isCaptureCut(chosenMatch.tab.messages),
+                    tabs: [chosenMatch.tab],
                   }
-                } else {
-                  snapshotError ??= `No se encontró la conversación activa "${conversationId}" dentro de las pestañas capturadas.`
+                } else if (!requestedConversationId) {
+                  snapshotError ??= `No se encontró la conversación activa "${targetConvId}" dentro de las pestañas capturadas.`
                 }
               }
             } catch (error) {
-              snapshotError ??= error instanceof Error ? error.message : String(error)
+              if (!requestedConversationId) {
+                snapshotError ??= error instanceof Error ? error.message : String(error)
+              }
             }
           }
           const allConversations = snapshotStore.getPersistedSnapshots(instanceId)
-          if (!isLocal && !active) {
+          if (!isLocal && (!liveSnapshot || !active)) {
             const { getWebConversationIdFromUrl } = await import('../webRelay/WebRelayProvider.js')
             const { resolveSnapshotConversation } = await import('./WebSessionConversationSnapshot.js')
             const selection = resolveSnapshotConversation(
               allConversations,
               platformId,
               getWebConversationIdFromUrl,
+              requestedConversationId,
             )
             if (selection.match && selection.match.conversationId !== 'main' &&
               selection.match.conversationId !== 'new') {
               conversationId = selection.match.conversationId
-            } else if (selection.ambiguous) {
-              snapshotError = 'Hay varias conversaciones guardadas para esta instancia y no se seleccionó una automáticamente.'
-            } else if (selection.match) {
+              liveSnapshot ??= {
+                ...selection.match.snapshot,
+                conversationUrl: selection.match.tab.tabUrl,
+                messages: selection.match.tab.messages,
+                pageTitle: selection.match.tab.tabTitle,
+                truncated: isCaptureCut(selection.match.tab.messages),
+                tabs: [selection.match.tab],
+              }
+            } else if (selection.ambiguous && !requestedConversationId) {
+              const latestReliable = allConversations.find(s => {
+                const cid = getWebConversationIdFromUrl(platformId, s.conversationUrl)
+                return cid && cid !== 'main' && cid !== 'new'
+              })
+              if (latestReliable) {
+                conversationId = getWebConversationIdFromUrl(platformId, latestReliable.conversationUrl)
+                liveSnapshot ??= latestReliable
+              } else {
+                snapshotError = 'Hay varias conversaciones guardadas para esta instancia y no se seleccionó una automáticamente.'
+              }
+            } else if (selection.match && !requestedConversationId) {
               snapshotError = 'El snapshot guardado no contiene un ID confiable; se conserva como contexto no asociado.'
             } else if (!allConversations.length && conversations.length === 1) {
               conversationId = latestConversation?.conversationId
             }
           }
+          const { getWebConversationIdFromUrl } = await import('../webRelay/WebRelayProvider.js')
+          const recognizedConversations = isLocal
+            ? []
+            : snapshotStore.buildRecognizedConversations({
+                platformId,
+                getConversationIdFromUrl: getWebConversationIdFromUrl,
+                activeConversationId: activeConversationId || undefined,
+                selectedConversationId: conversationId || undefined,
+                liveCaptured: capturedSnapshot || liveSnapshot,
+                persistedSnapshots: allConversations,
+                workspaceConversations: conversations,
+              })
           const effectiveConvId = conversationId
           const chatHistory = effectiveConvId
             ? await chatStore.workspaceInstanceChatStore.list(instanceId, effectiveConvId, 50)
@@ -1420,6 +1613,9 @@ export class WebUIServer {
             session,
             role: instanceRole,
             conversationId: conversationId || null,
+            activeConversationId: activeConversationId || null,
+            selectedConversationId: conversationId || null,
+            recognizedConversations,
             chatHistory,
             journalEvents,
             lienzoTasks,
@@ -1454,12 +1650,13 @@ export class WebUIServer {
         return
       }
       const instanceId = parsedUrl.searchParams.get('instanceId')?.trim() || ''
+      const requestedConversationId = parsedUrl.searchParams.get('conversationId')?.trim() || undefined
       const modeParam = (parsedUrl.searchParams.get('mode')?.trim() || 'compact-bar') as 'compact-bar' | 'sentinel-verify' | 'canvas-brief' | 'full'
       const targetInstanceId = parsedUrl.searchParams.get('targetInstanceId')?.trim() || undefined
       const targetPlatformName = parsedUrl.searchParams.get('targetPlatformName')?.trim() || undefined
       const targetRole = parsedUrl.searchParams.get('targetRole')?.trim() || undefined
       const objective = parsedUrl.searchParams.get('objective')?.trim() || undefined
-      if (!instanceId || instanceId.length > 150) {
+      if (!instanceId || instanceId.length > 150 || (requestedConversationId && requestedConversationId.length > 200)) {
         res.writeHead(400, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'A valid instanceId is required.' }))
         return
@@ -1473,7 +1670,7 @@ export class WebUIServer {
               import('./WebSessionContextAggregator.js'),
               import('../collaboration/ProjectCanvasStore.js'),
             ])
-            const context = await getWebSessionContext(sourceId)
+            const context = await getWebSessionContext(sourceId, requestedConversationId ? { conversationId: requestedConversationId } : undefined)
             let sharedActiveTasks: any[] = []
             try {
               const register = await canvas.readProjectCanvasRegister()
@@ -1516,14 +1713,18 @@ export class WebUIServer {
           const previousSnapshots = snapshotStore.getPersistedSnapshots(instanceId)
           const platformId = localInst?.platformId || agent?.platformId || latestConversation?.platformId ||
             previousSnapshots[0]?.platformId || (isLocal ? 'local' : 'unknown')
-          let conversationId: string | undefined = isLocal
+          let activeConversationId: string | undefined = isLocal
             ? (localInst?.conversationId || latestConversation?.conversationId)
             : undefined
+          let conversationId: string | undefined = requestedConversationId || activeConversationId
           let liveSnapshot: ConversationSnapshot | null = null
           if (!isLocal && active && agent?.debugPort) {
             try {
               const { getActiveWebConversationId } = await import('../webRelay/WebRelayProvider.js')
-              conversationId = await getActiveWebConversationId(agent.debugPort, agent.platformId)
+              activeConversationId = await getActiveWebConversationId(agent.debugPort, agent.platformId)
+              if (!requestedConversationId) {
+                conversationId = activeConversationId
+              }
             } catch { /* conversationId stays undefined if unverified */ }
             try {
               const { getWebConversationIdFromUrl } = await import('../webRelay/WebRelayProvider.js')
@@ -1532,14 +1733,16 @@ export class WebUIServer {
               try {
                 snapshotStore.persistSnapshotWithTabs(captured)
               } catch { /* ignore persist error */ }
-              if (conversationId) {
+              const targetConvId = requestedConversationId || activeConversationId
+              if (targetConvId) {
                 const selection = resolveSnapshotConversation(
                   [captured],
                   agent.platformId,
                   getWebConversationIdFromUrl,
-                  conversationId,
+                  targetConvId,
                 )
                 if (selection.match) {
+                  conversationId = selection.match.conversationId
                   liveSnapshot = {
                     ...selection.match.snapshot,
                     conversationUrl: selection.match.tab.tabUrl,
@@ -1553,24 +1756,34 @@ export class WebUIServer {
             } catch { /* ignore live capture error */ }
           }
           const allConversations = snapshotStore.getPersistedSnapshots(instanceId)
-          if (!isLocal && !active) {
+          if (!isLocal && (!liveSnapshot || !active)) {
             const { getWebConversationIdFromUrl } = await import('../webRelay/WebRelayProvider.js')
             const { resolveSnapshotConversation } = await import('./WebSessionConversationSnapshot.js')
             const selection = resolveSnapshotConversation(
               allConversations,
               platformId,
               getWebConversationIdFromUrl,
+              requestedConversationId,
             )
             if (selection.match && selection.match.conversationId !== 'main' &&
               selection.match.conversationId !== 'new') {
               conversationId = selection.match.conversationId
-              liveSnapshot = {
+              liveSnapshot ??= {
                 ...selection.match.snapshot,
                 conversationUrl: selection.match.tab.tabUrl,
                 messages: selection.match.tab.messages,
                 pageTitle: selection.match.tab.tabTitle,
                 truncated: isCaptureCut(selection.match.tab.messages),
                 tabs: [selection.match.tab],
+              }
+            } else if (selection.ambiguous && !requestedConversationId) {
+              const latestReliable = allConversations.find(s => {
+                const cid = getWebConversationIdFromUrl(platformId, s.conversationUrl)
+                return cid && cid !== 'main' && cid !== 'new'
+              })
+              if (latestReliable) {
+                conversationId = getWebConversationIdFromUrl(platformId, latestReliable.conversationUrl)
+                liveSnapshot ??= latestReliable
               }
             } else if (!allConversations.length && conversations.length === 1) {
               conversationId = latestConversation?.conversationId
@@ -1681,6 +1894,52 @@ export class WebUIServer {
         res.writeHead(500, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
       })
+    } else if (pathname === '/api/workspace/instance-bridge-diagnostics' && method === 'GET') {
+      if (!isSameOriginReadRequest(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Bridge diagnostics require a same-origin local request.' }))
+        return
+      }
+      const instanceId = parsedUrl.searchParams.get('instanceId')?.trim() ?? ''
+      if (!instanceId || instanceId.length > 150) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'A valid instanceId is required.' }))
+        return
+      }
+      void (async () => {
+        try {
+          const { inspectInstanceBridgeHealth } = await import('../mcpServer/BridgeDiagnosticsMCPTools.js')
+          const report = await inspectInstanceBridgeHealth({ instanceId })
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          res.end(JSON.stringify({ ok: true, report }))
+        } catch (error) {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }))
+        }
+      })()
+    } else if (pathname === '/api/workspace/instance-bridge-heal' && method === 'POST') {
+      if (!isSameOriginRequest(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Bridge self-healing requires a same-origin local Web UI request.' }))
+        return
+      }
+      const instanceId = parsedUrl.searchParams.get('instanceId')?.trim() ?? ''
+      if (!instanceId || instanceId.length > 150) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'A valid instanceId is required.' }))
+        return
+      }
+      void (async () => {
+        try {
+          const { healInstanceBridge } = await import('../mcpServer/BridgeDiagnosticsMCPTools.js')
+          const heal = await healInstanceBridge({ instanceId })
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          res.end(JSON.stringify({ ok: true, heal }))
+        } catch (error) {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }))
+        }
+      })()
     } else if (pathname === '/api/workspace/canvas/images' && method === 'POST') {
       if (!isSameOriginRequest(req)) {
         res.writeHead(403, { 'Content-Type': 'application/json' })
@@ -1877,6 +2136,91 @@ export class WebUIServer {
             return
           }
           void this.handlers.onSentinelChat(body.text.trim()).then(
+            result => succeed(result),
+            error => fail(500, error instanceof Error ? error.message : String(error)),
+          )
+          return
+        }
+        if (pathname === '/api/workspace/sentinel-config') {
+          if (!this.handlers.onSentinelConfigUpdate) {
+            fail(503, 'Sentinel configuration update is not available.')
+            return
+          }
+          if (body.brain !== undefined && body.brain !== 'api' && body.brain !== 'web' && body.brain !== 'local') {
+            fail(400, 'brain must be api, web, or local when provided.')
+            return
+          }
+          if (body.targetInstanceId !== undefined && (typeof body.targetInstanceId !== 'string' || body.targetInstanceId.length > 200)) {
+            fail(400, 'targetInstanceId must be a string up to 200 characters.')
+            return
+          }
+          if (body.localConversationId !== undefined && (typeof body.localConversationId !== 'string' || body.localConversationId.length > 200)) {
+            fail(400, 'localConversationId must be a string up to 200 characters.')
+            return
+          }
+          if (body.model !== undefined && (typeof body.model !== 'string' || body.model.length > 120)) {
+            fail(400, 'model must be a string up to 120 characters.')
+            return
+          }
+          void this.handlers.onSentinelConfigUpdate({
+            ...(body.brain !== undefined ? { brain: body.brain } : {}),
+            ...(body.targetInstanceId !== undefined ? { targetInstanceId: body.targetInstanceId } : {}),
+            ...(body.localConversationId !== undefined ? { localConversationId: body.localConversationId } : {}),
+            ...(body.model !== undefined ? { model: body.model } : {}),
+          }).then(
+            result => succeed(result),
+            error => fail(500, error instanceof Error ? error.message : String(error)),
+          )
+          return
+        }
+        if (pathname === '/api/workspace/sentinel-assimilate') {
+          if (!this.handlers.onSentinelAssimilate) {
+            fail(503, 'Sentinel assimilation is not available.')
+            return
+          }
+          if (body.focus !== undefined && (typeof body.focus !== 'string' || body.focus.length > 2000)) {
+            fail(400, 'focus must be a string up to 2000 characters.')
+            return
+          }
+          if (body.instanceIds !== undefined &&
+            (!Array.isArray(body.instanceIds) || body.instanceIds.some((id: unknown) => typeof id !== 'string' || id.length > 150))) {
+            fail(400, 'instanceIds must be an array of valid instance IDs.')
+            return
+          }
+          void this.handlers.onSentinelAssimilate({
+            ...(typeof body.focus === 'string' && body.focus.trim() ? { focus: body.focus.trim() } : {}),
+            ...(Array.isArray(body.instanceIds) ? { instanceIds: body.instanceIds } : {}),
+            synthesizeWithBrain: body.synthesizeWithBrain !== false,
+          }).then(
+            result => succeed(result),
+            error => fail(500, error instanceof Error ? error.message : String(error)),
+          )
+          return
+        }
+        if (pathname === '/api/workspace/sentinel-subagent') {
+          if (!this.handlers.onSentinelSubagent) {
+            fail(503, 'Sentinel subagent orchestration is not available.')
+            return
+          }
+          const action = body.action === 'delegate' ? 'delegate' : 'launch'
+          if (action === 'delegate' && (typeof body.instanceId !== 'string' || !body.instanceId.trim() || typeof body.taskPrompt !== 'string' || !body.taskPrompt.trim())) {
+            fail(400, 'instanceId and taskPrompt are required for delegate action.')
+            return
+          }
+          if (action === 'launch' && body.platformId !== undefined && (typeof body.platformId !== 'string' || !body.platformId.trim())) {
+            fail(400, 'platformId must be a non-empty string when provided.')
+            return
+          }
+          void this.handlers.onSentinelSubagent({
+            action,
+            target: body.target === 'local' ? 'local' : 'relay',
+            platformId: typeof body.platformId === 'string' ? body.platformId.trim() : 'arena',
+            count: typeof body.count === 'number' && Number.isInteger(body.count) ? body.count : 1,
+            ...(typeof body.initialTask === 'string' && body.initialTask.trim() ? { initialTask: body.initialTask.trim() } : {}),
+            assimilateContext: body.assimilateContext !== false,
+            ...(typeof body.instanceId === 'string' ? { instanceId: body.instanceId.trim() } : {}),
+            ...(typeof body.taskPrompt === 'string' ? { taskPrompt: body.taskPrompt.trim() } : {}),
+          }).then(
             result => succeed(result),
             error => fail(500, error instanceof Error ? error.message : String(error)),
           )
@@ -2164,6 +2508,24 @@ export class WebUIServer {
                 : message.startsWith('Unknown Workspace component') ||
                   message.includes('cannot link the same') ? 400 : 500, message)
             })
+          } else if (pathname === '/api/workspace/canvas/reports/status' || pathname === '/api/workspace/canvas/blockers/status') {
+            if (!this.handlers.onWorkspaceCanvasBlockerUpdate) {
+              fail(503, 'Canvas blocker/report updates are unavailable.')
+              return
+            }
+            const id = typeof body.id === 'string' ? body.id.trim() : ''
+            const status = body.status
+            if (!id || id.length > 100 || !['review', 'active', 'resolved'].includes(status)) {
+              fail(400, 'A valid report/blocker ID and status (review, active, resolved) are required.')
+              return
+            }
+            void this.handlers.onWorkspaceCanvasBlockerUpdate(id, status as CanvasBlockerStatus).then(report => {
+              res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+              res.end(JSON.stringify({ report, blocker: report }))
+            }).catch(error => {
+              const message = error instanceof Error ? error.message : String(error)
+              fail(message.includes('not found') ? 404 : 500, message)
+            })
           } else if (pathname === '/api/workspace/canvas/tasks/status') {
             if (!this.handlers.onWorkspaceCanvasTaskUpdate) {
               fail(503, 'Canvas task updates are unavailable.')
@@ -2297,6 +2659,22 @@ export class WebUIServer {
             typeof body.registerAsWorkspaceWorker !== 'boolean') {
             res.writeHead(400, { 'Content-Type': 'application/json' })
             res.end(JSON.stringify({ error: 'registerAsWorkspaceWorker must be a boolean when provided.' }))
+            return
+          }
+          if (body.appendToPool !== undefined && typeof body.appendToPool !== 'boolean') {
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'appendToPool must be a boolean when provided.' }))
+            return
+          }
+          if (body.subagent !== undefined && typeof body.subagent !== 'boolean') {
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'subagent must be a boolean when provided.' }))
+            return
+          }
+          if (body.workerRoleOffset !== undefined &&
+            (!Number.isInteger(body.workerRoleOffset) || body.workerRoleOffset < 0 || body.workerRoleOffset > 100)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'workerRoleOffset must be an integer between 0 and 100 when provided.' }))
             return
           }
           if (body.instances !== undefined &&

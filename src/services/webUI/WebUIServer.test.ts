@@ -74,6 +74,126 @@ describe('WebUIServer IDE workspace participation API', () => {
     expect(reads).toBe(1)
   })
 
+  test('lists frozen SuperAssistant versions only to same-origin requests', async () => {
+    const server = new WebUIServer(0, '127.0.0.1')
+    servers.push(server)
+    await server.start()
+    const url = `http://127.0.0.1:${server.getListeningPort()}`
+
+    const unavailable = await fetch(`${url}/api/sa-extension-versions`, { headers: { Origin: url } })
+    expect(unavailable.status).toBe(503)
+
+    let reads = 0
+    const extensionVersions = [{ id: 'stable-1', label: 'Estable', supportsArena: true }]
+    server.setHandlers({
+      onSAExtensionVersionsRequest: () => {
+        reads += 1
+        return extensionVersions
+      },
+    })
+
+    const response = await fetch(`${url}/api/sa-extension-versions`, { headers: { Origin: url } })
+    expect(response.status).toBe(200)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(await response.json()).toEqual({ extensionVersions })
+
+    const crossOrigin = await fetch(`${url}/api/sa-extension-versions`, {
+      headers: { Origin: 'http://attacker.example' },
+    })
+    expect(crossOrigin.status).toBe(403)
+    expect(reads).toBe(1)
+
+    server.setHandlers({
+      onSAExtensionVersionsRequest: () => { throw new Error('catalog unreadable') },
+    })
+    const failing = await fetch(`${url}/api/sa-extension-versions`, { headers: { Origin: url } })
+    expect(failing.status).toBe(500)
+    expect(await failing.json()).toEqual({ error: 'catalog unreadable' })
+  })
+
+  test('pins or clears a Master Session extension version only through a valid same-origin request', async () => {
+    const server = new WebUIServer(0, '127.0.0.1')
+    servers.push(server)
+    const calls: Array<[string, string | null]> = []
+    server.setHandlers({
+      // Throws synchronously on purpose: the registry setter does, and that error must reach the client.
+      onMasterSessionExtensionVersionUpdate: (sourceId, extensionVersion) => {
+        calls.push([sourceId, extensionVersion])
+        if (extensionVersion === 'does-not-exist') {
+          throw new Error('La versión de extensión "does-not-exist" no existe o está incompleta.')
+        }
+        return { id: sourceId, extensionVersion: extensionVersion ?? 'default' }
+      },
+    })
+    await server.start()
+    const url = `http://127.0.0.1:${server.getListeningPort()}`
+    const post = (body: unknown, origin = url) => fetch(`${url}/api/master-sessions/extension-version`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+
+    const pinned = await post({ sourceId: 'arena-master', extensionVersion: 'stable-1' })
+    expect(pinned.status).toBe(200)
+    expect(await pinned.json()).toEqual({
+      ok: true,
+      masterSession: { id: 'arena-master', extensionVersion: 'stable-1' },
+    })
+
+    const cleared = await post({ sourceId: 'arena-master', extensionVersion: null })
+    expect(cleared.status).toBe(200)
+    expect(await cleared.json()).toEqual({
+      ok: true,
+      masterSession: { id: 'arena-master', extensionVersion: 'default' },
+    })
+
+    const rejected = await post({ sourceId: 'arena-master', extensionVersion: 'does-not-exist' })
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toEqual({
+      error: 'La versión de extensión "does-not-exist" no existe o está incompleta.',
+    })
+
+    // Malformed bodies never reach the handler. An omitted extensionVersion is NOT a silent "clear".
+    for (const body of [
+      { sourceId: 'arena-master' },
+      { sourceId: 'arena-master', extensionVersion: 7 },
+      { sourceId: '   ', extensionVersion: 'stable-1' },
+      { sourceId: 'x'.repeat(101), extensionVersion: 'stable-1' },
+      { extensionVersion: 'stable-1' },
+    ]) {
+      expect((await post(body)).status).toBe(400)
+    }
+    const notJson = await fetch(`${url}/api/master-sessions/extension-version`, {
+      method: 'POST',
+      headers: { Origin: url },
+      body: 'not json',
+    })
+    expect(notJson.status).toBe(400)
+
+    const crossOrigin = await post({ sourceId: 'arena-master', extensionVersion: 'stable-1' }, 'http://attacker.example')
+    expect(crossOrigin.status).toBe(403)
+
+    expect(calls).toEqual([
+      ['arena-master', 'stable-1'],
+      ['arena-master', null],
+      ['arena-master', 'does-not-exist'],
+    ])
+  })
+
+  test('reports Master Session extension versions as unavailable when no handler is registered', async () => {
+    const server = new WebUIServer(0, '127.0.0.1')
+    servers.push(server)
+    await server.start()
+    const url = `http://127.0.0.1:${server.getListeningPort()}`
+
+    const response = await fetch(`${url}/api/master-sessions/extension-version`, {
+      method: 'POST',
+      headers: { Origin: url, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourceId: 'arena-master', extensionVersion: 'stable-1' }),
+    })
+    expect(response.status).toBe(503)
+  })
+
   test('serves the coordinator card state client module', async () => {
     const server = new WebUIServer(0, '127.0.0.1')
     servers.push(server)
@@ -1917,6 +2037,7 @@ describe('WebUIServer IDE workspace participation API', () => {
       expect(workspaceCore).toContain('Detenida · configuración conservada')
       expect(workspaceCore).toContain('Sesión no verificada')
       expect(workspaceCore).toContain('Requiere iniciar sesión')
+      expect(workspaceCore).toContain('Direct Chat disponible; autenticación no verificada')
       expect(html).toContain('Logs del orquestador')
       expect(workspaceCore).toContain('Asignar revisión a IDEs seleccionadas')
       expect(html).toContain('data-orchestrator-launch-operations')
