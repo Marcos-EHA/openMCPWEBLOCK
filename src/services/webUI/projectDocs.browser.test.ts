@@ -307,8 +307,8 @@ describe('interactive project Canvas tasks', () => {
         })
         expect(await page.$eval('.project-idea-node .project-idea-assessment', node => node.textContent))
           .toContain('La idea enlaza el plan persistente con los workers disponibles.')
-        await page.$$eval('.project-idea-component-link', nodes => {
-          nodes.find(node => node.textContent?.includes('Conexiones MCP'))?.click()
+        await page.$eval('.project-idea-component-link', nodes => {
+          (nodes.find(node => node.textContent?.includes('Conexiones MCP')) as HTMLElement | undefined)?.click()
         })
         expect(await page.evaluate(() => (window as Window & { lastLaunchTarget?: string }).lastLaunchTarget))
           .toBe('adapt')

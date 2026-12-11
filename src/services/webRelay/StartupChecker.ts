@@ -17,6 +17,7 @@ import { CDPConnection } from './ChromeCDP.js'
 import type { IncomingMessage } from 'http'
 import { MCP_PORT } from '../mcpServer/mcpPort.js'
 import { verifyClaudeAuth } from './session/ClaudeAuthVerifier.js'
+import { ARENA_COMPOSER_SELECTOR } from './ArenaDom.js'
 
 export interface StartupCheckResult {
   chrome: {
@@ -194,11 +195,22 @@ export async function runStartupCheck(port: number = CDP_PORT): Promise<StartupC
         result.login.platform = 'arena'
         const directChatReady = await cdp.evaluate(
           `location.pathname.replace(/\\/+$/, '') === '/text/direct' &&
-            !!document.querySelector('form textarea[name="message"]')`
+            !!document.querySelector(${JSON.stringify(ARENA_COMPOSER_SELECTOR)})`
         )
         result.login.detected = directChatReady === true
         result.messages.push(
           directChatReady ? '✓ Arena Direct Chat interface ready' : '⚠ Arena Direct Chat is not ready'
+        )
+      } else if (/^https?:\/\/(?:www\.)?use\.ai(?:\/|$)/i.test(urlStr)) {
+        result.login.platform = 'useai'
+        const composerReady = await cdp.evaluate(
+          `!!document.querySelector('textarea[placeholder*="Use AI" i], textarea[placeholder*="Pregúntale" i], textarea[placeholder*="Ask" i], textarea[aria-label*="Use AI" i]')`
+        )
+        result.login.detected = false
+        result.messages.push(
+          composerReady
+            ? '✓ Use AI composer ready; account sign-in status is not verified'
+            : '⚠ Use AI composer is not ready; sign-in may be required'
         )
       } else if (urlStr.includes('chat.z.ai')) {
         result.login.platform = 'zai'

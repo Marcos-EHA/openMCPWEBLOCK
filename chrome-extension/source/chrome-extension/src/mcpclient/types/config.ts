@@ -2,6 +2,7 @@ import type { TransportType, PluginConfig } from './plugin.js';
 
 export interface GlobalConfig {
   timeout: number;
+  maxTotalTimeout?: number;
   maxRetries: number;
   healthCheckInterval: number;
   reconnectDelay: number;
@@ -12,6 +13,7 @@ export interface SSEPluginConfig extends PluginConfig {
   keepAlive?: boolean;
   connectionTimeout?: number;
   readTimeout?: number;
+  maxTotalTimeout?: number;
   headers?: Record<string, string>;
 }
 
@@ -19,6 +21,8 @@ export interface WebSocketPluginConfig extends PluginConfig {
   protocols?: string[];
   pingInterval?: number;
   pongTimeout?: number;
+  readTimeout?: number;
+  maxTotalTimeout?: number;
   maxReconnectAttempts?: number;
   binaryType?: 'blob' | 'arraybuffer';
 }
@@ -27,6 +31,7 @@ export interface StreamableHttpPluginConfig extends PluginConfig {
   keepAlive?: boolean;
   connectionTimeout?: number;
   readTimeout?: number;
+  maxTotalTimeout?: number;
   headers?: Record<string, string>;
   fallbackToSSE?: boolean;
   maxRetries?: number;
@@ -56,25 +61,29 @@ export const DEFAULT_CLIENT_CONFIG: ClientConfig = {
     sse: {
       keepAlive: true,
       connectionTimeout: 5000,
-      readTimeout: 30000,
+      readTimeout: 60000,
+      maxTotalTimeout: 600000,
     },
     websocket: {
       protocols: ['mcp-v1'],
       pingInterval: 30000,
       pongTimeout: 5000,
+      readTimeout: 60000,
+      maxTotalTimeout: 600000,
       maxReconnectAttempts: 3,
       binaryType: 'arraybuffer',
     },
     'streamable-http': {
       keepAlive: true,
       connectionTimeout: 5000,
-      readTimeout: 30000,
+      readTimeout: 60000,
+      maxTotalTimeout: 600000,
       fallbackToSSE: false,
       maxRetries: 2,
     },
   },
   global: {
-    timeout: 30000,
+    timeout: 60000,
     maxRetries: 3,
     healthCheckInterval: 60000,
     reconnectDelay: 2000,

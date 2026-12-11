@@ -78,7 +78,7 @@ describe('WebRelayInputControls', () => {
   })
 
   test('distinguishes an unreachable server from an incompatible relay API', async () => {
-    globalThis.fetch = (async () => { throw new Error('offline') }) as typeof fetch
+    globalThis.fetch = (async () => { throw new Error('offline') }) as unknown as typeof fetch
     const offlineView = await renderControls()
     try {
       await waitForOutput(offlineView.output, '[Puente MCP :3006 OFF]')

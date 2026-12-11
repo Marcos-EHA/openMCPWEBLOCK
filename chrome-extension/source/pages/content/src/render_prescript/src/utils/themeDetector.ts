@@ -1072,7 +1072,7 @@ export function startThemeMonitoring(): void {
       themeVariableWatcher.style.width = themeVariableWatcher.style.width === '1px' ? '2px' : '1px';
     };
 
-    setInterval(triggerObservation, 1000); // Check every second
+    setInterval(triggerObservation, 5000); // Check every 5 seconds (reduced from 1s for performance)
     variableObserver.observe(themeVariableWatcher);
 
     (window as any)._themeVariableWatcher = {

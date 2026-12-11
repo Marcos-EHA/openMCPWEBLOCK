@@ -9,6 +9,7 @@
 
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { resetWebInstanceRegistry, listWebInstances, getWebInstance } from '../WebInstanceRegistry.js'
+import type { AgentLifecycleStatus } from './types.js'
 
 // ─── Mock controls ───────────────────────────────────────────────────────────
 
@@ -839,7 +840,7 @@ describe('14. killByPort PID race safety', () => {
     mockPortControl.active = false
     globalThis.fetch = (async () => {
       throw new Error('Connection refused')
-    }) as typeof fetch
+    }) as unknown as typeof fetch
 
     createAgent({ agentId: 'agent-1', platformId: 'chatgpt' })
 
@@ -1023,7 +1024,7 @@ describe('18. Ready requires passing all blocking gates', () => {
       .map(e => e.payload.to)
 
     // Every gate must appear, in order, before ready
-    const requiredGates = ['starting', 'chrome_ready', 'session_ready', 'extension_loading', 'service_worker_ready', 'mcp_ready', 'ready']
+    const requiredGates: AgentLifecycleStatus[] = ['starting', 'chrome_ready', 'session_ready', 'extension_loading', 'service_worker_ready', 'mcp_ready', 'ready']
     expect(transitions).toEqual(requiredGates)
   })
 })

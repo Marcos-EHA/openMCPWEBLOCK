@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>OpenMCPWEBLOCK Workspace</title>
+<link rel="stylesheet" href="/workspaceStyles.css">
+</head>
+<body>
+
+<!-- ── Header con toggle ── -->
+<div id="header">
+  <h1>🔗 OpenMCPWEBLOCK Workspace</h1>
+  <div id="header-right">
+    <div class="view-toggle">
+      <button class="view-btn active" onclick="switchView('classic')" id="btn-classic">📊 Clásica</button>
+      <button class="view-btn" onclick="switchView('canvas')" id="btn-canvas">📋 Canvas</button>
+    </div>
+    <button class="workspace-settings-button" type="button" onclick="openWorkspaceSettings()">⚙ Ajustes</button>
+    <span id="conn">Conectando...</span>
+  </div>
+</div>
+
+<!-- ── Panorama de Sesiones ── -->
+<div class="sessions-overview" id="sessions-overview">
+  <div class="sessions-overview-header" onclick="toggleSessionsOverview()">
+    <h3>🌐 Panorama de Sesiones</h3>
+    <span id="sessions-overview-count">Cargando...</span>
+  </div>
+  <div class="sessions-overview-body" id="sessions-overview-body"></div>
+</div>
+
+<!-- ══ VISTA CLÁSICA ══ -->
+<div id="view-classic">
+  <div id="classic-shared">
+    <h2>Espacio Conjunto</h2>
+    <div id="classic-msgs"></div>
+  </div>
+  <div id="classic-instances">
+    <div class="panel" id="classic-p-sentinel">
+      <div class="panel-header"><span class="panel-name">Sentinel</span><span class="panel-status ok">OK</span></div>
+      <div class="panel-body" id="classic-b-sentinel">
+        <section class="instance-chat instance-chat-panel sentinel-chat-panel">
+          <div class="instance-chat-title">Conversación Sentinel · Gemini</div>
+          <div class="sentinel-chat-note">Historial local de este proyecto. Puedes conversar, consultar el estado de Relays y pedir propuestas de lanzamiento; los lanzamientos requieren confirmación.</div>
+          <div class="sentinel-chat-note" data-sentinel-approvals>Requieren tu confirmación: lanzar Relays, «Pedir sugerencia a Sentinel» (envía un mensaje del Workspace a Gemini) y «Revisar chat con Sentinel» (lee un extracto limitado de un chat). Lo que escribes aquí se envía a Gemini al pulsar Enviar.</div>
+          <div class="instance-chat-history" data-sentinel-chat-history aria-live="polite"></div>
+          <form class="instance-chat-form" data-sentinel-chat-form>
+            <textarea class="instance-chat-input" data-sentinel-chat-input rows="2" maxlength="4000" placeholder="Escribe a Sentinel..."></textarea>
+            <button class="instance-chat-send" data-sentinel-chat-send type="submit">Enviar</button>
+          </form>
+          <div class="instance-chat-status" data-sentinel-chat-status role="status">Cargando conversación guardada...</div>
+        </section>
+      </div>
+      <div class="sentinel-monitor"><div class="sentinel-monitor-title" data-sentinel-monitor-title>Monitor técnico de Relays · no es el chat</div><button type="button" onclick="scanSentinelWorkspace(this)">Escanear instancias</button><details class="sentinel-capabilities"><summary>Qué puede hacer Sentinel</summary><div>Conversa sobre UX e ideas usando el contexto que le escribas. Puede consultar el roster de Relays y proponer lanzamientos; nada se inicia hasta que confirmes la propuesta. El escaneo consulta salud técnica sin leer chats. Para analizar un chat visible, usa “Revisar chat con Sentinel” en la tarjeta del Relay y confirma.</div></details><div class="sentinel-monitor-status" id="classic-sentinel-monitor-status" aria-live="polite">Supervisión técnica de Relay; no lee chats.</div><div class="sentinel-monitor-results" id="classic-sentinel-monitor-results"></div></div>
+    </div>
+    <div class="panel" id="classic-p-coordinator" data-orchestrator-panel>
+      <div class="panel-header orchestrator-panel-header"><span class="panel-name">Orquestador</span><span class="panel-status off" data-orchestrator-status>Sin actividad</span><div class="orchestrator-panel-actions"><button class="orchestrator-log-toggle" type="button" data-orchestrator-log-toggle aria-expanded="false" aria-controls="classic-p-coordinator-launch-logs">Logs</button><button class="orchestrator-local-chat" data-local-coordinator-chat type="button" hidden onclick="focusLocalCoordinatorChat()">Hablar con Antigravity</button><button class="orchestrator-launch" type="button" onclick="launchCoordinatorMenu()">Iniciar coordinador</button></div></div>
+      <section id="classic-p-coordinator-launch-logs" class="orchestrator-card-log-view" data-orchestrator-card-log-view aria-label="Logs del orquestador">
+        <div class="orchestrator-launch-log-status" data-orchestrator-launch-status role="status">Cargando resultados de coordinación...</div>
+        <button type="button" onclick="loadOrchestratorLaunchLogs()">Actualizar logs</button>
+        <div class="orchestrator-launch-log-group">Lanzamientos</div><div data-orchestrator-launch-operations></div>
+        <div class="orchestrator-launch-log-group">Eventos de preparación recuperados</div><div data-orchestrator-launch-events></div>
+      </section>
+      <section class="orchestrator-relay-summary" data-orchestrator-relay-summary aria-live="polite" hidden>
+        <strong data-orchestrator-relay-label></strong>
+        <p data-orchestrator-relay-detail></p>
+      </section>
+      <form class="orchestrator-web-chat-form" data-web-coordinator-form hidden onsubmit="sendWebCoordinatorCardMessage(event,this)">
+        <textarea data-web-coordinator-input rows="2" maxlength="8000" placeholder="Escribe una tarea para el coordinador Web…" aria-label="Tarea para el coordinador Web" disabled></textarea>
+        <button type="submit" data-web-coordinator-send disabled>Enviar tarea</button>
+        <div data-web-coordinator-chat-status role="status">Comprobando el Relay coordinador…</div>
+      </form>
+      <div class="orchestrator-history-tools"><button type="button" onclick="loadOrchestratorHistory(this)">Actualizar historial</button><span data-orchestrator-history-status role="status">La memoria de ejecuciones coordinadas está desactivada; el chat local se registra por separado.</span></div>
+      <section class="orchestrator-local-session" data-local-coordinator-session hidden>
+        <div class="orchestrator-local-session-header"><span data-local-coordinator-title>Chat local</span></div>
+        <div class="orchestrator-local-controls">
+          <label>Conversación<select data-local-coordinator-conversation aria-label="Conversación Antigravity" onchange="selectLocalCoordinatorConversation(this.value)"><option value="">Verifica para cargar chats</option></select></label>
+          <label>Modelo<select data-local-coordinator-model aria-label="Modelo Antigravity" disabled onchange="selectLocalCoordinatorModel(this.value)"><option value="">Verifica el chat</option></select></label>
+          <button type="button" data-local-coordinator-refresh onclick="refreshLocalCoordinatorSession(this)">Verificar</button>
+        </div>
+        <div class="orchestrator-local-chat-state" data-local-coordinator-runtime role="status">Verifica el chat y el modelo de Antigravity antes de enviar.</div>
+        <div class="orchestrator-local-context-source" data-local-coordinator-context-source hidden></div>
+        <button class="orchestrator-local-history-older" data-local-coordinator-history-older type="button" hidden onclick="loadEarlierLocalCoordinatorHistory(this)">Cargar mensajes anteriores</button>
+        <div class="orchestrator-local-activity instance-chat-history" data-local-coordinator-activity aria-live="polite"></div>
+        <div class="orchestrator-local-session-status instance-chat-status" data-local-coordinator-status role="status">Preparando conversación.</div>
+        <form class="orchestrator-local-chat-form" data-local-coordinator-form onsubmit="sendLocalCoordinatorCardMessage(event,this)">
+          <textarea class="instance-chat-input" data-local-coordinator-input rows="2" maxlength="8000" placeholder="Escribe directamente al orquestador Antigravity…" aria-label="Mensaje para el orquestador Antigravity"></textarea>
+          <button class="instance-chat-send" type="submit" data-local-coordinator-send>Enviar</button>
+        </form>
+        <button class="instance-chat-send" type="button" data-local-coordinator-review hidden onclick="reviewLocalCoordinatorExchange(this)">Revisé la conversación; habilitar envío</button>
+        <details class="orchestrator-local-activity-scope"><summary>Qué refleja esta tarjeta</summary>Combina lo registrado por Workspace con los mensajes y acciones de la transcripción local de Antigravity. El razonamiento interno no se muestra y el historial importado no se comparte ni se envía a otras instancias automáticamente.</details>
+      </section>
+      <div class="panel-body" id="classic-b-coordinator" data-orchestrator-body aria-live="polite"><div class="empty-hint">Aquí aparecerán la solicitud, el plan, los trabajadores y la revisión de cada tarea coordinada.</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- ══ VISTA CANVAS ══ -->
+<div id="view-canvas">
+  <div id="canvas-main">
+    <div id="canvas-panel">
+      <div id="canvas-header">
+        <h2>📋 Lienzo de trabajo</h2>
+        <div class="canvas-header-stats">
+          <span id="canvas-project-stats" role="status">Proyecto · cargando…</span>
+          <span id="canvas-stats">Colaboración · esperando datos…</span>
+        </div>
+      </div>
+      <div id="canvas-content">
+        <div class="canvas-section" id="sec-project-documents">
+          <h3>🗂 Proyecto y memoria</h3>
+          <div class="project-docs-note">Plan, contexto, bloqueantes, actas y mapa de ideas del proyecto. Capturar una idea la conserva en el registro; no asigna ni inicia trabajo.</div>
+          <div id="project-task-area">
+            <div class="project-task-views" role="group" aria-label="Vista de tareas">
+              <button type="button" data-project-task-view="summary" aria-pressed="true">Resumen</button>
+              <button type="button" data-project-task-view="list" aria-pressed="false">Lista</button>
+              <button type="button" data-project-task-view="board" aria-pressed="false">Tablero</button>
+            </div>
+            <div id="project-task-filters" class="project-task-toolbar" hidden>
+              <label><span>Filtrar por estado</span>
+                <select id="project-task-filter" aria-label="Filtrar tareas por estado">
+                  <option value="all">Todos los estados</option>
+                  <option value="review">Por revisar</option>
+                  <option value="pending">Pendiente</option>
+                  <option value="in_progress">En progreso</option>
+                  <option value="blocked">Bloqueada</option>
+                  <option value="completed">Completada</option>
+                </select>
+              </label>
+              <label><span>Buscar</span><input id="project-task-search" type="search" maxlength="160" placeholder="Título, ID o descripción" aria-label="Buscar tareas"></label>
+            </div>
+            <details class="project-task-create">
+              <summary>＋ Capturar idea o tarea</summary>
+              <form id="project-task-form">
+                <label>Título<input name="title" maxlength="160" required placeholder="¿Qué no queremos olvidar?"></label>
+                <label>Contexto y resultado esperado<textarea name="description" maxlength="3000" rows="3" required placeholder="Describe el objetivo y cómo sabremos que quedó resuelto."></textarea></label>
+                <button type="submit">Guardar como pendiente</button>
+              </form>
+            </details>
+            <div id="project-task-status" class="project-docs-note" role="status" aria-live="polite"></div>
+            <div id="project-task-list" class="project-task-list"></div>
+          </div>
+          <div class="project-doc-tabs" role="tablist" aria-label="Documentos del proyecto">
+            <button type="button" data-project-document-view="plan" role="tab" aria-pressed="true">Plan</button>
+            <button type="button" data-project-document-view="state" role="tab" aria-pressed="false">Estado</button>
+            <button type="button" data-project-document-view="blockers" role="tab" aria-pressed="false">Bloqueantes</button>
+            <button type="button" data-project-document-view="notes" role="tab" aria-pressed="false">Actas</button>
+            <button type="button" data-project-document-view="ideas" role="tab" aria-pressed="false">Ideas · mapa</button>
+            <button type="button" class="project-doc-refresh" id="project-doc-refresh" aria-label="Actualizar documentos">↻</button>
+          </div>
+          <div id="project-docs-status" class="project-docs-note" role="status">Cargando el registro del proyecto…</div>
+          <div id="project-docs-content" class="project-doc-content"></div>
+        </div>
+        <div class="canvas-section" id="sec-convergence" style="display:none">
+          <h3>🤝 Convergencia</h3>
+          <div id="convergence-list"></div>
+        </div>
+        <div class="canvas-section" id="sec-divergence" style="display:none">
+          <h3>⚡ Divergencia</h3>
+          <div id="divergence-list"></div>
+        </div>
+        <div class="canvas-section" id="sec-findings">
+          <h3>📌 Hallazgos</h3>
+          <div class="project-docs-note">Aportes publicados por workers. Son evidencia y propuestas, no tareas confirmadas ni cambios automáticos del proyecto.</div>
+          <div id="canvas-finding-status" class="project-docs-note" role="status" aria-live="polite"></div>
+          <div id="findings-list"><span class="empty-hint">Aún no hay hallazgos de workers. Puedes capturar una idea en el Plan o pedir una contribución al equipo.</span></div>
+        </div>
+        <div class="canvas-section" id="sec-requests" style="display:none">
+          <h3>🔄 Solicitudes entre workers</h3>
+          <div id="requests-list"></div>
+        </div>
+        <div class="canvas-section" id="sec-issues" style="display:none">
+          <h3>🚩 Problemas detectados</h3>
+          <div id="issues-list"></div>
+        </div>
+        <div class="canvas-section" id="sec-user-reports">
+          <h3>🖌 Reportes del Workspace</h3>
+          <div class="project-docs-note">Los informes del modo Reportar se guardan en el Lienzo y comprueban automáticamente la aceptación y persistencia. Puedes autorizar por separado una revisión de Sentinel con Gemini; esta interpreta la evidencia, pero no ejecuta pruebas ni acciones.</div>
+          <div id="user-reports-list"><span class="empty-hint">Aún no hay reportes de componentes.</span></div>
+          <div id="user-reports-status" class="project-docs-note" role="status"></div>
+        </div>
+        <div class="canvas-section" id="sec-supervision" style="display:none">
+          <h3>🛡 Evaluación del orquestador y observaciones de Sentinel</h3>
+          <div id="supervision-list"></div>
+        </div>
+      </div>
+    </div>
+    <div id="canvas-right">
+      <div id="canvas-shared">
+        <h2>Conversación</h2>
+        <div id="canvas-msgs"></div>
+      </div>
+      <div id="canvas-instances">
+        <div class="panel" id="canvas-p-sentinel">
+          <div class="panel-header"><span class="panel-name">Sentinel</span><span class="panel-status ok">OK</span></div>
+          <div class="panel-body" id="canvas-b-sentinel">
+          <section class="instance-chat instance-chat-panel sentinel-chat-panel">
+            <div class="instance-chat-title">Conversación Sentinel · Gemini</div>
+            <div class="sentinel-chat-note">Historial local de este proyecto. Puedes conversar, consultar el estado de Relays y pedir propuestas de lanzamiento; los lanzamientos requieren confirmación.</div>
+            <div class="sentinel-chat-note" data-sentinel-approvals>Requieren tu confirmación: lanzar Relays, «Pedir sugerencia a Sentinel» (envía un mensaje del Workspace a Gemini) y «Revisar chat con Sentinel» (lee un extracto limitado de un chat). Lo que escribes aquí se envía a Gemini al pulsar Enviar.</div>
+            <div class="instance-chat-history" data-sentinel-chat-history aria-live="polite"></div>
+            <form class="instance-chat-form" data-sentinel-chat-form>
+              <textarea class="instance-chat-input" data-sentinel-chat-input rows="2" maxlength="4000" placeholder="Escribe a Sentinel..."></textarea>
+              <button class="instance-chat-send" data-sentinel-chat-send type="submit">Enviar</button>
+            </form>
+            <div class="instance-chat-status" data-sentinel-chat-status role="status">Cargando conversación guardada...</div>
+          </section>
+        </div>
+          <div class="sentinel-monitor"><div class="sentinel-monitor-title" data-sentinel-monitor-title>Monitor técnico de Relays · no es el chat</div><button type="button" onclick="scanSentinelWorkspace(this)">Escanear instancias</button><div class="sentinel-monitor-status" id="canvas-sentinel-monitor-status" aria-live="polite">Supervisión técnica de Relay; no lee chats.</div><div class="sentinel-monitor-results" id="canvas-sentinel-monitor-results"></div></div>
+        </div>
+        <div class="panel" id="canvas-p-coordinator" data-orchestrator-panel>
+          <div class="panel-header orchestrator-panel-header"><span class="panel-name">Orquestador</span><span class="panel-status off" data-orchestrator-status>Sin actividad</span><div class="orchestrator-panel-actions"><button class="orchestrator-log-toggle" type="button" data-orchestrator-log-toggle aria-expanded="false" aria-controls="canvas-p-coordinator-launch-logs">Logs</button><button class="orchestrator-local-chat" data-local-coordinator-chat type="button" hidden onclick="focusLocalCoordinatorChat()">Hablar con Antigravity</button><button class="orchestrator-launch" type="button" onclick="launchCoordinatorMenu()">Iniciar coordinador</button></div></div>
+          <section id="canvas-p-coordinator-launch-logs" class="orchestrator-card-log-view" data-orchestrator-card-log-view aria-label="Logs del orquestador">
+            <div class="orchestrator-launch-log-status" data-orchestrator-launch-status role="status">Cargando resultados de coordinación...</div>
+            <button type="button" onclick="loadOrchestratorLaunchLogs()">Actualizar logs</button>
+            <div class="orchestrator-launch-log-group">Lanzamientos</div><div data-orchestrator-launch-operations></div>
+            <div class="orchestrator-launch-log-group">Eventos de preparación recuperados</div><div data-orchestrator-launch-events></div>
+          </section>
+          <section class="orchestrator-relay-summary" data-orchestrator-relay-summary aria-live="polite" hidden>
+            <strong data-orchestrator-relay-label></strong>
+            <p data-orchestrator-relay-detail></p>
+          </section>
+          <form class="orchestrator-web-chat-form" data-web-coordinator-form hidden onsubmit="sendWebCoordinatorCardMessage(event,this)">
+            <textarea data-web-coordinator-input rows="2" maxlength="8000" placeholder="Escribe una tarea para el coordinador Web…" aria-label="Tarea para el coordinador Web" disabled></textarea>
+            <button type="submit" data-web-coordinator-send disabled>Enviar tarea</button>
+            <div data-web-coordinator-chat-status role="status">Comprobando el Relay coordinador…</div>
+          </form>
+          <div class="orchestrator-history-tools"><button type="button" onclick="loadOrchestratorHistory(this)">Actualizar historial</button><span data-orchestrator-history-status role="status">La memoria de ejecuciones coordinadas está desactivada; el chat local se registra por separado.</span></div>
+          <section class="orchestrator-local-session" data-local-coordinator-session hidden>
+            <div class="orchestrator-local-session-header"><span data-local-coordinator-title>Chat local</span></div>
+            <div class="orchestrator-local-controls">
+              <label>Conversación<select data-local-coordinator-conversation aria-label="Conversación Antigravity" onchange="selectLocalCoordinatorConversation(this.value)"><option value="">Verifica para cargar chats</option></select></label>
+              <label>Modelo<select data-local-coordinator-model aria-label="Modelo Antigravity" disabled onchange="selectLocalCoordinatorModel(this.value)"><option value="">Verifica el chat</option></select></label>
+              <button type="button" data-local-coordinator-refresh onclick="refreshLocalCoordinatorSession(this)">Verificar</button>
+            </div>
+            <div class="orchestrator-local-context-source" data-local-coordinator-context-source hidden></div>
+            <button class="orchestrator-local-history-older" data-local-coordinator-history-older type="button" hidden onclick="loadEarlierLocalCoordinatorHistory(this)">Cargar mensajes anteriores</button>
+            <div class="orchestrator-local-chat-state" data-local-coordinator-runtime role="status">Verifica el chat y el modelo de Antigravity antes de enviar.</div>
+            <div class="orchestrator-local-activity instance-chat-history" data-local-coordinator-activity aria-live="polite"></div>
+            <div class="orchestrator-local-session-status instance-chat-status" data-local-coordinator-status role="status">Preparando conversación.</div>
+            <form class="orchestrator-local-chat-form" data-local-coordinator-form onsubmit="sendLocalCoordinatorCardMessage(event,this)">
+              <textarea class="instance-chat-input" data-local-coordinator-input rows="2" maxlength="8000" placeholder="Escribe directamente al orquestador Antigravity…" aria-label="Mensaje para el orquestador Antigravity"></textarea>
+              <button class="instance-chat-send" type="submit" data-local-coordinator-send>Enviar</button>
+            </form>
+            <button class="instance-chat-send" type="button" data-local-coordinator-review hidden onclick="reviewLocalCoordinatorExchange(this)">Revisé la conversación; habilitar envío</button>
+            <details class="orchestrator-local-activity-scope"><summary>Qué refleja esta tarjeta</summary>Combina lo registrado por Workspace con los mensajes y acciones de la transcripción local de Antigravity. El razonamiento interno no se muestra y el historial importado no se comparte ni se envía a otras instancias automáticamente.</details>
+          </section>
+          <div class="panel-body" id="canvas-b-coordinator" data-orchestrator-body aria-live="polite"><div class="empty-hint">Aquí aparecerán la solicitud, el plan, los trabajadores y la revisión de cada tarea coordinada.</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ── Input bar (compartido) ── -->
+<div id="instance-roster" class="instance-roster" aria-label="Instancias Relay y Master"></div>
+<div id="workspace-task-board" class="workspace-task-board" aria-label="Tareas de agentes IDE"></div>
+<div id="workspace-roster" class="workspace-roster" aria-label="Agentes IDE del workspace"></div>
+<dialog id="workspace-settings-dialog" class="workspace-settings">
+  <form method="dialog" class="settings-content">
+    <h2>Ajustes del Workspace</h2>
+    <label>
+      <input id="restore-master-workers" type="checkbox" checked onchange="saveWorkspaceSettings()">
+      Restaurar el registro anterior de Masters worker
+    </label>
+    <p class="settings-description">Si lo desactivas, las Masters anteriores dejan de participar en el pool del Workspace. No se cierran sus ventanas ni se borran perfiles, cuentas o credenciales; puedes volver a activar la opción para recuperar el registro.</p>
+    <label style="margin-top:16px">
+      <input id="resume-master-session" type="checkbox" onchange="saveWorkspaceSettings()">
+      Continuar donde lo dejaste en las Master Sessions
+    </label>
+    <p class="settings-description">Al volver a abrir una Master, restaura sus pestañas anteriores y conserva la conversación abierta cuando Chrome pueda recuperarla. Si no encuentra una pestaña de la plataforma, abre su página principal.</p>
+    <label style="margin-top:16px">
+      <input id="save-clean-context" type="checkbox" onchange="saveWorkspaceSettings()">
+      Guardar memoria temporal compartida
+    </label>
+    <p class="settings-description">Guarda sin truncar las interacciones gestionadas por Workspace y llamadas/resultados MCP, incluidas solicitudes, planes, encargos, respuestas y resultados del orquestador. Estos últimos pueden consultarse en su tarjeta y los agentes pueden consultar el diario con las herramientas workspace_context_*; no se inyecta completo automáticamente.</p>
+    <label style="margin-top:12px">
+      <input id="capture-web-conversations" type="checkbox" onchange="saveWorkspaceSettings()">
+      Incluir mensajes visibles de las instancias web (Clean y Master)
+    </label>
+    <label style="margin-top:12px">
+      <input id="sentinel-auto-review" type="checkbox" onchange="saveWorkspaceSettings()">
+      Permitir análisis conversacional automático de Sentinel en este Workspace
+    </label>
+    <p class="settings-description">Consentimiento general del proyecto, desactivado por defecto. Después debes autorizar cada Relay por separado en el roster. Los mensajes visibles autorizados se envían a Gemini, pueden incluir conversaciones autenticadas y consumen cuota; esta función no los guarda. Desactivar revoca las autorizaciones por Relay. Sentinel no ejecuta herramientas ni modifica código.</p>
+    <p class="settings-note">Es una autorización separada: al activarla se guardan localmente los turnos de usuario y asistente que la extensión reconoce en el DOM visible. La detección usa selectores DOM comunes y es experimental: no garantiza cobertura de todas las páginas, contenido virtualizado ni conversaciones completas. No guarda cookies ni el DOM completo. Si detecta un patrón local de credencial, omite el texto y guarda solo una marca roja de omisión; otros mensajes pueden contener datos sensibles y afectar a futuras respuestas. En la memoria identificada como worker Clean, las señales locales se muestran por nivel (medio/alto/crítico) y se indica por separado si falta análisis de IA. Cuando Sentinel no esté disponible o no se quiera usar, estas señales no se presentan como análisis: el asistente debe revisar el texto Clean disponible al atender la solicitud. Desactivar detiene nuevas capturas, no borra lo anterior.</p>
+    <p class="settings-note">La memoria no es el lienzo colaborativo. Relay Clean sigue usando un perfil aislado y no restaura su conversación web; el diario aporta contexto consultable. El historial no caduca automáticamente. “Eliminar historial” elimina definitivamente; todavía no hay papelera. Sentinel supervisa salud técnica y, por separado, puede revisar mensajes nuevos con Gemini si habilitas cada instancia en su roster.</p>
+    <p class="settings-note">La revisión automática de Sentinel se activa por instancia con su casilla del roster. Solo analiza los primeros 6000 caracteres de mensajes visibles y estabilizados de esa Relay, usando Gemini; puede enviar texto de conversaciones autenticadas, no guarda ese texto en el diario y no modifica código ni ejecuta acciones. Los mensajes que ya estaban en pantalla al activar la opción no se analizan. Desactivar la casilla detiene nuevas revisiones. Cada llamada consume cuota de Gemini.</p>
+    <section class="settings-section" aria-labelledby="workspace-instance-adaptation-title">
+      <h3 id="workspace-instance-adaptation-title">Instancias y conexiones MCP</h3>
+      <p class="settings-description">Lanzar una aplicación, detectar un proceso local, conectar un cliente MCP y vincular una conversación son acciones distintas. Usa “+ Instancia” → “Gestionar instancias y conexiones existentes” para ver las opciones compatibles y sus límites.</p>
+      <button type="button" onclick="launchMenu('adapt')">Abrir adaptación de instancias</button>
+    </section>
+    <div class="context-controls">
+      <button type="button" onclick="loadWorkspaceContext()">Ver eventos recientes</button>
+      <button id="workspace-context-previous" type="button" onclick="pageWorkspaceContext(-1)" disabled>Más antiguos</button>
+      <button id="workspace-context-next" type="button" onclick="pageWorkspaceContext(1)" disabled>Más recientes</button>
+      <button type="button" onclick="clearWorkspaceContext()">Eliminar historial</button>
+    </div>
+    <p id="workspace-context-summary" class="context-summary" role="status"></p>
+    <div id="workspace-context-events" class="context-events"></div>
+    <p class="settings-note">El registro es compartido entre las instancias del proyecto y puede crecer con el tiempo. Las consultas de agentes se hacen por páginas con offset/limit; el archivo íntegro no se recorta.</p>
+    <p id="workspace-settings-status" class="settings-status" role="status"></p>
+    <div class="settings-footer"><button type="submit">Listo</button></div>
+  </form>
+</dialog>
+<div id="inputbar">
+  <select id="destination" title="Destino del mensaje">
+    <option value="relay">Pool Workspace · coordinación automática o envío directo</option>
+    <option value="sentinel">Sentinel · chat normal con Gemini</option>
+  </select>
+  <label class="workspace-collaboration-control" title="Enviar la misma tarea a varios agentes IDE online y comparar resultados">
+    <input id="ide-collaboration-mode" type="checkbox">
+    Colaboración IDE
+  </label>
+  <input type="text" id="prompt" placeholder="Escribe al destino seleccionado..." autocomplete="off">
+  <button id="voice-input" type="button" onclick="toggleVoiceInput()" title="Dictar al destino seleccionado; el texto no se envía automáticamente">🎙 Dictar</button>
+  <button onclick="send()">Enviar</button>
+  <button class="btn-launch" onclick="launch()">+ Instancia</button>
+</div>
+<div id="voice-status" role="status" aria-live="polite"></div>
+
+<script>
+window._viewConfig = {
+  mode: 'dual',
+  panelPrefixes: ['classic', 'canvas'],
+  msgContainers: ['classic-msgs', 'canvas-msgs'],
+}
+</script>
+<script src="/vercelBridge.js"></script>
+<script src="/workspaceCore.js"></script>
+<script src="/projectDocs.js"></script>
+<script src="/workspaceComponents.js"></script>
+<script src="/sessionContext.js"></script>
+<script src="/launchDialog.js"></script>
+<script src="/workspaceLayout.js"></script>
+<script src="/orchestratorCard.js"></script>
+<script>bootWorkspace()</script>
+</body>
+</html>

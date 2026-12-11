@@ -461,6 +461,16 @@ async function inspectRelayRuntime(agent: AgentState, executionEvents: Execution
     })
   }
 
+  let bridgeSelfDiagnostics: unknown = null
+  if (agent.debugPort) {
+    try {
+      const { inspectInstanceBridgeHealth } = await import('./BridgeDiagnosticsMCPTools.js')
+      bridgeSelfDiagnostics = await inspectInstanceBridgeHealth({ agentId: agent.agentId })
+    } catch {
+      bridgeSelfDiagnostics = null
+    }
+  }
+
   return {
     capturedAt: new Date().toISOString(),
     identity: {
@@ -477,6 +487,7 @@ async function inspectRelayRuntime(agent: AgentState, executionEvents: Execution
     ...(chromeProfile ? { chromeProfile } : {}),
     superAssistant,
     conversationFlow,
+    ...(bridgeSelfDiagnostics ? { bridgeSelfDiagnostics } : {}),
     mcpServer,
     diagnostics,
     limits: [
@@ -752,6 +763,13 @@ async function inspectMasterSession(sourceId: string, includeConversation: boole
         }],
       }
     }
+    let bridgeSelfDiagnostics: unknown = null
+    try {
+      const { inspectInstanceBridgeHealth } = await import('./BridgeDiagnosticsMCPTools.js')
+      bridgeSelfDiagnostics = await inspectInstanceBridgeHealth({ sourceId: source.id })
+    } catch {
+      bridgeSelfDiagnostics = null
+    }
     return {
       ...base,
       debugPort,
@@ -759,6 +777,7 @@ async function inspectMasterSession(sourceId: string, includeConversation: boole
       observation: {
         page: pageState,
         conversationFlow,
+        ...(bridgeSelfDiagnostics ? { bridgeSelfDiagnostics } : {}),
         superAssistant: {
           executionContextPresent: Boolean(assistantContext),
           serviceWorkerActive,

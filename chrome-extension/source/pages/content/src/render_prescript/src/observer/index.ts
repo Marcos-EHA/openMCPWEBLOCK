@@ -22,6 +22,7 @@ import {
   stopStalledStreamDetection,
   updateStalledStreamTimeoutConfig,
 } from './stalledStreamHandler';
+import { startResourceGC, stopResourceGC } from './resourceGC';
 import { checkStreamingUpdates } from './streamObserver';
 
 // Re-export only the functions that need to be public
@@ -51,4 +52,7 @@ export {
   startStalledStreamDetection,
   stopStalledStreamDetection,
   updateStalledStreamTimeoutConfig,
+  // Resource GC
+  startResourceGC,
+  stopResourceGC,
 };

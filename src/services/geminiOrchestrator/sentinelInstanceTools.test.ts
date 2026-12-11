@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import type { AgentState } from '../webRelay/orchestration/types.js'
+import type { AgentSessionMode, AgentState } from '../webRelay/orchestration/types.js'
 import {
   createSentinelInstanceTools,
   MAX_SENTINEL_LAUNCH_COUNT,
@@ -7,7 +7,7 @@ import {
 } from './sentinelInstanceTools.js'
 import { sharedActivityJournal } from '../observability/SharedActivityJournal.js'
 
-function readyAgent(agentId: string, sessionMode: 'clean' | 'authenticated' = 'clean'): AgentState {
+function readyAgent(agentId: string, sessionMode: AgentSessionMode = 'clean'): AgentState {
   return {
     agentId,
     platformId: 'chatgpt',

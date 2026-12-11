@@ -48,7 +48,12 @@ import {
   type AppStateData,
   orchestrationAppState,
 } from '../services/webRelay/orchestration/AppState.js'
-import type { AgentSessionMode, AgentState } from '../services/webRelay/orchestration/types.js'
+import type {
+  AgentRecoveryPurpose,
+  AgentRecoveryResult,
+  AgentSessionMode,
+  AgentState,
+} from '../services/webRelay/orchestration/types.js'
 import type {
   SentinelActivitySnapshot,
   SentinelConversationSnapshot,
@@ -65,6 +70,12 @@ export interface OrchestratorActions {
     masterSessionSourceId?: string,
     chromeProfileDirectory?: string,
   ): Promise<AgentState>
+  /** Recover already-open Chrome instances for a platform via AppState. */
+  recoverExistingAgents(
+    platformId: string,
+    sessionMode: AgentSessionMode,
+    purpose: AgentRecoveryPurpose,
+  ): Promise<AgentRecoveryResult>
   /** Stop an agent through RelayBus via AppState. */
   stopAgent(agentId: string): Promise<AgentState>
   /** Restart an agent through RelayBus via AppState. */
@@ -134,6 +145,8 @@ export function useOrchestratorState(
           masterSessionSourceId,
           chromeProfileDirectory,
         ),
+      recoverExistingAgents: (platformId, sessionMode, purpose) =>
+        store.recoverExistingAgents(platformId, sessionMode, purpose),
       stopAgent: (agentId) => store.stopAgent(agentId),
       restartAgent: (agentId) => store.restartAgent(agentId),
       scanSentinel: () => store.scanSentinel(),

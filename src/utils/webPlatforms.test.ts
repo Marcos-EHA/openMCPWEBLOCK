@@ -166,4 +166,22 @@ describe('ChatX web platform registration', () => {
       description: 'ChatX web chat; choose an available model in ChatX. Gemini 3.8 Flash may require registration',
     })
   })
+
+  describe('Use AI web platform registration', () => {
+    test('uses the Spanish chat home without claiming an unverified model', () => {
+      const platform = getWebPlatformById('useai')
+
+      expect(platform?.url).toBe('https://use.ai/es')
+      expect(platform?.description).toContain('third-party models')
+      expect(platform?.description).toContain('conversation recovery depend on the current page')
+    })
+
+    test('exposes Use AI in the shared Web Relay selector', () => {
+      expect(getWebPlatformOptions()).toContainEqual({
+        value: 'useai',
+        label: 'Use AI',
+        description: 'Use AI web chat with third-party models; sign-in and conversation recovery depend on the current page',
+      })
+    })
+  })
 })

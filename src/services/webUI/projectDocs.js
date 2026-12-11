@@ -620,6 +620,45 @@ function renderProjectDocuments() {
     section('Activos', active.length ? active.slice(0, 8).map(format) : ['Ninguno'])
     section('Por revisar', review.length ? review.slice(0, 8).map(format) : ['Ninguno'])
     if (resolved.length) section('Resueltos', resolved.slice(0, 5).map(format))
+    for (const item of [...active.slice(0, 8), ...review.slice(0, 8)]) {
+      const card = projectDocElement('article', undefined, 'project-blocker-card ' + item.status)
+      const top = projectDocElement('div', undefined, 'project-blocker-header')
+      top.appendChild(projectDocElement('strong', format(item)))
+      const statusSelect = document.createElement('select')
+      statusSelect.className = 'workspace-report-status-select'
+      statusSelect.setAttribute('aria-label', 'Estado del bloqueante ' + item.id)
+      for (const [val, lbl] of [['review', 'Por revisar'], ['active', 'Activo'], ['resolved', 'Resuelto']]) {
+        const opt = document.createElement('option')
+        opt.value = val
+        opt.textContent = lbl
+        statusSelect.appendChild(opt)
+      }
+      statusSelect.value = item.status
+      statusSelect.addEventListener('change', async () => {
+        statusSelect.disabled = true
+        try {
+          await fetch('/api/workspace/canvas/blockers/status', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: item.id, status: statusSelect.value }),
+          })
+          await loadProjectDocuments()
+        } finally {
+          statusSelect.disabled = false
+        }
+      })
+      top.appendChild(statusSelect)
+      card.appendChild(top)
+      if (typeof window.createErrorResolutionControl === 'function') {
+        card.appendChild(window.createErrorResolutionControl({
+          title: 'Bloqueante ' + item.id + ': ' + item.title,
+          componentId: item.componentId || 'workspace-documents',
+          reportId: item.id,
+          buildPrompt: () => `Atiende y resuelve el bloqueante ${item.id} del Lienzo.\nTítulo: ${item.title}\nEstado: ${item.status}\nDescripción: ${item.description || item.title}\n\nDiagnostica la causa raíz con evidencia verificable y propón o aplica la solución correspondiente.`,
+        }))
+      }
+      container.appendChild(card)
+    }
     if (active.length > 8 || review.length > 8 || resolved.length > 5) container.appendChild(projectDocElement('div', 'Usa workspace_canvas_get_register con offset para consultar m\u00e1s registros.', 'project-docs-note'))
   } else if (selectedProjectDocumentView === 'ideas') {
     renderProjectIdeas()

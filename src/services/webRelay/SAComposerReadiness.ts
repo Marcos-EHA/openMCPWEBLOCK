@@ -9,7 +9,7 @@ export function isSACompactComposerReady(
   state: { visible?: boolean; compact?: boolean; insideComposer?: boolean } | undefined,
 ): boolean {
   if (!state?.visible) return false
-  return !['chatgpt', 'arena'].includes(platformId) ||
+  return !['chatgpt', 'arena', 'useai'].includes(platformId) ||
     (state.compact === true && state.insideComposer === true)
 }
 
@@ -18,9 +18,17 @@ export const SA_COMPOSER_READINESS_SCRIPT = `(() => {
   const button = document.querySelector(${JSON.stringify(SA_COMPOSER_BUTTON_SELECTOR)});
   const mount = document.querySelector('#mcp-popover-container');
   const container = button?.closest('#mcp-popover-container');
-  const composer = container?.closest('form') ||
+  const knownComposer = container?.closest('form') ||
     container?.closest('[data-testid*="composer"]') ||
     container?.closest('#inputfielddiv');
+  const useAiInput = document.querySelector('textarea[data-testid="chat-input-textarea"]');
+  const useAiSend = document.querySelector('button[data-testid="send-button"]');
+  let useAiComposer = useAiInput;
+  while (useAiComposer && (!useAiSend || !useAiComposer.contains(useAiSend) ||
+    !useAiComposer.contains(container))) {
+    useAiComposer = useAiComposer.parentElement;
+  }
+  const composer = knownComposer || useAiComposer;
   const bounds = button?.getBoundingClientRect();
   const composerBounds = composer?.getBoundingClientRect();
   const style = button ? getComputedStyle(button) : null;

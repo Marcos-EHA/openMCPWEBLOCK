@@ -7,7 +7,15 @@ import { initializeSharedActivitySources } from '../observability/SharedActivity
 function tool(name: string) {
   const found = getSentinelMCPTools().find(candidate => candidate.name === name)
   if (!found) throw new Error(`Expected Sentinel MCP tool ${name} to be registered.`)
-  return found
+  return {
+    ...found,
+    execute: async (args: Record<string, unknown>): Promise<string> => {
+      const result: unknown = await found.execute(args)
+      if (typeof result === 'string') return result
+      const content = (result as { content?: Array<{ text?: string }> } | null)?.content ?? []
+      return content.map(item => item.text ?? '').join('')
+    },
+  }
 }
 
 describe('Sentinel MCP tools', () => {

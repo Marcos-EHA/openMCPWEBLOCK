@@ -196,6 +196,14 @@ export class WebUIServer {
       source?: 'orchestrator-card',
     ) => Promise<void>
     onLaunch?: (launch: LaunchRequest) => Promise<void>
+    /** Verificación previa de solo lectura: revisa el sistema y devuelve un informe sin abrir nada. */
+    onLaunchPreflight?: (request: {
+      target: 'relay' | 'master' | 'local' | 'profile-master'
+      masterSessionSourceIds?: string[]
+      prepareSuperAssistant?: boolean
+      platformId?: string
+      instanceCount?: number
+    }) => Promise<unknown>
     onAction?: (action: string, agentId: string) => Promise<void>
     onWorkspaceSettingsUpdate?: (settings: {
       restorePreviousMasterWorkers: boolean
@@ -2732,6 +2740,61 @@ export class WebUIServer {
           res.writeHead(400, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ error: 'platformId required' }))
         }
+      })
+    } else if (pathname === '/api/launch-preflight' && method === 'POST') {
+      if (!isSameOriginRequest(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Launch preflight requires a same-origin local Web UI request.' }))
+        return
+      }
+      const preflight = this.handlers.onLaunchPreflight
+      if (!preflight) {
+        res.writeHead(503, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Launch preflight is unavailable.' }))
+        return
+      }
+      this.readBody(req, (body) => {
+        const fail = (error: string) => {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error }))
+        }
+        const target = body.target === undefined ? 'relay' : body.target
+        if (target !== 'relay' && target !== 'master' && target !== 'local' && target !== 'profile-master') {
+          fail('target must be relay, master, local, or profile-master.')
+          return
+        }
+        if (body.masterSessionSourceIds !== undefined &&
+          (!Array.isArray(body.masterSessionSourceIds) ||
+            body.masterSessionSourceIds.some((id: unknown) => typeof id !== 'string'))) {
+          fail('masterSessionSourceIds must be a string array.')
+          return
+        }
+        if (body.prepareSuperAssistant !== undefined && typeof body.prepareSuperAssistant !== 'boolean') {
+          fail('prepareSuperAssistant must be a boolean when provided.')
+          return
+        }
+        if (body.platformId !== undefined && typeof body.platformId !== 'string') {
+          fail('platformId must be a string when provided.')
+          return
+        }
+        if (body.instanceCount !== undefined &&
+          (!Number.isInteger(body.instanceCount) || body.instanceCount < 1 || body.instanceCount > 100)) {
+          fail('instanceCount must be an integer between 1 and 100 when provided.')
+          return
+        }
+        void preflight({
+          target,
+          masterSessionSourceIds: body.masterSessionSourceIds,
+          prepareSuperAssistant: body.prepareSuperAssistant,
+          platformId: body.platformId,
+          instanceCount: body.instanceCount,
+        }).then(report => {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          res.end(JSON.stringify(report))
+        }).catch(error => {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: String(error) }))
+        })
       })
     } else if (pathname === '/api/action' && method === 'POST') {
       if (!isSameOriginRequest(req)) {

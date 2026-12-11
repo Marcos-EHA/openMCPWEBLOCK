@@ -41,7 +41,7 @@ const cdpControl = {
     renderedFunctionCallCount: 0,
     executableFunctionCallCount: 0,
     unrenderedFunctionCallCount: 0,
-    candidateTags: [],
+    candidateTags: [] as string[],
   },
 }
 
@@ -57,7 +57,7 @@ const masterSessionState = {
   platformUrl: 'https://chat.openai.com/',
 }
 
-const activity = {
+const activity: { agentId: string; available: boolean; events: Array<Record<string, unknown>> } = {
   agentId: relay.agentId,
   available: true,
   events: [],
@@ -223,7 +223,7 @@ beforeEach(() => {
     renderedFunctionCallCount: 0,
     executableFunctionCallCount: 0,
     unrenderedFunctionCallCount: 0,
-    candidateTags: [],
+    candidateTags: [] as string[],
   }
   activity.events = []
   masterSessionState.sources = []
@@ -295,13 +295,31 @@ afterEach(() => {
   mock.restore()
 })
 
+function resultText(result: unknown): string {
+  if (typeof result === 'string') return result
+  const content = (result as { content?: Array<{ text?: string }> } | null)?.content ?? []
+  return content.map(item => item.text ?? '').join('')
+}
+
+function asTextTool(tool: { execute: (args: Record<string, unknown>) => Promise<unknown> }) {
+  return { ...tool, execute: async (args: Record<string, unknown>) => resultText(await tool.execute(args)) }
+}
+
 function inspectTool() {
+  return asTextTool(rawInspectTool())
+}
+
+function rawInspectTool() {
   const found = getSentinelMCPTools().find(candidate => candidate.name === 'sentinel_inspect_instance')
   if (!found) throw new Error('sentinel_inspect_instance is not registered.')
   return found
 }
 
 function listInstancesTool() {
+  return asTextTool(rawListInstancesTool())
+}
+
+function rawListInstancesTool() {
   const found = getSentinelMCPTools().find(candidate => candidate.name === 'sentinel_list_instances')
   if (!found) throw new Error('sentinel_list_instances is not registered.')
   return found
@@ -309,7 +327,7 @@ function listInstancesTool() {
 
 describe('sentinel_inspect_instance Relay diagnostics', () => {
   test('lets an MCP client discover a registered Relay and inspect it by agentId', async () => {
-    const listTool = getSentinelMCPTools().find(candidate => candidate.name === 'sentinel_list_instances')
+    const listTool = listInstancesTool()
     if (!listTool) throw new Error('sentinel_list_instances is not registered.')
     const inventory = JSON.parse(await listTool.execute({}))
     const discovered = inventory.agents.find((item: { agentId: string }) =>

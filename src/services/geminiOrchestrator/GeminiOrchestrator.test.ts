@@ -52,7 +52,7 @@ describe('GeminiOrchestrator configuration', () => {
     globalThis.fetch = (async () => {
       requests++
       return new Response('{}')
-    }) as typeof fetch
+    }) as unknown as typeof fetch
     const assistant = new GeminiOrchestrator({ projectDir })
 
     expect(assistant.isConfigured).toBe(false)
@@ -189,7 +189,7 @@ describe('GeminiOrchestrator configuration', () => {
         { error: { message: 'Quota exceeded.' } },
         { status: 429, headers: { 'retry-after': '120' } },
       )
-    }) as typeof fetch
+    }) as unknown as typeof fetch
     const assistant = new GeminiOrchestrator({ projectDir })
 
     await expect(assistant.chat('Hola')).rejects.toThrow('pausará nuevas solicitudes durante 2 minutos')
@@ -214,7 +214,7 @@ describe('GeminiOrchestrator configuration', () => {
           },
         }],
       })
-    }) as typeof fetch
+    }) as unknown as typeof fetch
     const assistant = new GeminiOrchestrator({ projectDir })
     assistant.registerTool({
       name: 'repeat_tool',
@@ -257,7 +257,7 @@ describe('GeminiOrchestrator configuration', () => {
     expect(response.text).toBe('Sentinel está disponible.')
 
     globalThis.fetch = (async () =>
-      Response.json({ error: { message: 'API key not valid.' } }, { status: 400 })) as typeof fetch
+      Response.json({ error: { message: 'API key not valid.' } }, { status: 400 })) as unknown as typeof fetch
     await expect(new GeminiOrchestrator({ projectDir }).chat('Hola')).rejects.toThrow(
       'Gemini API 400: API key not valid.',
     )

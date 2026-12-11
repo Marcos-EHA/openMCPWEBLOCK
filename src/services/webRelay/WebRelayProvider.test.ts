@@ -4,6 +4,7 @@ import { WebSocket, WebSocketServer } from 'ws'
 import {
   getActiveWebConversationId,
   getWebConversationIdFromUrl,
+  waitForCompactComposerButton,
   waitForPageReloadReady,
   waitForSAExecutionContext,
 } from './WebRelayProvider.js'
@@ -25,6 +26,16 @@ describe('Web conversation identity', () => {
     expect(getWebConversationIdFromUrl('kimi', 'https://www.kimi.ai/chat/c/kimi-123')).toBe('kimi-123')
     expect(getWebConversationIdFromUrl('chathub', 'https://app.chathub.gg/chat/model?cid=chat-456')).toBe('chat-456')
     expect(getWebConversationIdFromUrl('chatx', 'https://chatx.ai/es/gpt')).toBe('main')
+  })
+
+  test('resolves Use AI chat routes and keeps unidentified pages provisional', () => {
+    expect(getWebConversationIdFromUrl('useai', 'https://use.ai/es')).toBe('new')
+    expect(getWebConversationIdFromUrl('useai', 'https://use.ai/es/chat/chat-123')).toBe('chat-123')
+    expect(getWebConversationIdFromUrl('useai', 'https://use.ai/es/project/project-456/chat-789'))
+      .toBe('chat-789')
+    expect(getWebConversationIdFromUrl('useai', 'https://use.ai/es?chatId=chat-query'))
+      .toBe('chat-query')
+    expect(getWebConversationIdFromUrl('useai', 'https://www.use.ai/es')).toBe('new')
   })
 
   test('refuses to guess which conversation is active when a Relay has multiple chats open', async () => {
@@ -65,6 +76,28 @@ describe('Web conversation identity', () => {
     }
     try {
       await expect(getActiveWebConversationId(port, 'claude')).resolves.toBe('chat-one')
+    } finally {
+      await server.stop()
+    }
+  })
+
+  test('recognizes Use AI host variants without matching lookalike domains', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: () => Response.json([
+        { type: 'page', url: 'https://www.use.ai/es/chat/chat-useai' },
+        { type: 'page', url: 'https://use.ai/es/chat/chat-useai?view=compact' },
+        { type: 'page', url: 'https://notuse.ai/es/chat/other-chat' },
+      ]),
+    })
+    const port = server.port
+    if (port === undefined) {
+      await server.stop()
+      throw new Error('Could not bind fake CDP server')
+    }
+    try {
+      await expect(getActiveWebConversationId(port, 'useai')).resolves.toBe('chat-useai')
     } finally {
       await server.stop()
     }
@@ -298,4 +331,127 @@ describe('SuperAssistant execution-context refresh', () => {
     }
   })
 
+})
+
+describe('SuperAssistant compact composer wait', () => {
+  const readyState = {
+    readyState: 'complete',
+    visibilityState: 'visible',
+    buttonPresent: true,
+    compact: true,
+    insideComposer: true,
+    visible: true,
+    width: 32,
+    height: 32,
+  }
+  const quick = { checkTimeoutMs: 50, pollIntervalMs: 10 }
+  type Reply = (id: number, value: unknown) => void
+  type Fail = (id: number, message: string) => void
+
+  async function withFakePage(
+    respond: (attempt: number, id: number, reply: Reply, fail: Fail) => void,
+    run: (page: WebSocket, attempts: () => number) => Promise<void>,
+  ): Promise<void> {
+    const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    let attempts = 0
+    server.on('connection', socket => {
+      socket.on('message', raw => {
+        const message = JSON.parse(raw.toString()) as { id: number; method: string }
+        if (message.method !== 'Runtime.evaluate') return
+        respond(
+          attempts++,
+          message.id,
+          (id, value) => socket.send(JSON.stringify({ id, result: { result: { value } } })),
+          (id, text) => socket.send(JSON.stringify({ id, error: { message: text } })),
+        )
+      })
+    })
+    await waitForServerListening(server)
+    const address = server.address()
+    if (!address || typeof address === 'string') {
+      await closeServer(server)
+      throw new Error('Could not bind fake CDP WebSocket server')
+    }
+
+    const page = await connectWebSocket(`ws://127.0.0.1:${address.port}`)
+    try {
+      await run(page, () => attempts)
+    } finally {
+      await closeWebSocket(page)
+      await closeServer(server)
+    }
+  }
+
+  test('keeps waiting when a check gets no timely answer instead of aborting the launch', async () => {
+    await withFakePage(
+      (attempt, id, reply) => {
+        if (attempt >= 1) reply(id, readyState)
+      },
+      async (page, attempts) => {
+        await waitForCompactComposerButton(page, 'chatx', 2000, quick)
+        expect(attempts()).toBe(2)
+      },
+    )
+  })
+
+  test('treats a context lost to navigation as transient', async () => {
+    await withFakePage(
+      (attempt, id, reply, fail) => {
+        if (attempt === 0) fail(id, 'Cannot find context with specified id')
+        else reply(id, readyState)
+      },
+      async (page, attempts) => {
+        await waitForCompactComposerButton(page, 'chatx', 2000, quick)
+        expect(attempts()).toBe(2)
+      },
+    )
+  })
+
+  test('keeps polling until Arena shows its compact in-composer button', async () => {
+    await withFakePage(
+      (attempt, id, reply) => reply(id, attempt === 0 ? { ...readyState, compact: false } : readyState),
+      async (page, attempts) => {
+        await waitForCompactComposerButton(page, 'arena', 2000, quick)
+        expect(attempts()).toBe(2)
+      },
+    )
+  })
+
+  test('reports slow checks and still honours the overall deadline when the page never answers', async () => {
+    await withFakePage(
+      () => {},
+      async (page, attempts) => {
+        const startedAt = performance.now()
+        const error = await waitForCompactComposerButton(page, 'chatx', 400, quick).then(
+          () => undefined,
+          (reason: unknown) => reason,
+        )
+        expect(error).toBeInstanceOf(Error)
+        const message = (error as Error).message
+        expect(message).toContain('was not ready on the chatx page within 400ms')
+        expect(message).toContain('The page gave no timely answer to')
+        expect(message).toContain('Timed out while checking the compact SuperAssistant composer button')
+        expect(attempts()).toBeGreaterThan(1)
+        expect(performance.now() - startedAt).toBeGreaterThanOrEqual(350)
+      },
+    )
+  })
+
+  test('fails immediately on a permanent CDP error instead of waiting for the deadline', async () => {
+    await withFakePage(
+      (_attempt, id, _reply, fail) => fail(id, 'Runtime is not available for this target'),
+      async (page, attempts) => {
+        const startedAt = performance.now()
+        // Observe the rejection with .then: `await expect(p).rejects.toThrow()` hung on this fake ws server (bun 1.3.14).
+        const error = await waitForCompactComposerButton(page, 'chatx', 5000, quick).then(
+          () => undefined,
+          (reason: unknown) => reason,
+        )
+        expect(error).toBeInstanceOf(Error)
+        expect((error as Error).message).toBe('Runtime is not available for this target')
+        expect(attempts()).toBe(1)
+        expect(performance.now() - startedAt).toBeLessThan(1000)
+      },
+    )
+  })
 })

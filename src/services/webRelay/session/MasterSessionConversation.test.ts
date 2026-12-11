@@ -13,7 +13,7 @@ function makeConversation(overrides: {
   port?: number | null
   authenticated?: boolean
   canConverse?: boolean
-  platformId?: 'claude' | 'arena'
+  platformId?: 'claude' | 'arena' | 'useai'
 } = {}) {
   const source = {
     ...claudeSource,
@@ -82,6 +82,33 @@ describe('MasterSessionConversation', () => {
   test('does not send to Arena when its Direct Chat composer is unavailable', async () => {
     const { send, sendPrompt } = makeConversation({
       platformId: 'arena',
+      authenticated: false,
+      canConverse: false,
+    })
+
+    await expect(send(claudeSource.id, 'hola')).rejects.toThrow('not ready for a conversation')
+    expect(sendPrompt).not.toHaveBeenCalled()
+  })
+
+  test('allows Use AI direct messages when its composer is ready without claiming authentication', async () => {
+    const { send, sendPrompt } = makeConversation({
+      platformId: 'useai',
+      authenticated: false,
+      canConverse: true,
+    })
+
+    expect(await send(claudeSource.id, 'hola')).toBe('response')
+    expect(sendPrompt).toHaveBeenCalledWith(
+      'hola',
+      'useai',
+      claudeSource.id,
+      claudeSource.debugPort,
+    )
+  })
+
+  test('does not send to Use AI when its composer is unavailable', async () => {
+    const { send, sendPrompt } = makeConversation({
+      platformId: 'useai',
       authenticated: false,
       canConverse: false,
     })

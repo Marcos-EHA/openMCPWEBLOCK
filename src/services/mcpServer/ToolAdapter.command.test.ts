@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 import { createServer } from 'node:http'
 import type { Tools } from '../../Tool.js'
-import { adaptToolsForMCP } from './ToolAdapter.js'
+import { adaptToolsForMCP, decodeProcessOutput } from './ToolAdapter.js'
 
 const [commandTool] = adaptToolsForMCP([{
   name: 'Bash',
@@ -27,6 +27,21 @@ describe('MCP command execution', () => {
   })
   it('handles an empty command', async () => {
     expect(await commandTool!.execute({ command: '' })).toBe('Error: No command provided')
+  })
+  it('decodes Windows-1252 and CP850 Spanish output without U+FFFD replacement chars', async () => {
+    // 'búsqueda y código' in Windows-1252: ú=0xfa, ó=0xf3
+    const win1252Buf = Buffer.from([0x62, 0xfa, 0x73, 0x71, 0x75, 0x65, 0x64, 0x61, 0x20, 0x79, 0x20, 0x63, 0xf3, 0x64, 0x69, 0x67, 0x6f])
+    expect(decodeProcessOutput(win1252Buf)).toBe('búsqueda y código')
+    // 'búsqueda y código' in CP850 (OEM cmd.exe): ú=0xa3, ó=0xa2
+    const cp850Buf = Buffer.from([0x62, 0xa3, 0x73, 0x71, 0x75, 0x65, 0x64, 0x61, 0x20, 0x79, 0x20, 0x63, 0xa2, 0x64, 0x69, 0x67, 0x6f])
+    expect(decodeProcessOutput(cp850Buf)).toBe('búsqueda y código')
+
+    const result = await commandTool!.execute({
+      command: command("process.stdout.write(Buffer.from([0x62,0xfa,0x73,0x71,0x75,0x65,0x64,0x61,0x0a])); process.stderr.write(Buffer.from([0x63,0xf3,0x64,0x69,0x67,0x6f,0x0a])); process.exit(1)"),
+    })
+    expect(result).toContain('búsqueda')
+    expect(result).toContain('código')
+    expect(result).not.toContain('\uFFFD')
   })
   it('handles a successful command without output', async () => {
     expect(await commandTool!.execute({ command: command('process.exit(0)') })).toBe('(no output)')

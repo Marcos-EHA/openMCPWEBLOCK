@@ -151,7 +151,7 @@ function MCPSetWebMode({ onComplete }: { onComplete: (message: string) => void }
     />
   );
 }
-function MCPSetMode({ mode, onComplete }: { mode: 'api' | 'web' | 'local'; onComplete: (message: string) => void }) {
+function MCPSetMode({ mode, onComplete }: { mode: 'api' | 'web' | 'headless' | 'local'; onComplete: (message: string) => void }) {
   const didRun = useRef(false);
   useEffect(() => {
     if (didRun.current) return;
@@ -166,7 +166,16 @@ function MCPSetMode({ mode, onComplete }: { mode: 'api' | 'web' | 'local'; onCom
       ...config,
       mcpExecutionMode: mode,
     }));
-    onComplete(`MCP execution mode set to '${mode}'`);
+
+    if (mode === 'headless') {
+      onComplete(
+        `MCP execution mode set to 'headless' — prompts use direct HTTP with session cookies.\n` +
+        `No Chrome process needed. Platforms: claude, arena, qwen, deepseek.\n` +
+        `Fallback to Chrome for unsupported platforms.`,
+      );
+    } else {
+      onComplete(`MCP execution mode set to '${mode}'`);
+    }
   }, [mode, onComplete]);
   return null;
 }
@@ -200,8 +209,22 @@ function MCPAgentTask({
       coordinatorAgentId: config.webRelayCoordinatorAgentId,
       orchestratorBrain: config.webRelayOrchestratorBrain ?? 'api',
       apiOrchestratorModel: resolveApiOrchestratorModel(config.webRelayOrchestratorModel),
-      sendPrompt: (prompt, targetPlatformId, agentId, options) =>
-        sendWebPrompt(prompt, targetPlatformId, agentId, options),
+      sendPrompt: async (prompt, targetPlatformId, agentId, options) => {
+        // Try headless first (no Chrome), fallback to Chrome
+        try {
+          const { hasHeadlessAdapter } = await import('../../services/headlessWeb/HeadlessWebClient.js')
+          if (hasHeadlessAdapter(targetPlatformId)) {
+            const { sendHeadlessPrompt, initHeadlessWeb } = await import('../../services/headlessWeb/index.js')
+            initHeadlessWeb()
+            const result = await sendHeadlessPrompt(prompt, targetPlatformId)
+            return result.content
+          }
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err)
+          console.warn(`[MCPAgentTask] Headless fallback for ${targetPlatformId}: ${detail}`)
+        }
+        return sendWebPrompt(prompt, targetPlatformId, agentId, options)
+      },
       onEvent: event => {
         if (event.type === 'task-started') taskTraceId = event.taskId
         setEvents(previous => [...previous, event])
@@ -541,6 +564,23 @@ export function MCPStatus({
         lines.push(`  Last Error: ${orchState.lastError}`);
       }
 
+      // Headless Web Clients status
+      lines.push('');
+      lines.push('Headless Web Clients (HTTP directo, sin Chrome):');
+      try {
+        const { listHeadlessAdapters } = await import('../../services/headlessWeb/HeadlessWebClient.js');
+        const adapters = listHeadlessAdapters();
+        if (adapters.length > 0) {
+          lines.push(`  Adaptadores: ${adapters.join(', ')}`);
+        } else {
+          lines.push('  Adaptadores: ninguno (ejecuta initHeadlessWeb() primero)');
+        }
+        lines.push('  Modo headless: sin Chrome, sin memory leaks, sin DOM');
+        lines.push('  Usa /mcp set-mode headless para activar prioridad headless');
+      } catch {
+        lines.push('  No disponible');
+      }
+
       onComplete(lines.join('\n'))
     }
 
@@ -612,7 +652,7 @@ function MCPHome({ onComplete }: { onComplete: (message: string) => void }) {
 }
 
 export async function call(onDone: LocalJSXCommandOnDone, _context: unknown, args?: string): Promise<React.ReactNode> {
-  if (!args || !args.trim()) return <MCPHome onComplete={onDone} />;
+  if (!args || !args.trim()) return <MCPHome onComplete={message => onDone(message)} />;
   if (args.trim().split(/\s+/)[0] === 'bridge') {
     const parts = args.trim().split(/\s+/);
     if (parts.length === 1) return <MCPBridgeMenu onComplete={onDone} />;
@@ -649,8 +689,8 @@ export async function call(onDone: LocalJSXCommandOnDone, _context: unknown, arg
     if (parts[0] === 'enable' || parts[0] === 'disable') {
       return <MCPToggle action={parts[0]} target={parts.length > 1 ? parts.slice(1).join(' ') : 'all'} onComplete={onDone} />;
     }
-    if (parts[0] === 'set-mode' && parts[1] && ['api', 'web', 'local'].includes(parts[1])) {
-      const mode = parts[1] as 'api' | 'web' | 'local';
+    if (parts[0] === 'set-mode' && parts[1] && ['api', 'web', 'headless', 'local'].includes(parts[1])) {
+      const mode = parts[1] as 'api' | 'web' | 'headless' | 'local';
       if (mode === 'web') {
         return <MCPSetWebMode onComplete={onDone} />;
       } else {

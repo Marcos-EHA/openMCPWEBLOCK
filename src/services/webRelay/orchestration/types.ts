@@ -211,6 +211,10 @@ export interface SentinelActivitySnapshot {
 }
 
 export interface SentinelConversationSnapshot {
+  /** Conversation URL, populated by the passive cross-platform fallback. */
+  url?: string
+  /** Page title, populated by the passive cross-platform fallback. */
+  title?: string
   agentId: string
   available: boolean
   unavailableReason?:

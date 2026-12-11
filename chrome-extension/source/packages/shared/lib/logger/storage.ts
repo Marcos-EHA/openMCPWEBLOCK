@@ -1,7 +1,14 @@
-import type { ILoggerStorage } from './types.js';
-import { LogLevel } from './types.js';
+import { LogLevel, ILoggerStorage } from './types.js';
 
 const STORAGE_KEY = 'mcp_logger_config';
+
+function isChromeStorageAvailable(): boolean {
+  try {
+    return typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id) && Boolean(chrome.storage?.local);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Chrome Storage-based logger persistence
@@ -18,7 +25,7 @@ export class LoggerStorage implements ILoggerStorage {
    */
   async getLevel(): Promise<LogLevel | null> {
     try {
-      if (typeof chrome === 'undefined' || !chrome.storage) {
+      if (!isChromeStorageAvailable()) {
         return null;
       }
 
@@ -31,7 +38,7 @@ export class LoggerStorage implements ILoggerStorage {
 
       return null;
     } catch (error) {
-      console.error('[LoggerStorage] Failed to get level:', error);
+      console.debug('[LoggerStorage] Failed to get level:', error);
       return null;
     }
   }
@@ -41,7 +48,7 @@ export class LoggerStorage implements ILoggerStorage {
    */
   async setLevel(level: LogLevel): Promise<void> {
     try {
-      if (typeof chrome === 'undefined' || !chrome.storage) {
+      if (!isChromeStorageAvailable()) {
         return;
       }
 
@@ -52,7 +59,7 @@ export class LoggerStorage implements ILoggerStorage {
 
       await chrome.storage.local.set({ [this.storageKey]: config });
     } catch (error) {
-      console.error('[LoggerStorage] Failed to set level:', error);
+      console.debug('[LoggerStorage] Failed to set level:', error);
     }
   }
 
@@ -61,7 +68,7 @@ export class LoggerStorage implements ILoggerStorage {
    */
   async getComponentLevels(): Promise<Record<string, LogLevel>> {
     try {
-      if (typeof chrome === 'undefined' || !chrome.storage) {
+      if (!isChromeStorageAvailable()) {
         return {};
       }
 
@@ -74,7 +81,7 @@ export class LoggerStorage implements ILoggerStorage {
 
       return {};
     } catch (error) {
-      console.error('[LoggerStorage] Failed to get component levels:', error);
+      console.debug('[LoggerStorage] Failed to get component levels:', error);
       return {};
     }
   }
@@ -84,7 +91,7 @@ export class LoggerStorage implements ILoggerStorage {
    */
   async setComponentLevel(component: string, level: LogLevel): Promise<void> {
     try {
-      if (typeof chrome === 'undefined' || !chrome.storage) {
+      if (!isChromeStorageAvailable()) {
         return;
       }
 
@@ -99,7 +106,7 @@ export class LoggerStorage implements ILoggerStorage {
 
       await chrome.storage.local.set({ [this.storageKey]: config });
     } catch (error) {
-      console.error('[LoggerStorage] Failed to set component level:', error);
+      console.debug('[LoggerStorage] Failed to set component level:', error);
     }
   }
 
@@ -108,13 +115,13 @@ export class LoggerStorage implements ILoggerStorage {
    */
   async clear(): Promise<void> {
     try {
-      if (typeof chrome === 'undefined' || !chrome.storage) {
+      if (!isChromeStorageAvailable()) {
         return;
       }
 
       await chrome.storage.local.remove(this.storageKey);
     } catch (error) {
-      console.error('[LoggerStorage] Failed to clear storage:', error);
+      console.debug('[LoggerStorage] Failed to clear storage:', error);
     }
   }
 }

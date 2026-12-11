@@ -1,7 +1,85 @@
 export const EXECUTION_DIAGNOSTIC_BUILD_MARKER =
   'openmcpweblock-source-dist-background-visibility-20261008-01';
 
-export const EXECUTION_DIAGNOSTICS_ENABLED = true;
+export const EXECUTION_DIAGNOSTICS_ENABLED = false;
+
+export interface SidebarDiagnosticLogEntry {
+  id: number;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error';
+  category: 'auto-exec' | 'tool' | 'connection' | 'system';
+  event: string;
+  summary: string;
+  details?: Record<string, unknown>;
+}
+
+const MAX_IN_MEMORY_LOGS = 120;
+let nextLogId = 1;
+
+function getGlobalLogStore(): {
+  entries: SidebarDiagnosticLogEntry[];
+  listeners: Set<() => void>;
+} {
+  const root = (typeof window !== 'undefined' ? window : globalThis) as any;
+  if (!root.__mcpSidebarLogStore) {
+    root.__mcpSidebarLogStore = {
+      entries: [] as SidebarDiagnosticLogEntry[],
+      listeners: new Set<() => void>(),
+    };
+  }
+  return root.__mcpSidebarLogStore;
+}
+
+export function pushSidebarLog(
+  entry: Omit<SidebarDiagnosticLogEntry, 'id' | 'timestamp'>,
+): void {
+  try {
+    const store = getGlobalLogStore();
+    store.entries.push({
+      id: nextLogId++,
+      timestamp: new Date().toISOString(),
+      ...entry,
+    });
+    if (store.entries.length > MAX_IN_MEMORY_LOGS) {
+      store.entries.splice(0, store.entries.length - MAX_IN_MEMORY_LOGS);
+    }
+    if (store.listeners.size > 0) {
+      store.listeners.forEach(listener => {
+        try {
+          listener();
+        } catch {
+          // Ignore listener errors
+        }
+      });
+    }
+  } catch {
+    // Never break execution for logging
+  }
+}
+
+export function getSidebarLogs(): SidebarDiagnosticLogEntry[] {
+  return [...getGlobalLogStore().entries];
+}
+
+export function clearSidebarLogs(): void {
+  const store = getGlobalLogStore();
+  store.entries.length = 0;
+  store.listeners.forEach(listener => {
+    try {
+      listener();
+    } catch {
+      // Ignore
+    }
+  });
+}
+
+export function subscribeSidebarLogs(listener: () => void): () => void {
+  const store = getGlobalLogStore();
+  store.listeners.add(listener);
+  return () => {
+    store.listeners.delete(listener);
+  };
+}
 
 const TRACE_STORAGE_PREFIX = 'mcp:execution-diagnostic:v1:';
 const TRACE_SLOT_COUNT = 256;
@@ -9,11 +87,6 @@ const TRACE_MAX_BYTES = 4096;
 const TRACE_RESERVED_BYTES = 2 * 1024 * 1024;
 let nextTraceSlot = Math.floor(Math.random() * TRACE_SLOT_COUNT);
 
-/** Best-effort diagnostic samples, never the authoritative execution journal.
- * Slots are shared across extension contexts: concurrent writers may replace
- * samples, but cannot create an unbounded number of new storage keys.
- * Legacy timestamp keys are left intact for explicit archival and migration.
- */
 export async function persistExecutionDiagnostic(record: Record<string, unknown>): Promise<boolean> {
   const serialized = JSON.stringify(record);
   if (new TextEncoder().encode(serialized).byteLength > TRACE_MAX_BYTES) return false;
@@ -26,132 +99,53 @@ export async function persistExecutionDiagnostic(record: Record<string, unknown>
   await storage.set({ [`${TRACE_STORAGE_PREFIX}slot-${slot}`]: record });
   return true;
 }
-const COLLECTOR_URL = 'http://127.0.0.1:3011/v1/execution-diagnostic';
 
 type DiagnosticValue = string | number | boolean | string[] | null | undefined;
-const ALLOWED_FIELDS = new Set([
-  'callId',
-  'executionId',
-  'executionKey',
-  'handle',
-  'scopeKey',
-  'instanceId',
-  'toolName',
-  'adapterName',
-  'success',
-  'responseType',
-  'responseKeys',
-  'responseCallId',
-  'byAddress',
-  'executionIdPresent',
-  'executionKeyPresent',
-  'commandPresent',
-  'argumentKeys',
-  'resultStatus',
-  'deliveryType',
-  'barrierState',
-  'delayName',
-  'delayMs',
-  'activeStreamIntervals',
-  'nodeId',
-  'removalReason',
-  'intervalId',
-  'dispatcherId',
-  'coalesced',
-  'blockedByUnknownOutcome',
-  'newExecution',
-  'reason',
-  'attempt',
-  'autoExecuteEnabled',
-  'contentSignaturePresent',
-  'alreadyExecuted',
-  'claimStatus',
-  'executionStatus',
-  'pageVisibility',
-  'pageHasFocus',
-  'targetSelectors',
-  'streamingContainerSelectors',
-  'monitoringEnabled',
+
+const IMPORTANT_MEMORY_EVENTS = new Set([
+  'AUTO_EXECUTION_SCHEDULED',
+  'AUTO_EXECUTION_SKIPPED',
+  'AUTO_EXECUTION_TRIGGERED',
+  'AUTO_EXECUTION_CLAIM_RESULT',
+  'EXECUTE_BUTTON_CLICKED',
+  'EXECUTION_RESULT_DELIVERED',
+  'EXECUTION_FAILED',
 ]);
-
-function forwardDiagnostic(record: Record<string, unknown>): void {
-  const payload = Object.fromEntries(
-    Object.entries(record).filter(([key]) =>
-      ['timestamp', 'event', 'extensionId', 'manifestVersion', 'buildMarker'].includes(key) ||
-      ALLOWED_FIELDS.has(key),
-    ),
-  );
-
-  if (typeof document !== 'undefined') {
-    try {
-      chrome.runtime.sendMessage({ type: 'mcp:execution-diagnostic', payload }, response => {
-        if (chrome.runtime.lastError) {
-          console.warn('[ExecutionDiagnostic] Background relay unavailable:', chrome.runtime.lastError.message);
-        } else if (response?.success === false) {
-          console.warn('[ExecutionDiagnostic] Background relay rejected the event');
-        }
-      });
-    } catch (error) {
-      console.warn('[ExecutionDiagnostic] Background relay failed:', error);
-    }
-    return;
-  }
-
-  void fetch(COLLECTOR_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-    body: JSON.stringify(payload),
-    credentials: 'omit',
-    cache: 'no-store',
-    signal: AbortSignal.timeout(1500),
-  }).then(response => {
-    if (!response.ok) {
-      console.warn(`[ExecutionDiagnostic] Collector returned HTTP ${response.status}`);
-    }
-  }).catch(error => {
-    console.warn('[ExecutionDiagnostic] Collector unavailable:', error);
-  });
-}
 
 export function recordExecutionDiagnostic(
   operation: string,
   fields: Record<string, DiagnosticValue> = {},
 ): void {
+  if (IMPORTANT_MEMORY_EVENTS.has(operation)) {
+    const tool = fields.toolName ? String(fields.toolName) : '';
+    const callId = fields.callId ? `#${fields.callId}` : '';
+    const reason = fields.reason ? ` (${fields.reason})` : '';
+    const isWarn = operation === 'AUTO_EXECUTION_SKIPPED' && fields.reason !== 'disabled_by_settings';
+    const isError = operation === 'EXECUTION_FAILED';
+    pushSidebarLog({
+      level: isError ? 'error' : isWarn ? 'warn' : 'info',
+      category: operation.startsWith('AUTO_EXECUTION') ? 'auto-exec' : 'tool',
+      event: operation,
+      summary: `${operation}${tool ? ` · ${tool}` : ''}${callId}${reason}`,
+      details: fields as Record<string, unknown>,
+    });
+  }
+
   if (!EXECUTION_DIAGNOSTICS_ENABLED) return;
   if (typeof chrome === 'undefined') return;
 
   try {
-    if (!chrome.storage?.local) {
-      throw new Error('chrome.storage.local is unavailable');
-    }
-
-    const runtime = chrome.runtime;
-    const pageState = typeof document === 'undefined'
-      ? {}
-      : {
-          pageVisibility: document.visibilityState,
-          pageHasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : null,
-        };
+    if (!chrome.storage?.local) return;
     const record = {
       timestamp: new Date().toISOString(),
       event: operation,
-      ...fields,
-      ...pageState,
-      extensionId: runtime?.id ?? 'unavailable',
-      manifestVersion: runtime?.getManifest?.().version ?? 'unavailable',
+      extensionId: chrome.runtime?.id ?? 'unknown',
+      manifestVersion: chrome.runtime?.getManifest?.()?.version ?? 'unknown',
       buildMarker: EXECUTION_DIAGNOSTIC_BUILD_MARKER,
+      ...fields,
     };
-    const sanitized = Object.fromEntries(
-      Object.entries(record).filter(([key]) =>
-        ['timestamp', 'event', 'extensionId', 'manifestVersion', 'buildMarker'].includes(key) ||
-        ALLOWED_FIELDS.has(key),
-      ),
-    );
-    void persistExecutionDiagnostic(sanitized).catch(error => {
-      console.warn('[ExecutionDiagnostic] Trace write failed:', error);
-    });
-    forwardDiagnostic(sanitized);
-  } catch (error) {
-    console.warn('[ExecutionDiagnostic] Trace write failed:', error);
+    void persistExecutionDiagnostic(record);
+  } catch {
+    // Ignore
   }
 }

@@ -15,11 +15,13 @@ import {
   buildMasterSessionLaunchArgs,
   classifyCookies,
   classifyCookiesForPlatform,
+  checkUseAIComposerReady,
   chromeCommandLineMatchesProfile,
   getListeningPid,
   isAllowedDomain,
   isAllowedDomainForPlatform,
   isMasterSessionReadyForConversation,
+  USEAI_COMPOSER_CHECK_EXPRESSION,
   getMasterProfileDir,
   hasRestorableMasterPage,
   type SessionCookieParam,
@@ -39,7 +41,6 @@ import {
   createAgent,
   startAgent,
   stopAgent,
-  getAgent,
   onLifecycleEvent,
 } from '../orchestration/MultiAgentRunner.js'
 
@@ -234,6 +235,7 @@ describe('B. SessionBroker Cookie Filtering & Classification', () => {
     expect(args).not.toContain('https://www.kimi.ai/')
   })
 
+  test('Arena arena-auth-prod-v1 cookie (con o sin sufijo) cuenta como sesion de arena y no afecta a otras plataformas', () => { const mk = (name: string, domain = '.arena.ai') => ({ name, value: 'redacted-test-value', domain, path: '/', secure: true, httpOnly: true }); expect(classifyCookiesForPlatform([mk('arena-auth-prod-v1')], 'arena').hasValidSession).toBe(true); expect(classifyCookiesForPlatform([mk('arena-auth-prod-v1.0'), mk('arena-auth-prod-v1.1')], 'arena').sessionCookies).toHaveLength(2); expect(classifyCookiesForPlatform([mk('provisional_user_id')], 'arena').hasValidSession).toBe(false); expect(classifyCookiesForPlatform([mk('arena-auth-prod-v1', 'evil.example')], 'arena').hasValidSession).toBe(false); expect(classifyCookiesForPlatform([mk('arena-auth-prod-v1', '.chatgpt.com')], 'chatgpt').hasValidSession).toBe(false) })
   test('Arena Master Session cookies stay restricted and are not treated as verified auth', () => {
     expect(isAllowedDomainForPlatform('.arena.ai', 'arena')).toBe(true)
     expect(isAllowedDomainForPlatform('www.arena.ai', 'arena')).toBe(true)
@@ -280,6 +282,98 @@ describe('B. SessionBroker Cookie Filtering & Classification', () => {
     expect(args).toContain('--new-window')
     expect(args).toContain('about:blank')
     expect(args).not.toContain('https://arena.ai/text/direct?model_a=max')
+  })
+
+  test('allows direct Use AI Master conversation by composer readiness without asserting authentication', () => {
+    const source: MasterSessionSource = {
+      id: 'useai-master',
+      name: 'Use AI',
+      profileDir: 'master-sessions/useai-master',
+      debugPort: 9401,
+      platformId: 'useai',
+    }
+
+    expect(isAllowedDomainForPlatform('use.ai', 'useai')).toBe(false)
+    expect(isMasterSessionReadyForConversation(source, {
+      active: true,
+      debugPort: source.debugPort,
+      hasValidSession: false,
+      canConverse: true,
+    })).toBe(true)
+    expect(isMasterSessionReadyForConversation(source, {
+      active: true,
+      debugPort: source.debugPort,
+      hasValidSession: false,
+      canConverse: false,
+    })).toBe(false)
+    expect(USEAI_COMPOSER_CHECK_EXPRESSION).toContain('guest-shell-textarea')
+    expect(USEAI_COMPOSER_CHECK_EXPRESSION).toContain('location.hostname')
+  })
+
+  test('recognizes only a visible editable composer on a Use AI locale route', () => {
+    const input = {
+      disabled: false,
+      readOnly: false,
+      getBoundingClientRect: () => ({ width: 320, height: 40 }),
+    }
+    const evaluate = (hostname: string, pathname: string, currentInput: typeof input | null, visible = true) =>
+      new Function(
+        'location',
+        'document',
+        'getComputedStyle',
+        `return ${USEAI_COMPOSER_CHECK_EXPRESSION}`,
+      )(
+        { hostname, pathname },
+        { querySelector: () => currentInput },
+        () => ({ display: visible ? 'block' : 'none', visibility: visible ? 'visible' : 'hidden' }),
+      )
+
+    expect(evaluate('use.ai', '/es', input)).toBe(true)
+    expect(evaluate('www.use.ai', '/es/chat/chat-1', input)).toBe(true)
+    expect(evaluate('use.ai.attacker.example', '/es', input)).toBe(false)
+    expect(evaluate('use.ai', '/es', input, false)).toBe(false)
+    expect(evaluate('use.ai', '/es', { ...input, disabled: true })).toBe(false)
+    expect(evaluate('use.ai', '/es', null)).toBe(false)
+  })
+
+  test('checks Use AI composer readiness on the selected CDP page', async () => {
+    let composerReady = true
+    let evaluatedExpression = ''
+    const fakeChrome = Bun.serve({
+      port: 0,
+      fetch(request, server) {
+        const url = new URL(request.url)
+        if (url.pathname === '/json') {
+          return Response.json([{
+            type: 'page',
+            url: 'https://use.ai/es',
+            webSocketDebuggerUrl: `ws://${request.headers.get('host')}/devtools/page/useai`,
+          }])
+        }
+        if (server.upgrade(request)) return undefined
+        return new Response('Not found', { status: 404 })
+      },
+      websocket: {
+        message(socket, message) {
+          const command = JSON.parse(String(message)) as { id: number; method: string; params: { expression: string } }
+          if (command.method !== 'Runtime.evaluate') return
+          evaluatedExpression = command.params.expression
+          socket.send(JSON.stringify({
+            id: command.id,
+            result: { result: { value: composerReady } },
+          }))
+        },
+      },
+    })
+    if (fakeChrome.port === undefined) throw new Error('Fake Chrome server did not acquire a port.')
+    try {
+      expect(await checkUseAIComposerReady(fakeChrome.port)).toBe(true)
+      expect(evaluatedExpression).toContain('guest-shell-textarea')
+      composerReady = false
+      expect(await checkUseAIComposerReady(fakeChrome.port)).toBe(false)
+    } finally {
+      fakeChrome.stop()
+    }
   })
 
   test('distinguishes CSRF vs genuine session-token and rejects CSRF alone', () => {
@@ -384,6 +478,23 @@ describe('Master Session workspace restoration', () => {
     try {
       expect(await hasRestorableMasterPage(debugPort, 'chatgpt')).toBe(true)
       expect(await hasRestorableMasterPage(debugPort, 'claude')).toBe(false)
+    } finally {
+      fakeChrome.stop()
+    }
+  })
+
+  test('restores Use AI localized chat routes and does not match lookalike domains', async () => {
+    const pages = [{ type: 'page', url: 'https://use.ai/es/chat/previous-chat' }]
+    const fakeChrome = Bun.serve({
+      port: 0,
+      fetch: () => Response.json(pages),
+    })
+    const debugPort = fakeChrome.port
+    if (debugPort === undefined) throw new Error('Fake Chrome server did not acquire a port.')
+    try {
+      expect(await hasRestorableMasterPage(debugPort, 'useai')).toBe(true)
+      pages[0]!.url = 'https://notuse.ai/es/chat/other-chat'
+      expect(await hasRestorableMasterPage(debugPort, 'useai')).toBe(false)
     } finally {
       fakeChrome.stop()
     }

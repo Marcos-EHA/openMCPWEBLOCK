@@ -28,6 +28,7 @@ import { MistralAdapter } from './adapters/mistral.adapter';
 import { SidebarPlugin } from './sidebar.plugin';
 import { ChatGPTAdapter } from './adapters/chatgpt.adapter';
 import { ClaudeAdapter } from './adapters/claude.adapter';
+import { UseAIAdapter } from './adapters/useai.adapter';
 import { ArenaAdapter } from './adapters/arena.adapter';
 import { ChatXAdapter } from './adapters/chatx.adapter';
 import { KimiAdapter } from './adapters/kimi.adapter';
@@ -806,6 +807,27 @@ class PluginRegistry {
           priority: 5,
           settings: {
             logLevel: 'info',
+          },
+        },
+      });
+
+      this.registerAdapterFactory({
+        name: 'useai-adapter',
+        version: '1.0.0',
+        type: 'website-adapter',
+        hostnames: ['use.ai'],
+        capabilities: ['text-insertion', 'form-submission', 'dom-manipulation'],
+        create: () => new UseAIAdapter(),
+        config: {
+          id: 'useai-adapter',
+          name: 'Use AI Adapter',
+          description: 'Use AI chat composer integration with MCP controls',
+          version: '1.0.0',
+          enabled: true,
+          priority: 5,
+          settings: {
+            logLevel: 'info',
+            urlCheckInterval: 1000,
           },
         },
       });

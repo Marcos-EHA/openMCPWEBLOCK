@@ -69,6 +69,12 @@ export const WEB_PLATFORMS: WebPlatform[] = [
     description: 'Anthropic\'s Claude web interface'
   },
   {
+    id: 'useai',
+    name: 'Use AI',
+    url: 'https://use.ai/es',
+    description: 'Use AI web chat with third-party models; sign-in and conversation recovery depend on the current page'
+  },
+  {
     id: 'arena',
     name: 'Arena.ai',
     url: 'https://arena.ai/text/direct?model_a=max',

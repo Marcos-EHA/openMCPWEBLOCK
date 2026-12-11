@@ -31,6 +31,8 @@ interface LaunchOpts {
   masterSessionSourceIds?: Array<string | undefined>
   chromeProfileDirectories?: Array<string | undefined>
   allowChromeProfileCopy?: boolean
+  workerRoleOffset?: number
+  rolePrefix?: string
   onProgress?: (msg: string) => void
 }
 
@@ -186,9 +188,15 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
     }
 
     // Launch plan
+    const workerOffset = Number.isInteger(opts.workerRoleOffset) && (opts.workerRoleOffset ?? 0) > 0
+      ? opts.workerRoleOffset!
+      : 0
+    const workerPrefix = opts.rolePrefix && opts.rolePrefix.startsWith('worker')
+      ? opts.rolePrefix
+      : 'worker'
     const plan = Array.from({ length: count }, (_, i) => {
       const isCoordinator = i < requestedCoordinatorCount
-      const workerIndex = i - requestedCoordinatorCount
+      const workerIndex = i - requestedCoordinatorCount + workerOffset
       const profileIndex = i
       return {
         agentId: 'web-' + platformId + '-' + purpose + '-' + randomUUID(),
@@ -199,7 +207,7 @@ export async function launchWebRelayAgents(opts: LaunchOpts): Promise<LaunchResu
           ? 'manual-user-' + (i + 1)
           : isCoordinator
             ? i === 0 ? 'primary' : `orchestrator-${i + 1}`
-            : 'worker-' + (workerIndex + 1),
+            : `${workerPrefix}-${workerIndex + 1}`,
       }
     })
     const states: AgentState[] = []

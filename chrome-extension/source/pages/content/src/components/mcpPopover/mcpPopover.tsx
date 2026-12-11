@@ -16,6 +16,14 @@ import type { UserPreferences } from '../../types/stores';
 
 const logger = createLogger('mcpPopover');
 
+const POPOVER_ICON_URL = (() => {
+  try {
+    return typeof chrome !== 'undefined' && chrome.runtime?.id ? chrome.runtime.getURL('icon-34.png') : '';
+  } catch {
+    return '';
+  }
+})();
+
 export interface MCPToggleState {
   mcpEnabled: boolean;
   autoInsert: boolean;
@@ -1230,7 +1238,7 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
   const buttonContent = adapterButtonConfig?.contentClassName ? (
     <span className={adapterButtonConfig.contentClassName}>
         <img 
-          src={chrome.runtime.getURL('icon-34.png')} 
+          src={POPOVER_ICON_URL} 
           alt="MCP Logo" 
           className={adapterButtonConfig.iconClassName || ''}
         style={{ width: '20px', height: '20px', borderRadius: '50%' }}
@@ -1240,7 +1248,7 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
   ) : (
     <>
       <img 
-        src={chrome.runtime.getURL('icon-34.png')} 
+        src={POPOVER_ICON_URL} 
         alt="MCP Logo" 
         style={{ width: '20px', height: '20px', marginRight: '1px', verticalAlign: 'middle', borderRadius: '50%' }}
       />

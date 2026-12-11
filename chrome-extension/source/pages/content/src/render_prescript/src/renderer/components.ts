@@ -79,7 +79,11 @@ function renderUnknownOutcomePanel(
   };
   resultsPanel.appendChild(ack);
 }
-import { extractJSONParameters, stripLanguageTags, extractCleanContent } from '../parser/jsonFunctionParser';
+import {
+  extractJSONFunctionInfo,
+  extractJSONParameters,
+  extractCleanContent,
+} from '../parser/jsonFunctionParser';
 import {
   createHistoryPanel,
   updateHistoryPanel,
@@ -335,12 +339,12 @@ export const addRawXmlToggle = (blockDiv: HTMLDivElement, rawContent: string): v
   const textSpan = toggleBtn.querySelector('span')!;
   let isVisible = false;
 
-  // Optimized toggle handler with requestAnimationFrame for smooth transitions
+  // Optimized toggle handler with setTimeout for smooth transitions
   toggleBtn.onclick = () => {
     isVisible = !isVisible;
 
-    // Use requestAnimationFrame for smooth visual updates
-    requestAnimationFrame(() => {
+    // Use setTimeout for smooth visual updates
+    setTimeout(() => {
       rawXmlContainer.style.display = isVisible ? 'block' : 'none';
       textSpan.textContent = isVisible ? 'Hide Raw Info' : 'Show Raw Info';
     });
@@ -538,8 +542,8 @@ export const smoothlyUpdateBlockContent = (
   fragment.appendChild(newWrapper);
   block.appendChild(fragment);
 
-  // Use requestAnimationFrame for smoother animations
-  requestAnimationFrame(() => {
+  // Use setTimeout for smoother animations
+  setTimeout(() => {
     // Start height transition
     block.style.height = `${newHeight}px`;
 
@@ -552,7 +556,7 @@ export const smoothlyUpdateBlockContent = (
     // Delayed fade in of new content
     setTimeout(
       () => {
-        requestAnimationFrame(() => {
+        setTimeout(() => {
           Object.assign(newWrapper.style, {
             opacity: '1',
             transform: 'translateY(0)',
@@ -657,7 +661,7 @@ export const smoothlyUpdateBlockContent = (
  * Performance improvements: batch DOM operations, use ElementPool, cache queries
  *
  * @param blockDiv Function block div container
- * @param rawContent Raw XML content containing the function call
+ * @param rawContent Raw XML or JSON content containing the function call
  */
 export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): void => {
   // Check for existing execute button to avoid duplicates
@@ -667,7 +671,8 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
 
   // Detect format and extract function name and parameters
   const isJSON = rawContent.includes('"type"') && rawContent.includes('function_call');
-  const functionName = extractFunctionName(rawContent);
+  const jsonFunctionInfo = isJSON ? extractJSONFunctionInfo(rawContent) : null;
+  const functionName = jsonFunctionInfo ? jsonFunctionInfo.functionName : extractFunctionName(rawContent);
 
   let parameters: Record<string, any>;
   let callId: string;
@@ -680,24 +685,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
       logger.debug('[Execute Button] Extracted JSON parameters:', parameters);
     }
 
-    // Extract call_id from JSON
-    const lines = rawContent.split('\n');
-    let extractedCallId: string | null = null;
-    for (const line of lines) {
-      try {
-        const trimmed = stripLanguageTags(line);
-        if (!trimmed) continue;
-
-        const parsed = JSON.parse(trimmed);
-        if (parsed.type === 'function_call_start' && parsed.call_id) {
-          extractedCallId = parsed.call_id.toString();
-          break;
-        }
-      } catch (e) {
-        // Skip invalid lines
-      }
-    }
-    callId = extractedCallId || `call-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    callId = jsonFunctionInfo?.callId || `call-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
   } else {
     // XML format
     parameters = extractFunctionParameters(rawContent);
@@ -957,12 +945,18 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         loadingIndicator.textContent = `Running…\nExecution: ${executionKey ?? executionId}`;
 
         let finalExecution: any = null;
-        for (let attempt = 0; attempt < 120; attempt++) {
+        const maxPollAttempts = 600; // 300s, aligned with ExecutionRegistry STALE_RUNNING_MS
+        for (let attempt = 0; attempt < maxPollAttempts; attempt++) {
           await new Promise(resolve => setTimeout(resolve, 500));
           // Resolve by IDENTITY, not by address.
           finalExecution = await mcpClient.getExecution(executionId, { callId: String(callId), scopeKey });
           if (!finalExecution) continue;
           if (finalExecution.status === 'success' || finalExecution.status === 'error' || finalExecution.status === 'cancelled') break;
+          if (finalExecution.livenessUnknown) break;
+          if (attempt % 2 === 1) {
+            const elapsedSec = Math.round(((attempt + 1) * 500) / 1000);
+            loadingIndicator.textContent = `Running… (${elapsedSec}s)\nExecution: ${executionKey ?? executionId}`;
+          }
         }
 
         const pollExhausted =
@@ -982,7 +976,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         if (!finalExecution || pollExhausted) {
           const reason = !finalExecution
             ? `El Service Worker no pudo confirmar la ejecucion ${executionId}.`
-            : `La ejecucion ${executionId} seguia activa tras 60 s de sondeo.`;
+            : `La ejecucion ${executionId} seguia activa tras 300 s de sondeo.`;
           await updateExecutionClaim(logicalCallKey, { status: 'unknown', errorMessage: reason, executionId });
           renderUnknownOutcomePanel(resultsPanel, executeButton, reason, mcpClient, executionId);
           return;
@@ -1264,13 +1258,15 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         // records written before executionId was stored; that fallback can
         // resolve to a different execution, so it is last-resort only.
         const persistedId = getExecutionKeyMapping(callId, contentSignature);
-        const existingExecution = persistedId
+        const rawExecution = persistedId
           ? await persistentClient.getExecution(persistedId, { callId: String(callId), scopeKey })
           : await persistentClient.getExecution(`${scopeKey}:${callId}`, {
               byAddress: true,
               callId: String(callId),
               scopeKey,
             });
+
+        const existingExecution = persistedId || (rawExecution && recoverExecutionId(rawExecution, { executionKey: rawExecution.executionKey ?? `${scopeKey}:${callId}`, callId: String(callId), functionName, contentSignature })) ? rawExecution : null;
 
         if (!existingExecution) {
           // If we had a running claim locally, but Service Worker returned null after the recovery window:
@@ -1353,13 +1349,19 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         loadingIndicator.textContent = `Running…\nExecution: ${existingExecution.executionKey}`;
         resultsPanel.appendChild(loadingIndicator);
 
-        for (let attempt = 0; attempt < 120; attempt++) {
+        const maxRecoveryPollAttempts = 600;
+        for (let attempt = 0; attempt < maxRecoveryPollAttempts; attempt++) {
           await new Promise(resolve => setTimeout(resolve, 500));
           const execution = await persistentClient.getExecution(recoveryId, {
             callId: String(callId),
             scopeKey,
           });
           if (!execution) continue;
+          if (execution.livenessUnknown) break;
+          if (attempt > 0 && attempt % 4 === 0) {
+            const elapsedSec = Math.round(((attempt + 1) * 500) / 1000);
+            loadingIndicator.textContent = `Running… (${elapsedSec}s)\nExecution: ${existingExecution.executionKey}`;
+          }
 
           if (execution.status === 'success') {
             recordExecutionDiagnostic('RESULT_COMPLETION_RECOVERED', {
@@ -1402,35 +1404,12 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
 };
 
 /**
- * Extract function name from raw content (supports both XML and JSON formats)
+ * Extract function name from raw XML content
  *
- * @param rawContent Raw XML or JSON content
+ * @param rawContent Raw XML content
  * @returns The function name or null if not found
  */
 const extractFunctionName = (rawContent: string): string | null => {
-  // Check for JSON format first
-  const isJSON = rawContent.includes('"type"') && rawContent.includes('function_call_start');
-
-  if (isJSON) {
-    // Extract from JSON format
-    const lines = rawContent.split('\n');
-    for (const line of lines) {
-      try {
-        const trimmed = stripLanguageTags(line);
-        if (!trimmed) continue;
-
-        const parsed = JSON.parse(trimmed);
-        if (parsed.type === 'function_call_start' && parsed.name) {
-          return parsed.name;
-        }
-      } catch (e) {
-        // Skip invalid JSON lines
-      }
-    }
-    return null;
-  }
-
-  // XML format
   const invokeMatch = rawContent.match(/<invoke name="([^"]+)"(?:\s+call_id="([^"]+)")?>/);
   return invokeMatch && invokeMatch[1] ? invokeMatch[1] : null;
 };
@@ -1661,7 +1640,7 @@ const attachResultAsFile = async (
               if (typeof adapter.insertTextIntoInput === 'function') {
                 try {
                   // Dispatch event for legacy insertion
-                  requestAnimationFrame(() => {
+                  setTimeout(() => {
                     document.dispatchEvent(
                       new CustomEvent('mcp:tool-execution-complete', {
                         detail: {
@@ -1681,7 +1660,7 @@ const attachResultAsFile = async (
           } else if (typeof adapter.insertTextIntoInput === 'function') {
             // Use legacy method directly
             try {
-              requestAnimationFrame(() => {
+              setTimeout(() => {
                 document.dispatchEvent(
                   new CustomEvent('mcp:tool-execution-complete', {
                     detail: {
@@ -1708,8 +1687,8 @@ const attachResultAsFile = async (
             skipAutoInsertCheck,
           };
 
-          // Use requestAnimationFrame for better performance
-          requestAnimationFrame(() => {
+          // Use setTimeout for better performance
+          setTimeout(() => {
             document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: eventDetail }));
           });
 
@@ -1738,7 +1717,7 @@ const attachResultAsFile = async (
             if (typeof adapter.insertTextIntoInput === 'function') {
               try {
                 // Dispatch event for legacy insertion
-                requestAnimationFrame(() => {
+                setTimeout(() => {
                   document.dispatchEvent(
                     new CustomEvent('mcp:tool-execution-complete', {
                       detail: {
@@ -1758,7 +1737,7 @@ const attachResultAsFile = async (
         } else if (typeof adapter.insertTextIntoInput === 'function') {
           // Use legacy method directly
           try {
-            requestAnimationFrame(() => {
+            setTimeout(() => {
               document.dispatchEvent(
                 new CustomEvent('mcp:tool-execution-complete', {
                   detail: {
@@ -1784,7 +1763,7 @@ const attachResultAsFile = async (
           skipAutoInsertCheck,
         };
 
-        requestAnimationFrame(() => {
+        setTimeout(() => {
           document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: eventDetail }));
         });
 
@@ -1811,7 +1790,7 @@ const attachResultAsFile = async (
           if (typeof adapter.insertTextIntoInput === 'function') {
             try {
               // Dispatch event for legacy insertion
-              requestAnimationFrame(() => {
+              setTimeout(() => {
                 document.dispatchEvent(
                   new CustomEvent('mcp:tool-execution-complete', {
                     detail: {
@@ -1831,7 +1810,7 @@ const attachResultAsFile = async (
       } else if (typeof adapter.insertTextIntoInput === 'function') {
         // Use legacy method directly
         try {
-          requestAnimationFrame(() => {
+          setTimeout(() => {
             document.dispatchEvent(
               new CustomEvent('mcp:tool-execution-complete', {
                 detail: {
@@ -1857,7 +1836,7 @@ const attachResultAsFile = async (
         skipAutoInsertCheck,
       };
 
-      requestAnimationFrame(() => {
+      setTimeout(() => {
         document.dispatchEvent(new CustomEvent('mcp:tool-execution-complete', { detail: eventDetail }));
       });
 
@@ -2157,8 +2136,8 @@ export const displayResult = (
                 insertButton.disabled = false;
               }, 2000);
 
-              // Efficient event dispatch with requestAnimationFrame
-              requestAnimationFrame(() => {
+              // Efficient event dispatch with setTimeout
+              setTimeout(() => {
                 document.dispatchEvent(
                   new CustomEvent('mcp:tool-execution-complete', {
                     detail: {
@@ -2189,8 +2168,8 @@ export const displayResult = (
             if (typeof adapter.insertTextIntoInput === 'function') {
               logger.debug('Falling back to legacy insertTextIntoInput method');
 
-              // Efficient event dispatch with requestAnimationFrame
-              requestAnimationFrame(() => {
+              // Efficient event dispatch with setTimeout
+              setTimeout(() => {
                 document.dispatchEvent(
                   new CustomEvent('mcp:tool-execution-complete', {
                     detail: {
@@ -2215,8 +2194,10 @@ export const displayResult = (
               }, 2000);
             } else {
               // Optimized error state
-              logger.error('No valid insert method found on adapter');
-              insertButton.textContent = 'Failed (No Insert Method)';
+              // insertText exists but returned false or threw (e.g. the composer was not found). The
+              // adapter already logged why, so do not blame a missing method here.
+              logger.error('Adapter insertText failed and no legacy insertTextIntoInput fallback exists');
+              insertButton.textContent = 'Insert Failed';
               insertButton.classList.add('insert-error');
 
               setTimeout(() => {
@@ -2229,8 +2210,8 @@ export const displayResult = (
           // Legacy method fallback
           logger.debug('Using legacy insertTextIntoInput method');
 
-          // Efficient event dispatch with requestAnimationFrame
-          requestAnimationFrame(() => {
+          // Efficient event dispatch with setTimeout
+          setTimeout(() => {
             document.dispatchEvent(
               new CustomEvent('mcp:tool-execution-complete', {
                 detail: {
@@ -2350,7 +2331,7 @@ export const displayResult = (
                 if (typeof adapter.insertTextIntoInput === 'function') {
                   try {
                     // Dispatch event for legacy insertion
-                    requestAnimationFrame(() => {
+                    setTimeout(() => {
                       document.dispatchEvent(
                         new CustomEvent('mcp:tool-execution-complete', {
                           detail: {
@@ -2373,7 +2354,7 @@ export const displayResult = (
             } else if (typeof adapter.insertTextIntoInput === 'function') {
               // Use legacy method directly
               try {
-                requestAnimationFrame(() => {
+                setTimeout(() => {
                   document.dispatchEvent(
                     new CustomEvent('mcp:tool-execution-complete', {
                       detail: {

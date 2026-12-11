@@ -115,6 +115,7 @@ export class AutomationService {
   private isInitialized = false;
   private eventListener: ((event: Event) => void) | null = null;
   private readonly resultDeliveryGate = new ExecutionResultDeliveryGate();
+  private preferencesSyncDisposer: (() => void) | null = null;
 
   // Private constructor for singleton pattern
   private constructor() {}
@@ -150,6 +151,9 @@ export class AutomationService {
     // Listen for MCP state changes to update automation availability
     this.setupMCPStateListener();
 
+    // Mirror every preference write into window.__mcpAutomationState (see setupPreferencesSyncListener)
+    this.setupPreferencesSyncListener();
+
     // Expose initial automation state to window for render_prescript access
     await this.exposeAutomationStateToWindow();
 
@@ -173,6 +177,9 @@ export class AutomationService {
       document.removeEventListener('mcp:tool-execution-complete', this.eventListener);
       this.eventListener = null;
     }
+
+    this.preferencesSyncDisposer?.();
+    this.preferencesSyncDisposer = null;
 
     this.isInitialized = false;
     logger.debug('[AutomationService] Automation service cleaned up');
@@ -206,6 +213,40 @@ export class AutomationService {
       logger.debug('[AutomationService] MCP connection status changed:', status);
       // Could add logic here to disable automation when MCP is disconnected
     });
+  }
+
+  /**
+   * Keep window.__mcpAutomationState (read synchronously by render_prescript to decide auto-execute) identical
+   * to the preferences store at all times. Every preference write - the input-bar popover, the sidebar, the
+   * settings panel, store hydration - emits ui:preferences-updated, so this ONE subscription covers every
+   * writer, instead of each toggle handler having to remember to refresh the window copy (the sidebar's
+   * Auto Submit switch, for one, never did, leaving a stale copy until the next tool finished).
+   */
+  private setupPreferencesSyncListener(): void {
+    this.preferencesSyncDisposer?.();
+    this.preferencesSyncDisposer = eventBus.on('ui:preferences-updated', ({ preferences }) => {
+      const state = AutomationService.projectAutomationState(preferences);
+      if (state) {
+        (window as any).__mcpAutomationState = state;
+      }
+    });
+  }
+
+  /**
+   * The single mapping from user preferences to the automation state shape.
+   */
+  private static projectAutomationState(preferences: any): AutomationState | null {
+    if (!preferences) {
+      return null;
+    }
+    return {
+      autoInsert: preferences.autoInsert || false,
+      autoSubmit: preferences.autoSubmit || false,
+      autoExecute: preferences.autoExecute || false,
+      autoInsertDelay: preferences.autoInsertDelay || 0,
+      autoSubmitDelay: preferences.autoSubmitDelay || 0,
+      autoExecuteDelay: preferences.autoExecuteDelay || 0,
+    };
   }
 
   /**
@@ -299,16 +340,9 @@ export class AutomationService {
       }
 
       const preferences = await storeRefs.getUserPreferences();
-      
+
       // Extract automation settings from preferences
-      return {
-        autoInsert: preferences.autoInsert || false,
-        autoSubmit: preferences.autoSubmit || false,
-        autoExecute: preferences.autoExecute || false,
-        autoInsertDelay: preferences.autoInsertDelay || 0,
-        autoSubmitDelay: preferences.autoSubmitDelay || 0,
-        autoExecuteDelay: preferences.autoExecuteDelay || 0,
-      };
+      return AutomationService.projectAutomationState(preferences);
     } catch (error) {
       logger.error('[AutomationService] Error getting automation state:', error);
       return null;
@@ -546,6 +580,7 @@ export class AutomationService {
       await waitForAutomationDelay(800, 'auto_submit_settle');
 
       try {
+        document.dispatchEvent(new CustomEvent('mcp:automation-turn-submitting'));
         const success = await submitForm();
         recordExecutionDiagnostic('AUTO_SUBMIT_RESULT', {
           ...(detail.executionId ? { executionId: detail.executionId } : {}),

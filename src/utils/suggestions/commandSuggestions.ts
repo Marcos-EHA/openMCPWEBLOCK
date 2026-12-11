@@ -290,7 +290,13 @@ const MCP_SUBCOMMANDS: Array<{
   {
     input: 'master-session remove <id>',
     insertInput: 'master-session remove',
-    description: 'Elige una fuente por nombre/ID para quitarla; conserva su perfil de Chrome',
+    description: 'Quitar una fuente Master y borrar su perfil de Chrome del disco',
+    executeOnAccept: false,
+  },
+  {
+    input: 'master-session reset <id>',
+    insertInput: 'master-session reset',
+    description: 'Limpiar credenciales/cookies de una fuente Master sin quitarla del registro',
     executeOnAccept: false,
   },
   {
@@ -321,6 +327,12 @@ const MCP_SUBCOMMANDS: Array<{
     input: 'master-session add --platform arena [nombre]',
     insertInput: 'master-session add --platform arena',
     description: 'Crear un perfil Master Arena.ai; el nombre es opcional',
+    executeOnAccept: false,
+  },
+  {
+    input: 'master-session add --platform useai [nombre]',
+    insertInput: 'master-session add --platform useai',
+    description: 'Crear un perfil Master Use AI; el nombre es opcional',
     executeOnAccept: false,
   },
   {
@@ -378,11 +390,41 @@ function generateMcpSubcommandSuggestions(
     return removableSources.map(source => ({
         id: `mcp-master-session-remove:${source.id}`,
         displayText: `${source.name} (${source.id})`,
-        description: `Quitar fuente ${source.platformId}; conserva su perfil de Chrome`,
+        description: `Quitar fuente ${source.platformId} y borrar su perfil de Chrome`,
         metadata: {
           mcpSubcommand: `master-session remove ${source.id}`,
           executeOnAccept: true,
           inputValue: `/mcp master-session remove ${source.id} `,
+        } satisfies McpSuggestionMetadata,
+      }))
+  }
+
+  const resetMatch = /^master-session\s+reset(?:\s+(.*))?$/i.exec(rawQuery)
+  if (resetMatch && masterSessionSources) {
+    const sourceQuery = (resetMatch[1] ?? '').trim().toLocaleLowerCase()
+    const resetableSources = masterSessionSources
+      .filter(source => source.id !== 'loco-verde')
+      .filter(source =>
+        !sourceQuery ||
+        source.id.toLocaleLowerCase().startsWith(sourceQuery) ||
+        source.name.toLocaleLowerCase().startsWith(sourceQuery),
+      )
+    if (resetableSources.length === 0) {
+      return [{
+        id: 'mcp-master-session-reset:none',
+        displayText: 'No hay fuentes Master para resetear',
+        description: 'La fuente predeterminada loco-verde está protegida',
+      }]
+    }
+
+    return resetableSources.map(source => ({
+        id: `mcp-master-session-reset:${source.id}`,
+        displayText: `${source.name} (${source.id})`,
+        description: `Limpiar perfil Chrome de ${source.platformId}; conserva el registro`,
+        metadata: {
+          mcpSubcommand: `master-session reset ${source.id}`,
+          executeOnAccept: true,
+          inputValue: `/mcp master-session reset ${source.id} `,
         } satisfies McpSuggestionMetadata,
       }))
   }
@@ -700,7 +742,8 @@ export function applyCommandSuggestion(
   if (
     typeof suggestion !== 'string' &&
     (suggestion.id.startsWith('mcp-subcommand:') ||
-      suggestion.id.startsWith('mcp-master-session-remove:'))
+      suggestion.id.startsWith('mcp-master-session-remove:') ||
+      suggestion.id.startsWith('mcp-master-session-reset:'))
   ) {
     const metadata = suggestion.metadata as McpSuggestionMetadata | undefined
     if (!metadata || typeof metadata.mcpSubcommand !== 'string') return

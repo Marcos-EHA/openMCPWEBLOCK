@@ -39,6 +39,8 @@ import {
 import { initializeAllServices, cleanupAllServices } from './services';
 import { startPageConversationCapture, stopPageConversationCapture } from './services/pageConversationCapture';
 import { startProactiveBridgeWatchdog } from './services/bridgeSelfDiagnostics';
+// Side-effect import: registers window.__openmcpNetworkDiagnostics (read by the watchdog's health report) before the first tick.
+import './services/bridgeNetworkDiagnostics';
 import { createLogger } from '@extension/shared/lib/logger';
 
 // Add this as a global recovery mechanism for the sidebar

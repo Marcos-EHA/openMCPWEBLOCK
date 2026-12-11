@@ -1,1549 +1,2347 @@
 /**
- * Subsistema Inteligente de Autodiagnóstico de Red, Conectividad a Internet
- * y Salud del Transporte MCP/CDP para el Content Script de OpenMCP.
+ * Bridge Network Self-Diagnostics, Internet Connectivity & MCP/CDP Transport Health
  *
- * Diagnostica y diferencia con precisión tres capas independientes:
- *  a) Conectividad a Internet y hacia el host de la plataforma web (navigator.onLine,
- *     Network Information API y PerformanceResourceTiming sanitizado sin tokens ni query strings).
- *  b) Canal Content Script <-> Background Service Worker MV3 (latencia real de ida y vuelta,
- *     detección de despertar lento / cold-start, canal zombie y contexto de extensión invalidado).
- *  c) Salud y Estabilidad del Transporte MCP (mcp:connection-state, cálculo de jitter/flapping
- *     en ventanas de 60s, detección de split-brain entre página y Service Worker, inferencia de
- *     causa raíz y autorrecuperación no destructiva).
+ * Diagnoses and differentiates three connectivity layers in the Content Script:
+ *   1. Host Internet & AI Platform connectivity (`navigator.onLine`, Network Information API,
+ *      and `performance.getEntriesByType('resource')` with strict URL token/query redaction,
+ *      progressive latency degradation trend, and streaming stall detection).
+ *   2. Content Script <-> Background Service Worker MV3 channel (real round-trip latency
+ *      `pingMs` via `mcp:heartbeat` / `mcp:get-connection-status`, cold-start wake latency,
+ *      zombie Service Worker detection, and invalidated extension context detection).
+ *   3. MCP Connection Health & Stability (`mcp:connection-state`, `useConnectionStore`,
+ *      `eventBus`, reconnection history, 60-second flapping/jitter windows,
+ *      and split-brain divergence across LocalStorage, Runtime globals, and Background SW).
+ *
+ * Compatible with both synchronous `window.__openmcpNetworkDiagnostics.inspect()` callers
+ * (such as `bridgeSelfDiagnostics.ts`) and asynchronous `await runBridgeNetworkDiagnostics()`
+ * callers.
+ *
+ * Fault Isolation Guarantee:
+ *   All diagnostic and self-healing operations are wrapped in defensive guards and
+ *   never throw unhandled exceptions or disrupt host page execution.
  */
 
-export type NetworkHealthClassification = 'ok' | 'warning' | 'critical';
+import { eventBus } from '../events/event-bus';
+
+export type NetworkHealthStatus = 'ok' | 'warning' | 'critical';
+
+export type NetworkDiagnosticLayer =
+  | 'internet_platform'
+  | 'extension_mv3_bridge'
+  | 'mcp_transport'
+  | 'cross_layer'
+  | 'none';
+
+export type NetworkRootCauseCode =
+  | 'healthy'
+  | 'internet_offline'
+  | 'network_link_degraded'
+  | 'platform_requests_failing'
+  | 'platform_streaming_stalled'
+  | 'platform_latency_degrading'
+  | 'extension_context_invalidated'
+  | 'service_worker_zombie'
+  | 'service_worker_cold_start_slow'
+  | 'mcp_server_disconnected'
+  | 'mcp_connection_flapping'
+  | 'split_brain_desync';
 
 export type SanitizedResourceOutcome =
   | 'ok'
   | 'slow'
   | 'failed'
-  | 'blocked_or_aborted'
-  | 'streaming_stalled';
+  | 'stalled_stream'
+  | 'opaque_or_blocked';
 
-export interface SanitizedResourceTimingSample {
-  /** Origen sanitizado (ej. https://chatgpt.com) sin path, tokens ni query strings */
+export interface SanitizedResourceSample {
+  /** Origin only (protocol + host) — never paths, query strings, or tokens */
   origin: string;
-  /** Indica si el origen corresponde al host de la plataforma activa */
-  isPlatformHost: boolean;
-  /** Tipo de iniciador del recurso (fetch, xmlhttprequest, script, eventsource, etc.) */
+  /** Initiator type (fetch, xmlhttprequest, eventsource, beacon, other, etc.) */
   initiatorType: string;
-  /** Duración redondeada en milisegundos */
+  /** Rounded duration in milliseconds */
   durationMs: number;
-  /** Código de estado HTTP si el navegador lo expone (0 cuando es opaco o abortado) */
-  responseStatus: number | null;
-  /** Bytes transferidos si están disponibles */
-  transferSize: number | null;
-  /** Clasificación sanitaria del resultado del request */
+  /** HTTP status code when exposed by Timing-Allow-Origin, or 0 if opaque/network error */
+  httpStatus: number;
+  /** Classification of this resource timing entry */
   outcome: SanitizedResourceOutcome;
-  /** Marca temporal relativa (ms desde navigationStart) */
-  startTimeMs: number;
+  /** Relative age in milliseconds from when the diagnostic ran */
+  ageMs: number;
 }
 
-export interface NetworkConnectionMetrics {
-  effectiveType: string;
-  rtt: number | null;
+export interface NetworkInformationSnapshot {
+  available: boolean;
+  effectiveType: string | null;
   rttMs: number | null;
-  downlink: number | null;
   downlinkMbps: number | null;
-  saveData: boolean;
-  type: string | null;
+  saveData: boolean | null;
 }
 
-export interface InternetAndHostLayerDiagnostic {
-  layerStatus: NetworkHealthClassification;
+export interface InternetPlatformLayerReport {
+  status: NetworkHealthStatus;
   online: boolean;
-  platformOrigin: string;
-  connection: NetworkConnectionMetrics;
-  resources: {
-    inspectedCount: number;
-    platformRequestCount: number;
+  networkInfo: NetworkInformationSnapshot;
+  resourceAnalysis: {
+    totalInspected: number;
+    /** Number of entries returned by performance.getEntriesByType('resource') before the recent-window filter. */
+    bufferEntryCount: number;
+    /** True when the browser's standard 250-entry resource buffer is full and no recent entry is available. */
+    bufferSaturated: boolean;
+    recentWindowMs: number;
     failedCount: number;
     slowCount: number;
-    blockedOrAbortedCount: number;
-    streamingStalledCount: number;
-    maxDurationMs: number;
-    avgPlatformDurationMs: number;
-    latencyTrend: 'stable' | 'degrading' | 'improving';
-    recentAnomalies: SanitizedResourceTimingSample[];
+    stalledStreamCount: number;
+    opaqueOrBlockedCount: number;
+    p50DurationMs: number | null;
+    p95DurationMs: number | null;
+    latencyTrend: 'stable' | 'degrading' | 'improving' | 'insufficient_data';
+    degradationRatio: number | null;
+    samples: SanitizedResourceSample[];
   };
-  summary: string;
+  issues: string[];
 }
 
-export interface ExtensionChannelLayerDiagnostic {
-  layerStatus: NetworkHealthClassification;
-  contextValid: boolean;
-  contextInvalidated: boolean;
-  extensionId: string | null;
-  reachable: boolean;
+export interface ServiceWorkerBridgeLayerReport {
+  status: NetworkHealthStatus;
+  extensionContextValid: boolean;
+  runtimeAvailable: boolean;
+  extensionIdPresent: boolean;
+  pingAttempted: boolean;
+  pingSucceeded: boolean;
   pingMs: number | null;
-  swWakeupDelayed: boolean;
-  channelZombieSuspected: boolean;
-  backgroundReportedConnected: boolean | null;
-  backgroundReportedStatus: string | null;
+  wakeState:
+    | 'active_fast'
+    | 'cold_start_slow'
+    | 'zombie_unresponsive'
+    | 'context_invalidated'
+    | 'unavailable'
+    | 'pending_measurement';
+  backgroundMcpConnected: boolean | null;
   lastError: string | null;
-  summary: string;
+  issues: string[];
 }
 
-export interface McpConnectionTransitionEntry {
+export interface McpConnectionEventRecord {
   timestamp: number;
-  status: 'connected' | 'disconnected' | 'reconnecting' | 'error' | 'unknown';
+  state: 'connected' | 'disconnected' | 'reconnecting' | 'error' | string;
   reason?: string;
-  source?: string;
 }
 
-export interface McpTransportLayerDiagnostic {
-  layerStatus: NetworkHealthClassification;
-  currentStatus: 'connected' | 'disconnected' | 'reconnecting' | 'error' | 'unknown';
-  isConnected: boolean;
-  reconnectCountLast60s: number;
+export interface McpTransportLayerReport {
+  status: NetworkHealthStatus;
+  currentState: 'connected' | 'disconnected' | 'reconnecting' | 'error' | 'unknown';
+  serverUri: string | null;
+  lastConnectedAt: number | null;
+  lastDisconnectReason: string | null;
+  reconnectionsLast60s: number;
   transitionsLast60s: number;
-  totalRecordedTransitions: number;
-  jitterMs: number;
-  isFlapping: boolean;
+  flappingDetected: boolean;
+  jitterScore: number;
+  meanIntervalBetweenDropsMs: number | null;
   splitBrainDetected: boolean;
-  zombieTransportSuspected: boolean;
-  backgroundTabThrottled: boolean;
-  msSinceLastConnected: number | null;
-  msSinceLastTransition: number | null;
-  recentTransitions: McpConnectionTransitionEntry[];
-  summary: string;
+  splitBrainDetails: string | null;
+  stateSources: {
+    localStorageState: string | null;
+    runtimeGlobalState: string | null;
+    backgroundReportedState: string | null;
+  };
+  issues: string[];
 }
 
-export type BridgeNetworkRootCauseCode =
-  | 'healthy'
-  | 'internet_offline'
-  | 'platform_host_degraded'
-  | 'platform_streaming_blocked'
-  | 'extension_context_invalidated'
-  | 'service_worker_channel_zombie'
-  | 'service_worker_wakeup_delayed'
-  | 'mcp_transport_disconnected'
-  | 'mcp_transport_flapping'
-  | 'mcp_split_brain_state';
-
-export interface BridgeNetworkRootCauseAnalysis {
-  primaryCause: BridgeNetworkRootCauseCode;
+export interface RootCauseInference {
+  layer: NetworkDiagnosticLayer;
+  code: NetworkRootCauseCode;
   confidence: number;
-  affectedLayer: 'internet_and_host' | 'extension_channel' | 'mcp_transport' | 'none';
-  explanation: string;
-  temporalCorrelation: string;
+  summary: string;
+  evidence: string[];
+}
+
+export interface TemporalCorrelationEntry {
+  timestamp: number;
+  relativeMs: number;
+  layer: NetworkDiagnosticLayer;
+  event: string;
 }
 
 export interface BridgeNetworkDiagnosticsReport {
-  capturedAt: number;
-  status: NetworkHealthClassification;
-  healthStatus: NetworkHealthClassification;
-  overallStatus: NetworkHealthClassification;
-  healthScore: number;
+  timestamp: number;
+  status: NetworkHealthStatus;
+  /** Clear human-readable diagnostic summary in Spanish */
   summary: string;
-  recommendations: string[];
-  rootCause: BridgeNetworkRootCauseAnalysis;
+  /**
+   * Root cause string for direct compatibility with `bridgeSelfDiagnostics.ts`
+   * (`typeof netSub.rootCause === 'string'`).
+   */
+  rootCause: string;
+  /** Structured root-cause inference with confidence score and evidence */
+  rootCauseAnalysis: RootCauseInference;
   layers: {
-    internetAndHost: InternetAndHostLayerDiagnostic;
-    extensionChannel: ExtensionChannelLayerDiagnostic;
-    mcpTransport: McpTransportLayerDiagnostic;
+    internetPlatform: InternetPlatformLayerReport;
+    serviceWorkerBridge: ServiceWorkerBridgeLayerReport;
+    mcpTransport: McpTransportLayerReport;
   };
-  /** Alias directos para consumidores que leen las capas en la raíz del reporte */
-  internet: InternetAndHostLayerDiagnostic;
-  serviceWorkerChannel: ExtensionChannelLayerDiagnostic;
-  mcpConnection: McpTransportLayerDiagnostic;
-}
-
-export interface BridgeNetworkDiagnosticsOptions {
-  /** Timeout máximo para el ping a chrome.runtime en ms (por defecto 3000ms) */
-  runtimePingTimeoutMs?: number;
-  /** Umbral de recurso lento en ms (por defecto 3000ms) */
-  slowResourceThresholdMs?: number;
-  /** Umbral de despertar lento del Service Worker en ms (por defecto 650ms) */
-  swWakeupThresholdMs?: number;
-  /** Ventana temporal para cálculo de flapping/reconexiones en ms (por defecto 60000ms) */
-  flappingWindowMs?: number;
-  /** Límite de entradas de recursos recientes a inspeccionar (por defecto 100) */
-  maxResourceEntries?: number;
-}
-
-export interface BridgeNetworkHealOptions {
-  reason?: string;
-  forceReconnect?: boolean;
+  temporalCorrelation: TemporalCorrelationEntry[];
+  recommendations: string[];
+  durationMs: number;
 }
 
 export interface BridgeNetworkHealResult {
-  healedAt: number;
+  timestamp: number;
+  attempted: boolean;
+  recovered: boolean;
   actionsTaken: string[];
-  reportBefore: BridgeNetworkDiagnosticsReport;
-  reportAfter: BridgeNetworkDiagnosticsReport;
+  beforeStatus: NetworkHealthStatus;
+  afterStatus: NetworkHealthStatus;
+  summary: string;
+  report: BridgeNetworkDiagnosticsReport;
 }
 
-export const MCP_CONNECTION_STATE_STORAGE_KEY = 'mcp:connection-state';
-const MAX_PERSISTED_TRANSITIONS = 60;
-const DEFAULT_SLOW_RESOURCE_THRESHOLD_MS = 3000;
-const DEFAULT_RUNTIME_PING_TIMEOUT_MS = 3000;
-const DEFAULT_SW_WAKEUP_THRESHOLD_MS = 650;
+export interface RunBridgeNetworkDiagnosticsOptions {
+  /** Timeout in ms for the `chrome.runtime.sendMessage` ping (default: 1500ms) */
+  pingTimeoutMs?: number;
+  /** Threshold in ms above which a resource request is considered slow (default: 3000ms) */
+  slowResourceThresholdMs?: number;
+  /**Threshold in ms above which a cold Service Worker wake is flagged as warning (default: 450ms) */
+  slowWakeThresholdMs?: number;
+  /** Window in ms for MCP reconnection flapping analysis (default: 60000ms) */
+  flappingWindowMs?: number;
+  /** Reconnection count within `flappingWindowMs` that triggers flapping alert (default: 3) */
+  flappingThreshold?: number;
+  /** Maximum number of sanitized resource samples to include (default: 15) */
+  maxResourceSamples?: number;
+  /** Current timestamp override for deterministic testing */
+  now?: number;
+}
+
+export interface OpenMcpNetworkDiagnosticsNamespace {
+  /**
+   * Synchronous-first inspector for compatibility with `bridgeSelfDiagnostics.ts`
+   * (`typeof netSub.then !== 'function'`), while also working seamlessly with `await`.
+   */
+  inspect: (options?: RunBridgeNetworkDiagnosticsOptions) => BridgeNetworkDiagnosticsReport;
+  /** Explicit async inspector that awaits an asynchronous MV3 Service Worker round-trip */
+  inspectAsync: (options?: RunBridgeNetworkDiagnosticsOptions) => Promise<BridgeNetworkDiagnosticsReport>;
+  heal: (options?: RunBridgeNetworkDiagnosticsOptions & { reason?: string }) => Promise<BridgeNetworkHealResult>;
+  mitigate: (options?: RunBridgeNetworkDiagnosticsOptions & { reason?: string }) => Promise<BridgeNetworkHealResult>;
+  getLastReport: () => BridgeNetworkDiagnosticsReport | null;
+  recordConnectionTransition: (
+    state: 'connected' | 'disconnected' | 'reconnecting' | 'error',
+    reason?: string,
+    timestamp?: number,
+  ) => void;
+  getHistory: () => BridgeNetworkDiagnosticsReport[];
+}
+
+declare global {
+  interface Window {
+    __openmcpNetworkDiagnostics?: OpenMcpNetworkDiagnosticsNamespace;
+    __mcpConnectionStatus?: unknown;
+    __openmcpConnectionState?: unknown;
+  }
+}
+
+const MCP_CONNECTION_STORAGE_KEY = 'mcp:connection-state';
+const MAX_DIAGNOSTIC_HISTORY = 20;
+const MAX_STORED_TRANSITIONS = 50;
+const DEFAULT_PING_TIMEOUT_MS = 1500;
+const DEFAULT_SLOW_RESOURCE_MS = 3000;
+const DEFAULT_SLOW_WAKE_MS = 450;
 const DEFAULT_FLAPPING_WINDOW_MS = 60_000;
-const HEAL_RECONNECT_COOLDOWN_MS = 8_000;
+const DEFAULT_FLAPPING_THRESHOLD = 3;
+const DEFAULT_MAX_RESOURCE_SAMPLES = 15;
 
-let inMemoryTransitions: McpConnectionTransitionEntry[] = [];
-let recentPingSamplesMs: number[] = [];
-let observersAttached = false;
-let lastKnownWindowMcpStatus: string | undefined;
-let lastHealReconnectAt = 0;
+const diagnosticHistory: BridgeNetworkDiagnosticsReport[] = [];
+const inMemoryTransitions: McpConnectionEventRecord[] = [];
+let lastReport: BridgeNetworkDiagnosticsReport | null = null;
+
+interface CachedSwPingState {
+  timestamp: number;
+  pingAttempted: boolean;
+  pingSucceeded: boolean;
+  pingMs: number | null;
+  backgroundMcpConnected: boolean | null;
+  lastError: string | null;
+}
+
+let cachedSwPing: CachedSwPingState | null = null;
+let pingInFlight = false;
+/** When the in-flight ping was sent (ms epoch). Lets a ping whose callback never arrives be declared failed without a timer. */
+let pingInFlightSince = 0;
+/**
+ * Minimum spacing between heartbeats sent by the synchronous inspect(). Each message to an MV3 Service Worker
+ * counts as activity, so probing at the watchdog cadence could keep it awake and distort what is measured.
+ * A dead Service Worker is therefore noticed up to this long after it dies; extension context invalidation
+ * is still seen at once because it does not use messages.
+ */
+const SYNC_PING_MIN_INTERVAL_MS = 10_000;
 
 /**
- * Normaliza cualquier cadena de estado MCP a uno de los valores canónicos.
+ * Resets module-level ping state (cached measurement and in-flight flag).
+ * Intended for test isolation and for explicit recovery flows; it never sends messages.
  */
-function normalizeMcpStatus(
-  raw: unknown,
-): 'connected' | 'disconnected' | 'reconnecting' | 'error' | 'unknown' {
-  if (typeof raw !== 'string') return 'unknown';
-  const lower = raw.trim().toLowerCase();
-  if (lower === 'connected' || lower === 'online' || lower === 'ready') return 'connected';
-  if (lower === 'reconnecting' || lower === 'connecting' || lower === 'retry') return 'reconnecting';
-  if (lower === 'error' || lower === 'failed') return 'error';
-  if (lower === 'disconnected' || lower === 'offline' || lower === 'closed') return 'disconnected';
-  return 'unknown';
+export function resetBridgeNetworkDiagnosticsPingState(): void {
+  cachedSwPing = null;
+  pingInFlight = false;
+  pingInFlightSince = 0;
+  // Also clears the dedup gate used by recordObservedMcpTransition (declared later in this module).
+  lastObservedMcpState = null;
+  lastObservedMcpStateAt = 0;
 }
 
 /**
- * Sanitiza una URL de recurso para conservar únicamente el origen (protocolo + host + puerto).
- * Elimina cualquier pathname, token, identificador de sesión o query string sensible.
+ * Strictly sanitizes any URL to ONLY its origin (`protocol//host`).
+ * Never retains paths, query strings, hashes, credentials, or tokens.
  */
-export function sanitizeResourceOrigin(rawUrl: string, fallbackOrigin?: string): string {
-  try {
-    const base =
-      fallbackOrigin ||
-      (typeof window !== 'undefined' && window.location?.origin
-        ? window.location.origin
-        : 'https://localhost');
-    const parsed = new URL(rawUrl, base);
-    if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
-      return `${parsed.protocol}//local-resource`;
-    }
-    if (parsed.protocol === 'chrome-extension:') {
-      return 'chrome-extension://extension';
-    }
-    return parsed.origin;
-  } catch {
+export function sanitizeUrlToOriginOnly(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
     return 'unknown-origin';
   }
-}
+  const trimmed = rawUrl.trim();
+  if (trimmed.startsWith('data:')) return 'data:';
+  if (trimmed.startsWith('blob:')) return 'blob:';
+  if (trimmed.startsWith('chrome-extension:')) return 'chrome-extension://[redacted]';
 
-/**
- * Determina si un origen corresponde al host de la plataforma actual o sus subdominios.
- */
-function isSameOrSubdomainOfPlatform(resourceOrigin: string, platformOrigin: string): boolean {
-  if (!resourceOrigin || !platformOrigin) return false;
-  if (resourceOrigin === platformOrigin) return true;
   try {
-    const resHost = new URL(resourceOrigin).hostname.toLowerCase();
-    const platHost = new URL(platformOrigin).hostname.toLowerCase();
-    if (resHost === platHost) return true;
-    const platParts = platHost.split('.');
-    if (platParts.length >= 2) {
-      const rootDomain = platParts.slice(-2).join('.');
-      return resHost === rootDomain || resHost.endsWith(`.${rootDomain}`);
+    const base =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'https://localhost';
+    const parsed = new URL(trimmed, base);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'ws:' || parsed.protocol === 'wss:') {
+      return `${parsed.protocol}//${parsed.host}`;
     }
-    return false;
+    return `${parsed.protocol}//[redacted]`;
   } catch {
-    return false;
+    const match = /^(https?|wss?):\/\/([^/?#:]+(?::\d+)?)/i.exec(trimmed);
+    if (match) {
+      return `${match[1].toLowerCase()}://${match[2].toLowerCase()}`;
+    }
+    return 'invalid-origin';
   }
 }
 
-/**
- * Sincroniza de forma oportunista `mcp:connection-state` desde `chrome.storage.local`
- * hacia la memoria local sin bloquear si el storage no está disponible.
- */
-async function hydrateMcpConnectionStateFromChromeStorage(): Promise<void> {
+function safeNow(override?: number): number {
+  if (typeof override === 'number' && Number.isFinite(override)) {
+    return override;
+  }
+  return Date.now();
+}
+
+function safePerfNow(): number {
   try {
-    if (typeof chrome === 'undefined' || !chrome.storage?.local?.get) return;
-    await new Promise<void>(resolve => {
-      const timer = setTimeout(resolve, 350);
-      try {
-        chrome.storage.local.get([MCP_CONNECTION_STATE_STORAGE_KEY], res => {
-          clearTimeout(timer);
-          try {
-            const raw = res?.[MCP_CONNECTION_STATE_STORAGE_KEY];
-            if (raw && typeof window !== 'undefined') {
-              const serialized = typeof raw === 'string' ? raw : JSON.stringify(raw);
-              if (!window.localStorage?.getItem(MCP_CONNECTION_STATE_STORAGE_KEY)) {
-                window.localStorage?.setItem(MCP_CONNECTION_STATE_STORAGE_KEY, serialized);
-              }
-            }
-          } catch {
-            // Ignore
-          }
-          resolve();
-        });
-      } catch {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
+    if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+      return performance.now();
+    }
   } catch {
     // Ignore
   }
+  return Date.now();
+}
+
+function computePercentile(sortedValues: number[], percentile: number): number | null {
+  if (sortedValues.length === 0) return null;
+  const index = Math.min(
+    sortedValues.length - 1,
+    Math.max(0, Math.ceil((percentile / 100) * sortedValues.length) - 1),
+  );
+  return Math.round(sortedValues[index]);
 }
 
 /**
- * Lee y fusiona el historial de estado de conexión MCP (`mcp:connection-state`)
- * desde localStorage, sessionStorage y memoria sin lanzar excepciones.
+ * Memo of the sanitized origin per PerformanceResourceTiming entry. An entry's URL never changes, so the
+ * URL parse (the costliest step of the resource loop) runs once per entry instead of once per inspection.
+ * Keyed by the entry object in a WeakMap: no raw URL is retained and entries the browser drops are collected.
+ * Everything time-dependent (age, outcome, counters) is still recomputed on every call.
  */
-export function getMcpConnectionHistorySnapshot(now = Date.now()): {
-  currentStatus: 'connected' | 'disconnected' | 'reconnecting' | 'error' | 'unknown';
-  transitions: McpConnectionTransitionEntry[];
-} {
-  const mergedByKey = new Map<string, McpConnectionTransitionEntry>();
+const resourceOriginMemo: WeakMap<object, ReturnType<typeof sanitizeUrlToOriginOnly>> = new WeakMap();
 
-  const ingestList = (items: unknown[]) => {
-    for (const item of items) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const ts = Number(rec.timestamp ?? rec.at ?? rec.time ?? 0);
-      const status = normalizeMcpStatus(rec.status ?? rec.state);
-      if (!Number.isFinite(ts) || ts <= 0) continue;
-      const key = `${Math.floor(ts / 50)}:${status}`;
-      if (!mergedByKey.has(key)) {
-        mergedByKey.set(key, {
-          timestamp: ts,
-          status,
-          ...(typeof rec.reason === 'string' ? { reason: rec.reason.slice(0, 120) } : {}),
-          ...(typeof rec.source === 'string' ? { source: rec.source.slice(0, 40) } : {}),
+function resolveResourceOrigin(entry: any): ReturnType<typeof sanitizeUrlToOriginOnly> {
+  try {
+    const memoized = resourceOriginMemo.get(entry);
+    if (memoized !== undefined) return memoized;
+    const origin = sanitizeUrlToOriginOnly(entry.name);
+    resourceOriginMemo.set(entry, origin);
+    return origin;
+  } catch {
+    return sanitizeUrlToOriginOnly(entry?.name);
+  }
+}
+
+/**
+ * Layer 1: Inspects host internet connectivity, Network Information API,
+ * and sanitized `performance.getEntriesByType('resource')` metrics.
+ */
+function inspectInternetAndPlatformLayer(
+  options: Required<
+    Pick<
+      RunBridgeNetworkDiagnosticsOptions,
+      'slowResourceThresholdMs' | 'maxResourceSamples' | 'now'
+    >
+  >,
+): InternetPlatformLayerReport {
+  const issues: string[] = [];
+  let online = true;
+
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean') {
+      online = navigator.onLine;
+    }
+  } catch {
+    online = true;
+  }
+
+  const networkInfo: NetworkInformationSnapshot = {
+    available: false,
+    effectiveType: null,
+    rttMs: null,
+    downlinkMbps: null,
+    saveData: null,
+  };
+
+  try {
+    const navAny = typeof navigator !== 'undefined' ? (navigator as any) : null;
+    const conn = navAny?.connection || navAny?.mozConnection || navAny?.webkitConnection;
+    if (conn && typeof conn === 'object') {
+      networkInfo.available = true;
+      networkInfo.effectiveType =
+        typeof conn.effectiveType === 'string' ? conn.effectiveType : null;
+      networkInfo.rttMs =
+        typeof conn.rtt === 'number' && Number.isFinite(conn.rtt) ? conn.rtt : null;
+      networkInfo.downlinkMbps =
+        typeof conn.downlink === 'number' && Number.isFinite(conn.downlink) ? conn.downlink : null;
+      networkInfo.saveData =
+        typeof conn.saveData === 'boolean' ? conn.saveData : null;
+    }
+  } catch {
+    // Ignore navigator.connection access errors
+  }
+
+  const recentWindowMs = 120_000;
+  const samples: SanitizedResourceSample[] = [];
+  const durations: number[] = [];
+  let totalInspected = 0;
+  let bufferEntryCount = 0;
+  let failedCount = 0;
+  let slowCount = 0;
+  let stalledStreamCount = 0;
+  let opaqueOrBlockedCount = 0;
+
+  try {
+    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      const rawEntries = performance.getEntriesByType('resource') || [];
+      bufferEntryCount = rawEntries.length;
+      const perfNow = safePerfNow();
+      const recentEntries = rawEntries.slice(-100);
+
+      for (const entry of recentEntries as any[]) {
+        if (!entry || typeof entry !== 'object') continue;
+        const startTime = typeof entry.startTime === 'number' ? entry.startTime : 0;
+        const ageMs = Math.max(0, Math.round(perfNow - startTime));
+        if (ageMs > recentWindowMs && recentEntries.length > 20) {
+          continue;
+        }
+
+        totalInspected += 1;
+        const origin = resolveResourceOrigin(entry);
+        const initiatorType =
+          typeof entry.initiatorType === 'string' && entry.initiatorType.trim()
+            ? entry.initiatorType.trim().toLowerCase()
+            : 'other';
+        const durationMs =
+          typeof entry.duration === 'number' && Number.isFinite(entry.duration)
+            ? Math.max(0, Math.round(entry.duration))
+            : 0;
+        const responseStatus =
+          typeof entry.responseStatus === 'number' && Number.isFinite(entry.responseStatus)
+            ? entry.responseStatus
+            : 0;
+        const transferSize =
+          typeof entry.transferSize === 'number' ? entry.transferSize : -1;
+        const encodedBodySize =
+          typeof entry.encodedBodySize === 'number' ? entry.encodedBodySize : -1;
+        const responseEnd =
+          typeof entry.responseEnd === 'number' ? entry.responseEnd : 0;
+
+        const isApiOrStreamInitiator =
+          initiatorType === 'fetch' ||
+          initiatorType === 'xmlhttprequest' ||
+          initiatorType === 'eventsource' ||
+          initiatorType === 'beacon';
+
+        let outcome: SanitizedResourceOutcome = 'ok';
+
+        if (responseStatus >= 500 || responseStatus === 429 || responseStatus === 408) {
+          outcome = 'failed';
+          failedCount += 1;
+        } else if (
+          isApiOrStreamInitiator &&
+          responseStatus === 0 &&
+          durationMs > 0 &&
+          transferSize === 0 &&
+          encodedBodySize === 0 &&
+          Boolean(entry.Status || entry.failed || durationMs < 15)
+        ) {
+          outcome = 'failed';
+          failedCount += 1;
+        } else if (
+          isApiOrStreamInitiator &&
+          ((responseEnd === 0 && ageMs > options.slowResourceThresholdMs * 2) ||
+            (durationMs > options.slowResourceThresholdMs * 2.5 && encodedBodySize === 0))
+        ) {
+          outcome = 'stalled_stream';
+          stalledStreamCount += 1;
+        } else if (durationMs > options.slowResourceThresholdMs) {
+          outcome = 'slow';
+          slowCount += 1;
+        } else if (
+          isApiOrStreamInitiator &&
+          responseStatus === 0 &&
+          transferSize === 0 &&
+          encodedBodySize === 0
+        ) {
+          outcome = 'opaque_or_blocked';
+          opaqueOrBlockedCount += 1;
+        }
+
+        if (durationMs > 0) {
+          durations.push(durationMs);
+        }
+
+        samples.push({
+          origin,
+          initiatorType,
+          durationMs,
+          httpStatus: responseStatus,
+          outcome,
+          ageMs,
         });
       }
     }
-  };
-
-  ingestList(inMemoryTransitions);
-
-  let explicitStatusFromStorage: 'connected' | 'disconnected' | 'reconnecting' | 'error' | 'unknown' = 'unknown';
-
-  const parseRawStorage = (raw: string | null) => {
-    if (!raw) return;
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed)) {
-        ingestList(parsed);
-      } else if (parsed && typeof parsed === 'object') {
-        const obj = parsed as Record<string, unknown>;
-        if (typeof obj.status === 'string' || typeof obj.state === 'string') {
-          explicitStatusFromStorage = normalizeMcpStatus(obj.status ?? obj.state);
-        }
-        if (Array.isArray(obj.transitions)) ingestList(obj.transitions);
-        if (Array.isArray(obj.history)) ingestList(obj.history);
-        if (Array.isArray(obj.reconnects)) {
-          for (const entry of obj.reconnects) {
-            if (typeof entry === 'number') {
-              ingestList([{ timestamp: entry, status: 'reconnecting', reason: 'reconnect' }]);
-            } else if (entry && typeof entry === 'object') {
-              ingestList([entry]);
-            }
-          }
-        }
-      }
-    } catch {
-      // Ignorar JSON corrupto
-    }
-  };
-
-  try {
-    if (typeof window !== 'undefined') {
-      parseRawStorage(window.localStorage?.getItem(MCP_CONNECTION_STATE_STORAGE_KEY) ?? null);
-      parseRawStorage(window.sessionStorage?.getItem(MCP_CONNECTION_STATE_STORAGE_KEY) ?? null);
-      const winHistory = (window as any).__mcpConnectionStateHistory;
-      if (Array.isArray(winHistory)) {
-        ingestList(winHistory);
-      }
-    }
   } catch {
-    // Sin acceso a storage
+    // Ignore performance resource timing errors
   }
 
-  const transitions = Array.from(mergedByKey.values())
-    .filter(t => t.timestamp <= now + 5_000)
-    .sort((a, b) => a.timestamp - b.timestamp)
-    .slice(-MAX_PERSISTED_TRANSITIONS);
+  let latencyTrend: 'stable' | 'degrading' | 'improving' | 'insufficient_data' =
+    'insufficient_data';
+  let degradationRatio: number | null = null;
 
-  inMemoryTransitions = transitions;
+  if (durations.length >= 6) {
+    const mid = Math.floor(durations.length / 2);
+    const firstHalf = durations.slice(0, mid);
+    const secondHalf = durations.slice(mid);
+    const avgFirst =
+      firstHalf.reduce((acc, val) => acc + val, 0) / Math.max(1, firstHalf.length);
+    const avgSecond =
+      secondHalf.reduce((acc, val) => acc + val, 0) / Math.max(1, secondHalf.length);
 
-  const winStatus =
-    typeof window !== 'undefined'
-      ? normalizeMcpStatus((window as any).__mcpConnectionStatus)
-      : 'unknown';
-
-  const latestTransitionStatus =
-    transitions.length > 0 ? transitions[transitions.length - 1]!.status : 'unknown';
-
-  const currentStatus =
-    winStatus !== 'unknown'
-      ? winStatus
-      : explicitStatusFromStorage !== 'unknown'
-        ? explicitStatusFromStorage
-        : latestTransitionStatus;
-
-  return { currentStatus, transitions };
-}
-
-/**
- * Registra una transición de estado de conexión MCP en memoria y en `mcp:connection-state`.
- */
-export function recordMcpConnectionStateTransition(
-  status: 'connected' | 'disconnected' | 'reconnecting' | 'error' | string,
-  reason?: string,
-  timestamp = Date.now(),
-): void {
-  try {
-    const normalized = normalizeMcpStatus(status);
-    if (normalized === 'unknown') return;
-
-    const snapshot = getMcpConnectionHistorySnapshot(timestamp);
-    const last = snapshot.transitions[snapshot.transitions.length - 1];
-    if (
-      last &&
-      last.status === normalized &&
-      normalized !== 'reconnecting' &&
-      Math.abs(timestamp - last.timestamp) < 400
-    ) {
-      return;
-    }
-
-    const entry: McpConnectionTransitionEntry = {
-      timestamp,
-      status: normalized,
-      ...(reason ? { reason: reason.slice(0, 120) } : {}),
-    };
-
-    const updated = [...snapshot.transitions, entry].slice(-MAX_PERSISTED_TRANSITIONS);
-    inMemoryTransitions = updated;
-
-    const payload = {
-      status: normalized,
-      updatedAt: timestamp,
-      transitions: updated,
-    };
-
-    if (typeof window !== 'undefined') {
-      (window as any).__mcpConnectionStatus = normalized;
-      (window as any).__mcpConnectionStateHistory = updated;
-      try {
-        window.localStorage?.setItem(MCP_CONNECTION_STATE_STORAGE_KEY, JSON.stringify(payload));
-      } catch {
-        // Ignorar errores de cuota
-      }
-      try {
-        window.sessionStorage?.setItem(MCP_CONNECTION_STATE_STORAGE_KEY, JSON.stringify(payload));
-      } catch {
-        // Ignorar errores de cuota
+    if (avgFirst > 0) {
+      degradationRatio = Number((avgSecond / avgFirst).toFixed(2));
+      if (degradationRatio >= 1.75 && avgSecond >= 800) {
+        latencyTrend = 'degrading';
+      } else if (degradationRatio <= 0.65) {
+        latencyTrend = 'improving';
+      } else {
+        latencyTrend = 'stable';
       }
     }
-    if (typeof chrome !== 'undefined' && chrome.storage?.local?.set) {
-      try {
-        chrome.storage.local.set({ [MCP_CONNECTION_STATE_STORAGE_KEY]: payload });
-      } catch {
-        // Ignorar
-      }
-    }
-  } catch {
-    // Nunca interrumpir la ejecución del content script
-  }
-}
-
-/**
- * Capa A: Diagnostica la conectividad a Internet y hacia el host de la plataforma web.
- */
-export function inspectInternetAndHostLayer(options?: {
-  slowResourceThresholdMs?: number;
-  maxResourceEntries?: number;
-}): InternetAndHostLayerDiagnostic {
-  const slowThresholdMs = options?.slowResourceThresholdMs ?? DEFAULT_SLOW_RESOURCE_THRESHOLD_MS;
-  const maxEntries = options?.maxResourceEntries ?? 100;
-
-  const online = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
-  const platformOrigin =
-    typeof window !== 'undefined' && window.location?.origin
-      ? window.location.origin
-      : 'https://localhost';
-
-  const rawConn =
-    typeof navigator !== 'undefined'
-      ? ((navigator as any).connection ||
-          (navigator as any).mozConnection ||
-          (navigator as any).webkitConnection ||
-          null)
-      : null;
-
-  const rttVal =
-    rawConn && typeof rawConn.rtt === 'number' && Number.isFinite(rawConn.rtt)
-      ? rawConn.rtt
-      : null;
-  const downlinkVal =
-    rawConn && typeof rawConn.downlink === 'number' && Number.isFinite(rawConn.downlink)
-      ? rawConn.downlink
-      : null;
-
-  const connection: NetworkConnectionMetrics = {
-    effectiveType:
-      rawConn && typeof rawConn.effectiveType === 'string' ? rawConn.effectiveType : 'unknown',
-    rtt: rttVal,
-    rttMs: rttVal,
-    downlink: downlinkVal,
-    downlinkMbps: downlinkVal,
-    saveData: Boolean(rawConn?.saveData),
-    type: rawConn && typeof rawConn.type === 'string' ? rawConn.type : null,
-  };
-
-  let rawEntries: PerformanceEntry[] = [];
-  try {
-    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
-      rawEntries = performance.getEntriesByType('resource') || [];
-    }
-  } catch {
-    rawEntries = [];
   }
 
-  const recentRaw = rawEntries.slice(-maxEntries);
-  const anomalies: SanitizedResourceTimingSample[] = [];
-  const platformDurations: number[] = [];
+  const sortedDurations = [...durations].sort((a, b) => a - b);
+  const p50DurationMs = computePercentile(sortedDurations, 50);
+  const p95DurationMs = computePercentile(sortedDurations, 95);
 
-  let platformRequestCount = 0;
-  let failedCount = 0;
-  let slowCount = 0;
-  let blockedOrAbortedCount = 0;
-  let streamingStalledCount = 0;
-  let maxDurationMs = 0;
+  const prioritizedSamples = [...samples]
+    .sort((a, b) => {
+      const weight = (o: SanitizedResourceOutcome): number => {
+        if (o === 'failed') return 4;
+        if (o === 'stalled_stream') return 3;
+        if (o === 'slow') return 2;
+        if (o === 'opaque_or_blocked') return 1;
+        return 0;
+      };
+      const diff = weight(b.outcome) - weight(a.outcome);
+      if (diff !== 0) return diff;
+      return b.durationMs - a.durationMs;
+    })
+    .slice(0, options.maxResourceSamples);
 
-  for (const raw of recentRaw) {
-    const entry = raw as PerformanceResourceTiming & { responseStatus?: number };
-    const origin = sanitizeResourceOrigin(String(entry.name || ''), platformOrigin);
-    const isPlatformHost = isSameOrSubdomainOfPlatform(origin, platformOrigin);
-    const initiatorType = String(entry.initiatorType || 'other').toLowerCase();
-    const durationMs = Math.max(0, Math.round(Number(entry.duration || 0)));
-    const responseStatus =
-      typeof entry.responseStatus === 'number' && Number.isFinite(entry.responseStatus)
-        ? entry.responseStatus
-        : null;
-    const transferSize =
-      typeof entry.transferSize === 'number' && Number.isFinite(entry.transferSize)
-        ? entry.transferSize
-        : null;
-    const decodedBodySize =
-      typeof entry.decodedBodySize === 'number' && Number.isFinite(entry.decodedBodySize)
-        ? entry.decodedBodySize
-        : null;
-    const startTimeMs = Math.max(0, Math.round(Number(entry.startTime || 0)));
+  let status: NetworkHealthStatus = 'ok';
 
-    if (durationMs > maxDurationMs) {
-      maxDurationMs = durationMs;
-    }
-    if (isPlatformHost) {
-      platformRequestCount++;
-      platformDurations.push(durationMs);
-    }
-
-    const isInteractiveCall =
-      initiatorType === 'fetch' ||
-      initiatorType === 'xmlhttprequest' ||
-      initiatorType === 'eventsource' ||
-      initiatorType === 'beacon';
-
-    let outcome: SanitizedResourceOutcome = 'ok';
-
-    if (responseStatus !== null && responseStatus >= 400) {
-      outcome = 'failed';
-      failedCount++;
-    } else if (
-      isPlatformHost &&
-      isInteractiveCall &&
-      responseStatus === 0 &&
-      (transferSize === 0 || transferSize === null) &&
-      (decodedBodySize === 0 || decodedBodySize === null)
-    ) {
-      outcome = 'blocked_or_aborted';
-      blockedOrAbortedCount++;
-      failedCount++;
-    } else if (
-      isPlatformHost &&
-      (initiatorType === 'fetch' || initiatorType === 'eventsource' || initiatorType === 'xmlhttprequest') &&
-      durationMs > Math.max(slowThresholdMs * 2, 8000) &&
-      transferSize === 0
-    ) {
-      outcome = 'streaming_stalled';
-      streamingStalledCount++;
-      slowCount++;
-    } else if (durationMs > slowThresholdMs) {
-      outcome = 'slow';
-      slowCount++;
-    }
-
-    if (outcome !== 'ok') {
-      anomalies.push({
-        origin,
-        isPlatformHost,
-        initiatorType,
-        durationMs,
-        responseStatus,
-        transferSize,
-        outcome,
-        startTimeMs,
-      });
-    }
-  }
-
-  const avgPlatformDurationMs =
-    platformDurations.length > 0
-      ? Math.round(platformDurations.reduce((a, b) => a + b, 0) / platformDurations.length)
-      : 0;
-
-  let latencyTrend: 'stable' | 'degrading' | 'improving' = 'stable';
-  if (platformDurations.length >= 6) {
-    const mid = Math.floor(platformDurations.length / 2);
-    const firstHalf = platformDurations.slice(0, mid);
-    const secondHalf = platformDurations.slice(mid);
-    const avgFirst = firstHalf.reduce((a, b) => a + b, 0) / firstHalf.length;
-    const avgSecond = secondHalf.reduce((a, b) => a + b, 0) / secondHalf.length;
-    if (avgSecond > avgFirst * 1.6 && avgSecond - avgFirst > 400) {
-      latencyTrend = 'degrading';
-    } else if (avgFirst > avgSecond * 1.6 && avgFirst - avgSecond > 400) {
-      latencyTrend = 'improving';
-    }
-  }
-
-  const radioSeverelyDegraded =
-    connection.effectiveType === 'slow-2g' ||
-    connection.effectiveType === '2g' ||
-    (connection.rttMs !== null && connection.rttMs >= 1000) ||
-    (connection.downlinkMbps !== null && connection.downlinkMbps > 0 && connection.downlinkMbps < 0.4);
-
-  const radioModeratelyDegraded =
-    connection.effectiveType === '3g' ||
-    (connection.rttMs !== null && connection.rttMs >= 450) ||
-    (connection.downlinkMbps !== null && connection.downlinkMbps > 0 && connection.downlinkMbps < 1.5);
-
-  let layerStatus: NetworkHealthClassification = 'ok';
-  if (!online || (failedCount >= 3 && platformRequestCount > 0) || streamingStalledCount >= 2) {
-    layerStatus = 'critical';
-  } else if (
-    failedCount > 0 ||
-    slowCount > 0 ||
-    blockedOrAbortedCount > 0 ||
-    streamingStalledCount > 0 ||
-    radioSeverelyDegraded ||
-    radioModeratelyDegraded ||
-    latencyTrend === 'degrading'
-  ) {
-    layerStatus = 'warning';
-  }
-
-  let summary = '';
   if (!online) {
-    summary = 'Navegador sin conexión a Internet (navigator.onLine = false).';
-  } else if (layerStatus === 'critical') {
-    summary = `Degradación crítica hacia ${platformOrigin}: ${failedCount} request(s) fallidos/bloqueados y ${streamingStalledCount} stream(s) estancados.`;
-  } else if (layerStatus === 'warning') {
-    const parts: string[] = [];
-    if (failedCount > 0) parts.push(`${failedCount} request(s) fallidos`);
-    if (slowCount > 0) parts.push(`${slowCount} request(s) lentos (> ${slowThresholdMs}ms)`);
-    if (radioSeverelyDegraded || radioModeratelyDegraded) {
-      parts.push(`red ${connection.effectiveType} (RTT ${connection.rttMs ?? '?'}ms)`);
+    status = 'critical';
+    issues.push('El navegador reporta estado sin conexión a Internet (navigator.onLine = false).');
+  }
+
+  if (networkInfo.available) {
+    if (networkInfo.effectiveType === 'slow-2g' || networkInfo.effectiveType === '2g') {
+      if (status === 'ok') status = 'warning';
+      issues.push(
+        `Calidad de enlace de red muy limitada (effectiveType=${networkInfo.effectiveType}).`,
+      );
     }
-    if (latencyTrend === 'degrading') parts.push('tendencia de latencia en degradación');
-    summary = `Conectividad con advertencias hacia ${platformOrigin}: ${parts.join(', ')}.`;
-  } else {
-    summary = `Conectividad a Internet y host (${platformOrigin}) saludable (${connection.effectiveType !== 'unknown' ? connection.effectiveType : 'online'}${connection.rttMs !== null ? `, RTT ${connection.rttMs}ms` : ''}).`;
+    if (typeof networkInfo.rttMs === 'number' && networkInfo.rttMs >= 600) {
+      if (status === 'ok') status = 'warning';
+      issues.push(`Latencia RTT de red elevada (${networkInfo.rttMs} ms).`);
+    }
+    if (typeof networkInfo.downlinkMbps === 'number' && networkInfo.downlinkMbps > 0 && networkInfo.downlinkMbps < 0.4) {
+      if (status === 'ok') status = 'warning';
+      issues.push(`Ancho de banda de bajada crítico (${networkInfo.downlinkMbps} Mbps).`);
+    }
+  }
+
+  if (failedCount >= 3) {
+    status = 'critical';
+    issues.push(
+      `Se detectaron ${failedCount} peticiones de red fallidas en la plataforma anfitriona.`,
+    );
+  } else if (failedCount > 0) {
+    if (status === 'ok') status = 'warning';
+    issues.push(
+      `Se detectó ${failedCount} petición(es) fallida(s) reciente(s) en la plataforma web.`,
+    );
+  }
+
+  if (stalledStreamCount >= 2) {
+    status = 'critical';
+    issues.push(
+      `Se detectaron ${stalledStreamCount} flujos de streaming/SSE estancados o interrumpidos en la plataforma.`,
+    );
+  } else if (stalledStreamCount === 1) {
+    if (status === 'ok') status = 'warning';
+    issues.push('Se detectó 1 flujo de streaming estancado en la plataforma web.');
+  }
+
+  if (slowCount >= 3) {
+    if (status === 'ok') status = 'warning';
+    issues.push(
+      `Se detectaron ${slowCount} peticiones lentas (> ${options.slowResourceThresholdMs} ms) en la plataforma.`,
+    );
+  }
+
+  if (latencyTrend === 'degrading') {
+    if (status === 'ok') status = 'warning';
+    issues.push(
+      `Degradación progresiva de latencia en la plataforma (factor ${degradationRatio}x entre ventanas recientes).`,
+    );
+  }
+
+  // The standard resource timing buffer holds 250 entries and then stops recording. A full buffer with no
+  // recent entry means this layer is blind, not healthy. Informational only: an idle page looks the same,
+  // so it must not raise the status and push anyone to "heal" something that is not broken.
+  const bufferSaturated = bufferEntryCount >= 250 && totalInspected === 0;
+  if (bufferSaturated) {
+    issues.push(
+      `Visibilidad limitada de la plataforma: el buffer de resource timing está lleno (${bufferEntryCount} entradas) y no hay entradas recientes; la ausencia de fallos aquí no confirma que la red esté sana.`,
+    );
   }
 
   return {
-    layerStatus,
+    status,
     online,
-    platformOrigin,
-    connection,
-    resources: {
-      inspectedCount: recentRaw.length,
-      platformRequestCount,
+    networkInfo,
+    resourceAnalysis: {
+      totalInspected,
+      bufferEntryCount,
+      bufferSaturated,
+      recentWindowMs,
       failedCount,
       slowCount,
-      blockedOrAbortedCount,
-      streamingStalledCount,
-      maxDurationMs,
-      avgPlatformDurationMs,
+      stalledStreamCount,
+      opaqueOrBlockedCount,
+      p50DurationMs,
+      p95DurationMs,
       latencyTrend,
-      recentAnomalies: anomalies.slice(-15),
+      degradationRatio,
+      samples: prioritizedSamples,
     },
-    summary,
+    issues,
   };
 }
 
 /**
- * Capa B: Mide la salud y latencia real de ida y vuelta (pingMs) del canal
- * Content Script <-> Background Service Worker MV3.
+ * Checks whether the Chrome Extension MV3 context is currently valid.
  */
-export async function probeExtensionChannelLayer(options?: {
-  runtimePingTimeoutMs?: number;
-  swWakeupThresholdMs?: number;
-}): Promise<ExtensionChannelLayerDiagnostic> {
-  const timeoutMs = options?.runtimePingTimeoutMs ?? DEFAULT_RUNTIME_PING_TIMEOUT_MS;
-  const swWakeupThresholdMs = options?.swWakeupThresholdMs ?? DEFAULT_SW_WAKEUP_THRESHOLD_MS;
-
-  let extensionId: string | null = null;
-  let contextInvalidated = false;
-
+function checkExtensionContextValidity(): {
+  runtimeAvailable: boolean;
+  extensionIdPresent: boolean;
+  extensionContextValid: boolean;
+  error: string | null;
+} {
   try {
-    if (typeof chrome === 'undefined' || !chrome.runtime) {
-      contextInvalidated = true;
-    } else {
-      extensionId = chrome.runtime.id || null;
-      if (!extensionId || typeof chrome.runtime.sendMessage !== 'function') {
-        contextInvalidated = true;
-      }
+    const chromeObj = typeof chrome !== 'undefined' ? chrome : (globalThis as any).chrome;
+    const runtime = chromeObj?.runtime;
+    const runtimeAvailable = Boolean(runtime && typeof runtime.sendMessage === 'function');
+    if (!runtimeAvailable) {
+      return {
+        runtimeAvailable: false,
+        extensionIdPresent: false,
+        extensionContextValid: false,
+        error: 'chrome.runtime.sendMessage no está disponible en este contexto.',
+      };
     }
+    const extensionId = runtime.id;
+    const extensionIdPresent = typeof extensionId === 'string' && extensionId.length > 0;
+    if (!extensionIdPresent) {
+      return {
+        runtimeAvailable: true,
+        extensionIdPresent: false,
+        extensionContextValid: false,
+        error: 'Contexto de la extensión invalidado (chrome.runtime.id ausente tras recarga o actualización).',
+      };
+    }
+    return {
+      runtimeAvailable: true,
+      extensionIdPresent: true,
+      extensionContextValid: true,
+      error: null,
+    };
   } catch (err) {
-    contextInvalidated = true;
-    const msg = err instanceof Error ? err.message : String(err);
     return {
-      layerStatus: 'critical',
-      contextValid: false,
-      contextInvalidated: true,
-      extensionId: null,
-      reachable: false,
+      runtimeAvailable: false,
+      extensionIdPresent: false,
+      extensionContextValid: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Extracts MCP connection status from a Background Service Worker response.
+ * Handles both `{ data: { isConnected } }` (from `mcp:heartbeat` / `mcp:get-connection-status`)
+ * and direct `{ isConnected }` or `{ status }` envelopes.
+ */
+function extractBackgroundMcpConnected(resp: any): boolean | null {
+  if (!resp || typeof resp !== 'object') return null;
+  const payload = resp.data && typeof resp.data === 'object' ? resp.data : resp.payload && typeof resp.payload === 'object' ? resp.payload : resp;
+  if (typeof payload.isConnected === 'boolean') return payload.isConnected;
+  if (typeof payload.mcpConnected === 'boolean') return payload.mcpConnected;
+  if (typeof payload.connected === 'boolean') return payload.connected;
+  if (payload.status === 'connected') return true;
+  if (payload.status === 'disconnected') return false;
+  return null;
+}
+
+/**
+ * Builds the Layer 2 report from a ping measurement and context validity state.
+ */
+function buildServiceWorkerLayerReport(
+  validity: ReturnType<typeof checkExtensionContextValidity>,
+  pingResult: {
+    pingAttempted: boolean;
+    pingSucceeded: boolean;
+    pingMs: number | null;
+    backgroundMcpConnected: boolean | null;
+    lastError: string | null;
+    /** True when a real ping is in flight and no fresh measurement exists yet (never a fabricated success). */
+    pending?: boolean;
+  },
+  slowWakeThresholdMs: number,
+): ServiceWorkerBridgeLayerReport {
+  const issues: string[] = [];
+
+  if (!validity.runtimeAvailable) {
+    issues.push(validity.error || 'chrome.runtime.sendMessage no está disponible.');
+    return {
+      status: 'critical',
+      extensionContextValid: false,
+      runtimeAvailable: false,
+      extensionIdPresent: false,
+      pingAttempted: false,
+      pingSucceeded: false,
       pingMs: null,
-      swWakeupDelayed: false,
-      channelZombieSuspected: false,
-      backgroundReportedConnected: null,
-      backgroundReportedStatus: null,
-      lastError: msg || 'Extension context invalidated',
-      summary: 'Contexto de la extensión invalidado (requiere recargar la pestaña para reconectar el content script).',
+      wakeState: 'unavailable',
+      backgroundMcpConnected: null,
+      lastError: validity.error,
+      issues,
     };
   }
 
-  if (contextInvalidated) {
+  if (!validity.extensionContextValid) {
+    issues.push(
+      validity.error ||
+        'Contexto de la extensión invalidado (chrome.runtime.id ausente). Recargue la pestaña.',
+    );
     return {
-      layerStatus: 'critical',
-      contextValid: false,
-      contextInvalidated: true,
-      extensionId: null,
-      reachable: false,
+      status: 'critical',
+      extensionContextValid: false,
+      runtimeAvailable: true,
+      extensionIdPresent: false,
+      pingAttempted: false,
+      pingSucceeded: false,
       pingMs: null,
-      swWakeupDelayed: false,
-      channelZombieSuspected: false,
-      backgroundReportedConnected: null,
-      backgroundReportedStatus: null,
-      lastError: 'Extension context invalidated or chrome.runtime unavailable',
-      summary: 'Contexto de la extensión invalidado o API chrome.runtime no disponible en esta pestaña.',
+      wakeState: 'context_invalidated',
+      backgroundMcpConnected: null,
+      lastError: validity.error,
+      issues,
     };
   }
 
-  const startPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const { pingAttempted, pingSucceeded, pingMs, backgroundMcpConnected, lastError, pending } = pingResult;
+
+  if (pending === true && !pingSucceeded && !lastError) {
+    issues.push(
+      'Medición del Service Worker MV3 aún pendiente: hay un ping real en curso y no existe una medición reciente. No se asume ni éxito ni fallo.',
+    );
+    return {
+      status: 'ok',
+      extensionContextValid: true,
+      runtimeAvailable: true,
+      extensionIdPresent: true,
+      pingAttempted: true,
+      pingSucceeded: false,
+      pingMs: null,
+      wakeState: 'pending_measurement',
+      backgroundMcpConnected: null,
+      lastError: null,
+      issues,
+    };
+  }
+
+  if ( (lastError && /context invalidated|extension context/i.test(lastError))) {
+    issues.push(
+      'El contexto de la extensión MV3 fue invalidado al intentar comunicar con el Service Worker.',
+    );
+    return {
+      status: 'critical',
+      extensionContextValid: false,
+      runtimeAvailable: true,
+      extensionIdPresent: true,
+      pingAttempted,
+      pingSucceeded: false,
+      pingMs,
+      wakeState: 'context_invalidated',
+      backgroundMcpConnected: null,
+      lastError,
+      issues,
+    };
+  }
+
+  if (!pingSucceeded) {
+    issues.push(
+      `El Service Worker MV3 no respondió al ping de diagnóstico (${lastError || 'estado zombie o suspendido'}).`,
+    );
+    return {
+      status: 'critical',
+      extensionContextValid: true,
+      runtimeAvailable: true,
+      extensionIdPresent: true,
+      pingAttempted,
+      pingSucceeded: false,
+      pingMs,
+      wakeState: 'zombie_unresponsive',
+      backgroundMcpConnected: null,
+      lastError,
+      issues,
+    };
+  }
+
+  let status: NetworkHealthStatus = 'ok';
+  let wakeState: ServiceWorkerBridgeLayerReport['wakeState'] = 'active_fast';
+
+  if (typeof pingMs === 'number' && pingMs > slowWakeThresholdMs) {
+    status = 'warning';
+    wakeState = 'cold_start_slow';
+    issues.push(
+      `El Service Worker MV3 despertó con alta latencia (${pingMs} ms > ${slowWakeThresholdMs} ms, posible cold-start tras suspensión).`,
+    );
+  }
+
+  return {
+    status,
+    extensionContextValid: true,
+    runtimeAvailable: true,
+    extensionIdPresent: true,
+    pingAttempted,
+    pingSucceeded: true,
+    pingMs,
+    wakeState,
+    backgroundMcpConnected,
+    lastError: null,
+    issues,
+  };
+}
+
+/**
+ * Layer 2 (Async): Measures real round-trip latency (`pingMs`) between Content Script
+ * and Background Service Worker MV3 using the real `mcp:heartbeat` message handled
+ * by `background/index.ts`.
+ */
+async function inspectServiceWorkerBridgeLayerAsync(
+  options: Required<Pick<RunBridgeNetworkDiagnosticsOptions, 'pingTimeoutMs' | 'slowWakeThresholdMs'>>,
+): Promise<ServiceWorkerBridgeLayerReport> {
+  const validity = checkExtensionContextValidity();
+  if (!validity.runtimeAvailable || !validity.extensionContextValid) {
+    return buildServiceWorkerLayerReport(
+      validity,
+      {
+        pingAttempted: false,
+        pingSucceeded: false,
+        pingMs: null,
+        backgroundMcpConnected: null,
+        lastError: validity.error,
+      },
+      options.slowWakeThresholdMs,
+    );
+  }
+
+  const chromeObj = typeof chrome !== 'undefined' ? chrome : (globalThis as any).chrome;
+  const runtime = chromeObj.runtime;
+  const startPerf = safePerfNow();
+  let pingMs: number | null = null;
+  let pingSucceeded = false;
+  let lastError: string | null = null;
+  let backgroundMcpConnected: boolean | null = null;
 
   try {
-    const pingOutcome = await new Promise<{
-      ok: boolean;
-      timedOut: boolean;
-      response: any;
-      error: string | null;
-    }>(resolve => {
+    const response = await new Promise<any>((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        resolve({
-          ok: false,
-          timedOut: true,
-          response: null,
-          error: `Timeout esperando respuesta del Service Worker MV3 tras ${timeoutMs}ms`,
-        });
-      }, timeoutMs);
+        reject(new Error(`Timeout tras ${options.pingTimeoutMs} ms esperando al Service Worker MV3`));
+      }, options.pingTimeoutMs);
 
-      const finish = (result: { ok: boolean; timedOut: boolean; response: any; error: string | null }) => {
+      const finishResolve = (val: any) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve(result);
+        resolve(val);
+      };
+
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
       };
 
       try {
-        const msgPayload = {
-          type: 'mcp:get-connection-status',
-          payload: {},
-          origin: 'content',
-          timestamp: Date.now(),
-          id: `netdiag-${Date.now()}`,
-        };
+        const maybePromise = runtime.sendMessage(
+          {
+            type: 'mcp:heartbeat',
+            origin: 'content',
+            timestamp: Date.now(),
+            payload: {
+              timestamp: Date.now(),
+              diagnostic: true,
+            },
+          },
+          (callbackResponse: any) => {
+            const runtimeLastError = runtime?.lastError;
+            if (runtimeLastError) {
+              const msg =
+                typeof runtimeLastError.message === 'string'
+                  ? runtimeLastError.message
+                  : String(runtimeLastError);
+              if (/receiving end does not exist|message port closed/i.test(msg)) {
+                finishReject(new Error(msg));
+                return;
+              }
+              if (/context invalidated/i.test(msg)) {
+                finishReject(new Error(msg));
+                return;
+              }
+              finishResolve({ ackWithRuntimeWarning: msg });
+              return;
+            }
+            finishResolve(callbackResponse ?? { ok: true });
+          },
+        );
 
-        const maybePromise = chrome.runtime.sendMessage(msgPayload, (callbackResponse: any) => {
-          const lastErr = chrome.runtime?.lastError;
-          if (lastErr) {
-            finish({
-              ok: false,
-              timedOut: false,
-              response: null,
-              error: lastErr.message || String(lastErr),
-            });
-            return;
-          }
-          finish({
-            ok: true,
-            timedOut: false,
-            response: callbackResponse ?? null,
-            error: null,
-          });
-        });
-
-        if (maybePromise && typeof (maybePromise as Promise<any>).then === 'function') {
-          (maybePromise as Promise<any>)
-            .then(res => {
-              finish({
-                ok: true,
-                timedOut: false,
-                response: res ?? null,
-                error: null,
-              });
-            })
-            .catch(err => {
-              finish({
-                ok: false,
-                timedOut: false,
-                response: null,
-                error: err instanceof Error ? err.message : String(err),
-              });
-            });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(finishResolve).catch(finishReject);
         }
-      } catch (err) {
-        finish({
-          ok: false,
-          timedOut: false,
-          response: null,
-          error: err instanceof Error ? err.message : String(err),
-        });
+      } catch (syncErr) {
+        finishReject(syncErr);
       }
     });
 
-    const endPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const elapsedMs = Math.max(0, Math.round(endPerf - startPerf));
-
-    if (!pingOutcome.ok) {
-      const errText = pingOutcome.error || 'Unknown runtime channel error';
-      const invalidatedByError = /context invalidated|extension context/i.test(errText);
-      const channelZombieSuspected =
-        pingOutcome.timedOut || /message port closed|receiving end does not exist/i.test(errText);
-
-      return {
-        layerStatus: 'critical',
-        contextValid: !invalidatedByError,
-        contextInvalidated: invalidatedByError,
-        extensionId,
-        reachable: false,
-        pingMs: pingOutcome.timedOut ? elapsedMs : null,
-        swWakeupDelayed: pingOutcome.timedOut,
-        channelZombieSuspected,
-        backgroundReportedConnected: null,
-        backgroundReportedStatus: null,
-        lastError: errText,
-        summary: invalidatedByError
-          ? 'El contexto de la extensión fue invalidado al intentar comunicarse con chrome.runtime.'
-          : pingOutcome.timedOut
-            ? `El Background Service Worker MV3 no respondió en ${timeoutMs}ms (suspendido o bloqueado).`
-            : `Fallo en el canal chrome.runtime: ${errText}`,
-      };
-    }
-
-    recentPingSamplesMs.push(elapsedMs);
-    if (recentPingSamplesMs.length > 20) {
-      recentPingSamplesMs = recentPingSamplesMs.slice(-20);
-    }
-
-    const swWakeupDelayed = elapsedMs >= swWakeupThresholdMs;
-    const rawResp =
-      pingOutcome.response?.payload ?? pingOutcome.response?.data ?? pingOutcome.response ?? {};
-    const backgroundReportedConnected =
-      typeof rawResp?.isConnected === 'boolean'
-        ? rawResp.isConnected
-        : typeof rawResp?.status === 'string'
-          ? rawResp.status === 'connected'
-          : null;
-    const backgroundReportedStatus =
-      typeof rawResp?.status === 'string'
-        ? rawResp.status
-        : backgroundReportedConnected !== null
-          ? backgroundReportedConnected
-            ? 'connected'
-            : 'disconnected'
-          : null;
-
-    const layerStatus: NetworkHealthClassification = swWakeupDelayed ? 'warning' : 'ok';
-    const summary = swWakeupDelayed
-      ? `Service Worker MV3 respondió con latencia alta (${elapsedMs}ms >= ${swWakeupThresholdMs}ms; despertar en frío detectado).`
-      : `Canal Content Script <-> Service Worker MV3 activo (ping ${elapsedMs}ms).`;
-
-    return {
-      layerStatus,
-      contextValid: true,
-      contextInvalidated: false,
-      extensionId,
-      reachable: true,
-      pingMs: elapsedMs,
-      swWakeupDelayed,
-      channelZombieSuspected: false,
-      backgroundReportedConnected,
-      backgroundReportedStatus,
-      lastError: null,
-      summary,
-    };
+    pingMs = Math.max(0, Math.round(safePerfNow() - startPerf));
+    pingSucceeded = true;
+    backgroundMcpConnected = extractBackgroundMcpConnected(response);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      layerStatus: 'critical',
-      contextValid: false,
-      contextInvalidated: /invalidated/i.test(msg),
-      extensionId,
-      reachable: false,
-      pingMs: null,
-      swWakeupDelayed: false,
-      channelZombieSuspected: true,
-      backgroundReportedConnected: null,
-      backgroundReportedStatus: null,
-      lastError: msg,
-      summary: `Excepción en el canal hacia el Service Worker MV3: ${msg}`,
+    pingMs = Math.max(0, Math.round(safePerfNow() - startPerf));
+    pingSucceeded = false;
+    lastError = err instanceof Error ? err.message : String(err);
+  }
+
+  cachedSwPing = {
+    timestamp: Date.now(),
+    pingAttempted: true,
+    pingSucceeded,
+    pingMs,
+    backgroundMcpConnected,
+    lastError,
+  };
+
+  return buildServiceWorkerLayerReport(
+    validity,
+    {
+      pingAttempted: true,
+      pingSucceeded,
+      pingMs,
+      backgroundMcpConnected,
+      lastError,
+    },
+    options.slowWakeThresholdMs,
+  );
+}
+
+/**
+ * Layer 2 (Synchronous-capable): Attempts an immediate `chrome.runtime.sendMessage`
+ * probe. If the runtime callback resolves synchronously (as in unit tests or in-process mocks),
+ * uses that exact measurement immediately. If it is pending asynchronously (as in real Chrome IPC),
+ * uses the freshest cached ping state (if < 30s old) while updating the cache in the background.
+ */
+function inspectServiceWorkerBridgeLayerSync(
+  options: Required<Pick<RunBridgeNetworkDiagnosticsOptions, 'pingTimeoutMs' | 'slowWakeThresholdMs'>>,
+): ServiceWorkerBridgeLayerReport {
+  const validity = checkExtensionContextValidity();
+  if (!validity.runtimeAvailable || !validity.extensionContextValid) {
+    return buildServiceWorkerLayerReport(
+      validity,
+      {
+        pingAttempted: false,
+        pingSucceeded: false,
+        pingMs: null,
+        backgroundMcpConnected: null,
+        lastError: validity.error,
+      },
+      options.slowWakeThresholdMs,
+    );
+  }
+
+  // A ping whose callback never arrived: declare it failed without any timer, so a hung Service Worker
+  // shows up as a zombie instead of staying "pending" forever.
+  const gateNow = Date.now();
+  if (pingInFlight && pingInFlightSince > 0 && gateNow - pingInFlightSince > options.pingTimeoutMs) {
+    pingInFlight = false;
+    cachedSwPing = {
+      timestamp: gateNow,
+      pingAttempted: true,
+      pingSucceeded: false,
+      pingMs: options.pingTimeoutMs,
+      backgroundMcpConnected: null,
+      lastError: `Timeout tras ${options.pingTimeoutMs} ms esperando al Service Worker MV3`,
     };
   }
+
+  // Every message to an MV3 Service Worker counts as activity and can keep it awake, so do not send a new
+  // one while one is in flight or while the last measurement is recent: report what we already know.
+  if (pingInFlight || (cachedSwPing && gateNow - cachedSwPing.timestamp < SYNC_PING_MIN_INTERVAL_MS)) {
+    if (cachedSwPing && gateNow - cachedSwPing.timestamp < 30_000) {
+      return buildServiceWorkerLayerReport(
+        validity,
+        {
+          pingAttempted: cachedSwPing.pingAttempted,
+          pingSucceeded: cachedSwPing.pingSucceeded,
+          pingMs: cachedSwPing.pingMs,
+          backgroundMcpConnected: cachedSwPing.backgroundMcpConnected,
+          lastError: cachedSwPing.lastError,
+        },
+        options.slowWakeThresholdMs,
+      );
+    }
+    return buildServiceWorkerLayerReport(
+      validity,
+      {
+        pingAttempted: true,
+        pingSucceeded: false,
+        pingMs: null,
+        backgroundMcpConnected: null,
+        lastError: null,
+        pending: true,
+      },
+      options.slowWakeThresholdMs,
+    );
+  }
+
+  const chromeObj = typeof chrome !== 'undefined' ? chrome : (globalThis as any).chrome;
+  const runtime = chromeObj.runtime;
+  const startPerf = safePerfNow();
+
+  let syncResolved = false;
+  let syncSucceeded = false;
+  let syncPingMs: number | null = null;
+  let syncBgConnected: boolean | null = null;
+  let syncError: string | null = null;
+
+  // Mark the ping as in flight before sending: a synchronous callback releases it immediately, an async one
+  // releases it when the reply arrives, and the no-reply check at the top declares it failed if it never does.
+  pingInFlight = true;
+  pingInFlightSince = Date.now();
+
+  try {
+    const maybePromise = runtime.sendMessage(
+      {
+        type: 'mcp:heartbeat',
+        origin: 'content',
+        timestamp: Date.now(),
+        payload: {
+          timestamp: Date.now(),
+          diagnostic: true,
+        },
+      },
+      (callbackResponse: any) => {
+        const elapsed = Math.max(0, Math.round(safePerfNow() - startPerf));
+        const runtimeLastError = runtime?.lastError;
+        if (runtimeLastError) {
+          const msg =
+            typeof runtimeLastError.message === 'string'
+              ? runtimeLastError.message
+              : String(runtimeLastError);
+          syncResolved = true;
+          if (/receiving end does not exist|message port closed|context invalidated/i.test(msg)) {
+            syncSucceeded = false;
+            syncPingMs = elapsed;
+            syncError = msg;
+          } else {
+            syncSucceeded = true;
+            syncPingMs = elapsed;
+          }
+        } else {
+          syncResolved = true;
+          syncSucceeded = true;
+          syncPingMs = elapsed;
+          syncBgConnected = extractBackgroundMcpConnected(callbackResponse);
+        }
+        // The reply arrived (possibly after the no-reply timeout already declared a failure): release the
+        // in-flight mark and let the real measurement replace any provisional failure.
+        pingInFlight = false;
+        cachedSwPing = {
+          timestamp: Date.now(),
+          pingAttempted: true,
+          pingSucceeded: syncSucceeded,
+          pingMs: syncPingMs,
+          backgroundMcpConnected: syncBgConnected,
+          lastError: syncError,
+        };
+      },
+    );
+
+    if (!syncResolved && maybePromise && typeof maybePromise.then === 'function') {
+      // Already marked in flight before sending; the promise handlers below release it.
+      const timeoutTimer = setTimeout(() => {
+        pingInFlight = false;
+        cachedSwPing = {
+          timestamp: Date.now(),
+          pingAttempted: true,
+          pingSucceeded: false,
+          pingMs: options.pingTimeoutMs,
+          backgroundMcpConnected: null,
+          lastError: `Timeout tras ${options.pingTimeoutMs} ms esperando al Service Worker MV3`,
+        };
+      }, options.pingTimeoutMs);
+
+      maybePromise
+        .then((resp: any) => {
+          clearTimeout(timeoutTimer);
+          pingInFlight = false;
+          cachedSwPing = {
+            timestamp: Date.now(),
+            pingAttempted: true,
+            pingSucceeded: true,
+            pingMs: Math.max(0, Math.round(safePerfNow() - startPerf)),
+            backgroundMcpConnected: extractBackgroundMcpConnected(resp),
+            lastError: null,
+          };
+        })
+        .catch((err: unknown) => {
+          clearTimeout(timeoutTimer);
+          pingInFlight = false;
+          cachedSwPing = {
+            timestamp: Date.now(),
+            pingAttempted: true,
+            pingSucceeded: false,
+            pingMs: Math.max(0, Math.round(safePerfNow() - startPerf)),
+            backgroundMcpConnected: null,
+            lastError: err instanceof Error ? err.message : String(err),
+          };
+        });
+    }
+  } catch (syncErr) {
+    // sendMessage threw: nothing is in flight any more, otherwise no further ping would ever be sent.
+    pingInFlight = false;
+    syncResolved = true;
+    syncSucceeded = false;
+    syncPingMs = Math.max(0, Math.round(safePerfNow() - startPerf));
+    syncError = syncErr instanceof Error ? syncErr.message : String(syncErr);
+    cachedSwPing = {
+      timestamp: Date.now(),
+      pingAttempted: true,
+      pingSucceeded: false,
+      pingMs: syncPingMs,
+      backgroundMcpConnected: null,
+      lastError: syncError,
+    };
+  }
+
+  if (syncResolved) {
+    return buildServiceWorkerLayerReport(
+      validity,
+      {
+        pingAttempted: true,
+        pingSucceeded: syncSucceeded,
+        pingMs: syncPingMs,
+        backgroundMcpConnected: syncBgConnected,
+        lastError: syncError,
+      },
+      options.slowWakeThresholdMs,
+    );
+  }
+
+  if (cachedSwPing && Date.now() - cachedSwPing.timestamp < 30_000) {
+    return buildServiceWorkerLayerReport(
+      validity,
+      {
+        pingAttempted: cachedSwPing.pingAttempted,
+        pingSucceeded: cachedSwPing.pingSucceeded,
+        pingMs: cachedSwPing.pingMs,
+        backgroundMcpConnected: cachedSwPing.backgroundMcpConnected,
+        lastError: cachedSwPing.lastError,
+      },
+      options.slowWakeThresholdMs,
+    );
+  }
+
+  return buildServiceWorkerLayerReport(
+    validity,
+    {
+      pingAttempted: true,
+      pingSucceeded: false,
+      pingMs: null,
+      backgroundMcpConnected: null,
+      lastError: null,
+      pending: true,
+    },
+    options.slowWakeThresholdMs,
+  );
+}
+
+function normalizeMcpState(
+  raw: unknown,
+): 'connected' | 'disconnected' | 'reconnecting' | 'error' | null {
+  if (typeof raw === 'boolean') {
+    return raw ? 'connected' : 'disconnected';
+  }
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'connected' || lower === 'online' || lower === 'ready' || lower === 'ok') {
+      return 'connected';
+    }
+    if (lower === 'reconnecting' || lower === 'connecting' || lower === 'retry') {
+      return 'reconnecting';
+    }
+    if (lower === 'error' || lower === 'failed') {
+      return 'error';
+    }
+    if (lower === 'disconnected' || lower === 'offline' || lower === 'closed') {
+      return 'disconnected';
+    }
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.status === 'string') return normalizeMcpState(obj.status);
+    if (typeof obj.state === 'string') return normalizeMcpState(obj.state);
+    if (typeof obj.isConnected === 'boolean') return obj.isConnected ? 'connected' : 'disconnected';
+    if (typeof obj.connected === 'boolean') return obj.connected ? 'connected' : 'disconnected';
+  }
+  return null;
 }
 
 /**
- * Calcula la desviación media (jitter) de intervalos entre reconexiones o de muestras de ping.
+ * Layer 3: Inspects `mcp:connection-state` from localStorage, runtime globals,
+ * and Background SW state to compute jitter/flapping and detect split-brain divergence.
  */
-function computeJitterMs(timestamps: number[], pingSamples: number[]): number {
-  if (timestamps.length >= 3) {
+function inspectMcpTransportLayer(
+  swReport: ServiceWorkerBridgeLayerReport,
+  options: Required<Pick<RunBridgeNetworkDiagnosticsOptions, 'flappingWindowMs' | 'flappingThreshold' | 'now'>>,
+): McpTransportLayerReport {
+  const issues: string[] = [];
+  const now = options.now;
+
+  let rawStored: Record<string, unknown> | null = null;
+  let localStorageState: 'connected' | 'disconnected' | 'reconnecting' | 'error' | null = null;
+  let serverUri: string | null = null;
+  let lastConnectedAt: number | null = null;
+  let lastDisconnectReason: string | null = null;
+  const transitions: McpConnectionEventRecord[] = [...inMemoryTransitions];
+
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+      const rawJson = localStorage.getItem(MCP_CONNECTION_STORAGE_KEY);
+      if (rawJson) {
+        const parsed = JSON.parse(rawJson);
+        if (parsed && typeof parsed === 'object') {
+          rawStored = parsed as Record<string, unknown>;
+          localStorageState = normalizeMcpState(parsed);
+          if (typeof parsed.serverUri === 'string') serverUri = parsed.serverUri;
+          else if (typeof parsed.uri === 'string') serverUri = parsed.uri;
+          if (typeof parsed.lastConnectedAt === 'number') lastConnectedAt = parsed.lastConnectedAt;
+          if (typeof parsed.lastError === 'string') lastDisconnectReason = parsed.lastError;
+          else if (typeof parsed.error === 'string') lastDisconnectReason = parsed.error;
+          else if (typeof parsed.disconnectReason === 'string') {
+            lastDisconnectReason = parsed.disconnectReason;
+          }
+
+          const rawHistory =
+            Array.isArray(parsed.history)
+              ? parsed.history
+              : Array.isArray(parsed.reconnectHistory)
+                ? parsed.reconnectHistory
+                : Array.isArray(parsed.transitions)
+                  ? parsed.transitions
+                  : [];
+
+          for (const item of rawHistory) {
+            if (typeof item === 'number' && Number.isFinite(item)) {
+              transitions.push({ timestamp: item, state: 'reconnecting' });
+            } else if (item && typeof item === 'object') {
+              const ts =
+                typeof (item as any).timestamp === 'number'
+                  ? (item as any).timestamp
+                  : typeof (item as any).at === 'number'
+                    ? (item as any).at
+                    : null;
+              const st = normalizeMcpState(item) || (item as any).state || 'reconnecting';
+              if (ts !== null && Number.isFinite(ts)) {
+                transitions.push({
+                  timestamp: ts,
+                  state: st,
+                  reason: typeof (item as any).reason === 'string' ? (item as any).reason : undefined,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore localStorage parse errors
+  }
+
+  let runtimeGlobalState: 'connected' | 'disconnected' | 'reconnecting' | 'error' | null = null;
+  try {
+    if (typeof window !== 'undefined') {
+      const winAny = window as any;
+      runtimeGlobalState =
+        normalizeMcpState(winAny.__mcpConnectionStatus) ??
+        normalizeMcpState(winAny.__openmcpConnectionState);
+    }
+  } catch {
+    // Ignore window access errors
+  }
+
+  // Real content-script client state: window.mcpClient.getConnectionStatus() returns
+  // useConnectionStore.getState().status synchronously (verified in core/mcp-client.ts).
+  let clientStoreState: 'connected' | 'disconnected' | 'reconnecting' | 'error' | null = null;
+  try {
+    if (typeof window !== 'undefined') {
+      const client = (window as any).mcpClient;
+      if (client && typeof client.getConnectionStatus === 'function') {
+        const rawClientStatus = client.getConnectionStatus();
+        if (rawClientStatus && typeof (rawClientStatus as any).then !== 'function') {
+          clientStoreState = normalizeMcpState(rawClientStatus);
+        }
+      }
+    }
+  } catch {
+    // Ignore client access errors
+  }
+
+  const backgroundReportedState:
+    | 'connected'
+    | 'disconnected'
+    | 'reconnecting'
+    | 'error'
+    | null =
+    typeof swReport.backgroundMcpConnected === 'boolean'
+      ? swReport.backgroundMcpConnected
+        ? 'connected'
+        : 'disconnected'
+      : null;
+
+  // Deduplicate transitions by (timestamp, state)
+  const uniqueTransitionsMap = new Map<string, McpConnectionEventRecord>();
+  for (const t of transitions) {
+    if (typeof t.timestamp === 'number' && Number.isFinite(t.timestamp)) {
+      uniqueTransitionsMap.set(`${t.timestamp}:${t.state}`, t);
+    }
+  }
+  const sortedTransitions = Array.from(uniqueTransitionsMap.values()).sort(
+    (a, b) => a.timestamp - b.timestamp,
+  );
+
+  const windowStart = now - options.flappingWindowMs;
+  const recentTransitions = sortedTransitions.filter(
+    (t) => t.timestamp >= windowStart && t.timestamp <= now + 5000,
+  );
+
+  let recentReconnectEvents = recentTransitions.filter(
+    (t) => t.state === 'reconnecting' || t.state === 'disconnected' || t.state === 'error',
+  ).length;
+
+  if (
+    rawStored &&
+    typeof rawStored.reconnectCountLast60s === 'number' &&
+    Number.isFinite(rawStored.reconnectCountLast60s)
+  ) {
+    recentReconnectEvents = Math.max(recentReconnectEvents, rawStored.reconnectCountLast60s);
+  }
+
+  let meanIntervalBetweenDropsMs: number | null = null;
+  if (recentTransitions.length >= 2) {
     const intervals: number[] = [];
-    for (let i = 1; i < timestamps.length; i++) {
-      intervals.push(Math.max(0, timestamps[i]! - timestamps[i - 1]!));
+    for (let i = 1; i < recentTransitions.length; i++) {
+      intervals.push(Math.max(0, recentTransitions[i].timestamp - recentTransitions[i - 1].timestamp));
     }
-    const mean = intervals.reduce((a, b) => a + b, 0) / intervals.length;
-    const variance = intervals.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / intervals.length;
-    return Math.round(Math.sqrt(variance));
-  }
-  if (pingSamples.length >= 2) {
-    let diffs = 0;
-    for (let i = 1; i < pingSamples.length; i++) {
-      diffs += Math.abs(pingSamples[i]! - pingSamples[i - 1]!);
-    }
-    return Math.round(diffs / (pingSamples.length - 1));
-  }
-  return 0;
-}
-
-/**
- * Capa C: Analiza la estabilidad del transporte MCP (`mcp:connection-state`),
- * reconexiones en ventana de 60s, jitter/flapping y coherencia con el Service Worker.
- */
-export function inspectMcpTransportLayer(
-  extensionChannel: ExtensionChannelLayerDiagnostic,
-  options?: { flappingWindowMs?: number; now?: number },
-): McpTransportLayerDiagnostic {
-  const now = options?.now ?? Date.now();
-  const windowMs = options?.flappingWindowMs ?? DEFAULT_FLAPPING_WINDOW_MS;
-  const cutoff = now - windowMs;
-
-  const history = getMcpConnectionHistorySnapshot(now);
-  const transitions = history.transitions;
-
-  const transitionsInWindow = transitions.filter(t => t.timestamp >= cutoff);
-  const reconnectEventsInWindow = transitionsInWindow.filter(
-    t => t.status === 'reconnecting' || t.status === 'disconnected' || t.status === 'error',
-  );
-
-  const reconnectCountLast60s = reconnectEventsInWindow.length;
-  const transitionsLast60s = transitionsInWindow.length;
-
-  const pageReportedStatus = history.currentStatus;
-  const bgStatus = normalizeMcpStatus(extensionChannel.backgroundReportedStatus);
-
-  const splitBrainDetected = Boolean(
-    extensionChannel.reachable &&
-      bgStatus !== 'unknown' &&
-      pageReportedStatus !== 'unknown' &&
-      ((pageReportedStatus === 'connected' && bgStatus !== 'connected') ||
-        (pageReportedStatus !== 'connected' && bgStatus === 'connected')),
-  );
-
-  const effectiveStatus =
-    bgStatus !== 'unknown'
-      ? bgStatus
-      : pageReportedStatus !== 'unknown'
-        ? pageReportedStatus
-        : extensionChannel.reachable
-          ? 'connected'
-          : 'disconnected';
-
-  const isConnected = effectiveStatus === 'connected';
-
-  const jitterMs = computeJitterMs(
-    transitionsInWindow.map(t => t.timestamp),
-    recentPingSamplesMs,
-  );
-
-  const isFlapping = reconnectCountLast60s >= 3 || transitionsLast60s >= 5;
-
-  const lastConnectedEntry = [...transitions].reverse().find(t => t.status === 'connected');
-  const lastTransitionEntry = transitions[transitions.length - 1];
-
-  const msSinceLastConnected = lastConnectedEntry ? Math.max(0, now - lastConnectedEntry.timestamp) : null;
-  const msSinceLastTransition = lastTransitionEntry ? Math.max(0, now - lastTransitionEntry.timestamp) : null;
-
-  const zombieTransportSuspected = Boolean(
-    (pageReportedStatus === 'connected' && !extensionChannel.reachable) ||
-      (effectiveStatus === 'reconnecting' && msSinceLastTransition !== null && msSinceLastTransition > 45_000),
-  );
-
-  const isHidden =
-    typeof document !== 'undefined' && document.visibilityState === 'hidden';
-  const backgroundTabThrottled = Boolean(
-    isHidden && (extensionChannel.swWakeupDelayed || !isConnected),
-  );
-
-  let layerStatus: NetworkHealthClassification = 'ok';
-  if (!isConnected || zombieTransportSuspected || reconnectCountLast60s >= 5) {
-    layerStatus = 'critical';
-  } else if (isFlapping || reconnectCountLast60s >= 2 || splitBrainDetected || jitterMs > 500) {
-    layerStatus = 'warning';
+    meanIntervalBetweenDropsMs = Math.round(
+      intervals.reduce((a, b) => a + b, 0) / intervals.length,
+    );
   }
 
-  let summary = '';
-  if (layerStatus === 'critical') {
-    if (zombieTransportSuspected) {
-      summary = 'Transporte MCP en estado zombie (aparenta conexión o reconexión infinita sin respuesta del canal).';
-    } else if (isFlapping) {
-      summary = `Transporte MCP crítico con flapping severo (${reconnectCountLast60s} caídas/reconexiones en 60s, estado: ${effectiveStatus}).`;
-    } else {
-      summary = `Transporte MCP desconectado (${effectiveStatus}).`;
+  const flappingDetected = recentReconnectEvents >= options.flappingThreshold;
+  const jitterScore = Math.min(
+    100,
+    Math.round(
+      (recentReconnectEvents / Math.max(1, options.flappingThreshold)) * 50 +
+        (meanIntervalBetweenDropsMs !== null && meanIntervalBetweenDropsMs < 15_000 ? 35 : 0) +
+        (recentTransitions.length >= options.flappingThreshold * 2 ? 15 : 0),
+    ),
+  );
+
+  // Split-Brain detection: compare localStorage, runtime global, and background SW
+  const activeStates = [
+    localStorageState ? { source: 'localStorage', state: localStorageState } : null,
+    runtimeGlobalState ? { source: 'windowGlobal', state: runtimeGlobalState } : null,
+    clientStoreState ? { source: 'mcpClientStore', state: clientStoreState } : null,
+    backgroundReportedState ? { source: 'backgroundSW', state: backgroundReportedState } : null,
+  ].filter((x): x is { source: string; state: 'connected' | 'disconnected' | 'reconnecting' | 'error' } => x !== null);
+
+  let splitBrainDetected = false;
+  let splitBrainDetails: string | null = null;
+
+  if (activeStates.length >= 2) {
+    const hasConnected = activeStates.some((s) => s.state === 'connected');
+    const hasDisconnected = activeStates.some(
+      (s) => s.state === 'disconnected' || s.state === 'error',
+    );
+    if (hasConnected && hasDisconnected) {
+      splitBrainDetected = true;
+      const summaryPairs = activeStates.map((s) => `${s.source}=${s.state}`).join(', ');
+      splitBrainDetails = `Divergencia de estado MCP entre capas (${summaryPairs}).`;
     }
-  } else if (layerStatus === 'warning') {
-    if (isFlapping) {
-      summary = `Inestabilidad (flapping) en transporte MCP: ${reconnectCountLast60s} reconexiones en los últimos 60s (jitter ${jitterMs}ms).`;
-    } else if (splitBrainDetected) {
-      summary = `Desincronización de estado MCP (página: ${pageReportedStatus}, Service Worker: ${bgStatus}).`;
-    } else {
-      summary = `Transporte MCP conectado con reconexiones recientes (${reconnectCountLast60s} en 60s, jitter ${jitterMs}ms).`;
+  }
+
+  const currentState:
+    | 'connected'
+    | 'disconnected'
+    | 'reconnecting'
+    | 'error'
+    | 'unknown' =
+    backgroundReportedState ??
+    clientStoreState ??
+    runtimeGlobalState ??
+    localStorageState ??
+    (swReport.pingSucceeded ? 'connected' : 'unknown');
+
+  let status: NetworkHealthStatus = 'ok';
+
+  if (currentState === 'disconnected' || currentState === 'error') {
+    status = 'critical';
+    issues.push(
+      `Transporte MCP desconectado${lastDisconnectReason ? `: ${lastDisconnectReason}` : '.'}`,
+    );
+  } else if (currentState === 'reconnecting') {
+    status = 'warning';
+    issues.push('El cliente MCP se encuentra actualmente en proceso de reconexión.');
+  }
+
+  if (flappingDetected) {
+    if (recentReconnectEvents >= options.flappingThreshold + 2) {
+      status = 'critical';
+    } else if (status === 'ok') {
+      status = 'warning';
     }
-  } else {
-    summary = `Transporte MCP estable y conectado (${reconnectCountLast60s} reconexiones en 60s).`;
+    issues.push(
+      `Inestabilidad de transporte MCP (flapping/jitter): ${recentReconnectEvents} reconexiones/caídas en los últimos ${Math.round(options.flappingWindowMs / 1000)}s (jitter=${jitterScore}/100).`,
+    );
+  }
+
+  if (splitBrainDetected && splitBrainDetails) {
+    if (status === 'ok') status = 'warning';
+    issues.push(splitBrainDetails);
   }
 
   return {
-    layerStatus,
-    currentStatus: effectiveStatus,
-    isConnected,
-    reconnectCountLast60s,
-    transitionsLast60s,
-    totalRecordedTransitions: transitions.length,
-    jitterMs,
-    isFlapping,
+    status,
+    currentState,
+    serverUri,
+    lastConnectedAt,
+    lastDisconnectReason,
+    reconnectionsLast60s: recentReconnectEvents,
+    transitionsLast60s: recentTransitions.length,
+    flappingDetected,
+    jitterScore,
+    meanIntervalBetweenDropsMs,
     splitBrainDetected,
-    zombieTransportSuspected,
-    backgroundTabThrottled,
-    msSinceLastConnected,
-    msSinceLastTransition,
-    recentTransitions: transitions.slice(-10),
-    summary,
+    splitBrainDetails,
+    stateSources: {
+      localStorageState,
+      runtimeGlobalState,
+      backgroundReportedState,
+    },
+    issues,
   };
 }
 
-function computeHealthScore(
-  internetAndHost: InternetAndHostLayerDiagnostic,
-  extensionChannel: ExtensionChannelLayerDiagnostic,
-  mcpTransport: McpTransportLayerDiagnostic,
-): number {
-  let score = 100;
-  if (!internetAndHost.online) score -= 50;
-  else if (internetAndHost.layerStatus === 'critical') score -= 35;
-  else if (internetAndHost.layerStatus === 'warning') score -= 15;
+/**
+ * Synthesizes root cause across all 3 layers with confidence scoring.
+ */
+function inferRootCause(
+  internet: InternetPlatformLayerReport,
+  swBridge: ServiceWorkerBridgeLayerReport,
+  mcp: McpTransportLayerReport,
+): RootCauseInference {
+  if (!internet.online) {
+    return {
+      layer: 'internet_platform',
+      code: 'internet_offline',
+      confidence: 0.98,
+      summary: 'El dispositivo o navegador perdió la conexión a Internet (navigator.onLine = false).',
+      evidence: internet.issues,
+    };
+  }
 
-  if (extensionChannel.layerStatus === 'critical') score -= 40;
-  else if (extensionChannel.layerStatus === 'warning') score -= 15;
+  if (swBridge.wakeState === 'context_invalidated' || !swBridge.extensionContextValid) {
+    return {
+      layer: 'extension_mv3_bridge',
+      code: 'extension_context_invalidated',
+      confidence: 0.97,
+      summary:
+        'El contexto de la extensión Chrome MV3 fue invalidado (extensión recargada o actualizada sin refrescar la pestaña).',
+      evidence: swBridge.issues,
+    };
+  }
 
-  if (mcpTransport.layerStatus === 'critical') score -= 35;
-  else if (mcpTransport.layerStatus === 'warning') score -= 15;
+  if (
+    swBridge.wakeState === 'zombie_unresponsive' ||
+    (!swBridge.pingSucceeded && swBridge.wakeState !== 'pending_measurement')
+  ) {
+    return {
+      layer: 'extension_mv3_bridge',
+      code: 'service_worker_zombie',
+      confidence: 0.93,
+      summary:
+        'El Service Worker MV3 en segundo plano no responde a los mensajes del Content Script (estado suspendido o zombie).',
+      evidence: swBridge.issues,
+    };
+  }
 
-  return Math.max(0, Math.min(100, score));
+  if (mcp.currentState === 'disconnected' || mcp.currentState === 'error') {
+    return {
+      layer: 'mcp_transport',
+      code: 'mcp_server_disconnected',
+      confidence: 0.91,
+      summary:
+        'El canal con el Service Worker está activo, pero la sesión con el servidor MCP local está desconectada.',
+      evidence: mcp.issues,
+    };
+  }
+
+  if (mcp.flappingDetected) {
+    return {
+      layer: 'mcp_transport',
+      code: 'mcp_connection_flapping',
+      confidence: 0.89,
+      summary: `Inestabilidad severa (flapping/jitter) en la conexión MCP con ${mcp.reconnectionsLast60s} reconexiones en 60s.`,
+      evidence: mcp.issues,
+    };
+  }
+
+  if (internet.resourceAnalysis.stalledStreamCount > 0) {
+    return {
+      layer: 'internet_platform',
+      code: 'platform_streaming_stalled',
+      confidence: 0.86,
+      summary:
+        'Las conexiones de streaming de la plataforma IA están estancadas o bloqueadas mientras el puente local sigue operativo.',
+      evidence: internet.issues,
+    };
+  }
+
+  if (internet.resourceAnalysis.failedCount > 0) {
+    return {
+      layer: 'internet_platform',
+      code: 'platform_requests_failing',
+      confidence: 0.84,
+      summary:
+        'Se registran fallos en las peticiones HTTP de la plataforma anfitriona mientras la extensión opera con normalidad.',
+      evidence: internet.issues,
+    };
+  }
+
+  if (mcp.splitBrainDetected) {
+    return {
+      layer: 'cross_layer',
+      code: 'split_brain_desync',
+      confidence: 0.85,
+      summary:
+        'Desincronización de estado (split-brain) entre el almacenamiento local de la pestaña y el estado real del Service Worker.',
+      evidence: mcp.issues,
+    };
+  }
+
+  if (swBridge.wakeState === 'cold_start_slow') {
+    return {
+      layer: 'extension_mv3_bridge',
+      code: 'service_worker_cold_start_slow',
+      confidence: 0.82,
+      summary: `El Service Worker MV3 responde con latencia elevada (${swBridge.pingMs} ms), indicando despertar en frío.`,
+      evidence: swBridge.issues,
+    };
+  }
+
+  if (internet.resourceAnalysis.latencyTrend === 'degrading' || internet.resourceAnalysis.slowCount >= 3) {
+    return {
+      layer: 'internet_platform',
+      code: 'platform_latency_degrading',
+      confidence: 0.78,
+      summary: 'La latencia de red hacia la plataforma web muestra degradación progresiva.',
+      evidence: internet.issues,
+    };
+  }
+
+  if (internet.status !== 'ok') {
+    return {
+      layer: 'internet_platform',
+      code: 'network_link_degraded',
+      confidence: 0.75,
+      summary: 'La calidad del enlace de Internet reporta parámetros degradados.',
+      evidence: internet.issues,
+    };
+  }
+
+  return {
+    layer: 'none',
+    code: 'healthy',
+    confidence: 0.99,
+    summary:
+      'Conectividad de Internet, canal MV3 del Service Worker y transporte MCP operando de forma saludable.',
+    evidence: [],
+  };
 }
 
-/**
- * Realiza inferencia de causa raíz correlacionando las tres capas y genera recomendaciones en español.
- */
-function synthesizeDiagnostics(
-  internetAndHost: InternetAndHostLayerDiagnostic,
-  extensionChannel: ExtensionChannelLayerDiagnostic,
-  mcpTransport: McpTransportLayerDiagnostic,
-): {
-  status: NetworkHealthClassification;
-  healthScore: number;
-  summary: string;
-  recommendations: string[];
-  rootCause: BridgeNetworkRootCauseAnalysis;
-} {
-  const severityRank: Record<NetworkHealthClassification, number> = {
+function buildSpanishSummary(
+  overallStatus: NetworkHealthStatus,
+  rootCause: RootCauseInference,
+  internet: InternetPlatformLayerReport,
+  swBridge: ServiceWorkerBridgeLayerReport,
+  mcp: McpTransportLayerReport,
+): string {
+  const statusLabel =
+    overallStatus === 'ok'
+      ? 'SALUDABLE'
+      : overallStatus === 'warning'
+        ? 'ADVERTENCIA'
+        : 'CRÍTICO';
+
+  const swPart = !swBridge.extensionContextValid
+    ? 'Contexto MV3 invalidado'
+    : swBridge.wakeState === 'pending_measurement'
+    ? 'SW ping pendiente (sin medir)'
+    : swBridge.pingSucceeded
+      ? `SW ping ${swBridge.pingMs ?? 0} ms`
+      : 'SW sin respuesta';
+
+  const mcpPart =
+    mcp.currentState === 'connected'
+      ? mcp.flappingDetected
+        ? `MCP inestable (${mcp.reconnectionsLast60s} reconexiones/60s)`
+        : 'MCP conectado'
+      : `MCP ${mcp.currentState}`;
+
+  const netPart = !internet.online
+    ? 'Sin Internet'
+    : internet.resourceAnalysis.failedCount > 0 || internet.resourceAnalysis.stalledStreamCount > 0
+      ? `Red con ${internet.resourceAnalysis.failedCount} fallos y ${internet.resourceAnalysis.stalledStreamCount} streams estancados`
+      : `Internet online${internet.networkInfo.effectiveType ? ` (${internet.networkInfo.effectiveType})` : ''}`;
+
+  return `[Estado de Red: ${statusLabel}] ${rootCause.summary} (${netPart} | ${swPart} | ${mcpPart}).`;
+}
+
+function buildRecommendations(
+  rootCause: RootCauseInference,
+  internet: InternetPlatformLayerReport,
+  swBridge: ServiceWorkerBridgeLayerReport,
+  mcp: McpTransportLayerReport,
+): string[] {
+  const recs: string[] = [];
+
+  switch (rootCause.code) {
+    case 'internet_offline':
+      recs.push('Verifique la conexión Wi-Fi/Ethernet del equipo y la salida a Internet.');
+      break;
+    case 'extension_context_invalidated':
+      recs.push(
+        'Recargue la pestaña del navegador (F5) para re-vincular el Content Script con la nueva instancia de la extensión.',
+      );
+      break;
+    case 'service_worker_zombie':
+      recs.push(
+        'Ejecute window.__openmcpNetworkDiagnostics.heal() para despertar el Service Worker MV3 o recargue la extensión.',
+      );
+      break;
+    case 'mcp_server_disconnected':
+      recs.push(
+        'Verifique que el servidor MCP local esté activo en 127.0.0.1:3006 y ejecute heal() para forzar la reconexión.',
+      );
+      break;
+    case 'mcp_connection_flapping':
+      recs.push(
+        'Se detectó flapping en la sesión MCP; verifique que no existan dos procesos disputando el puerto MCP o reinicie el transporte.',
+      );
+      break;
+    case 'split_brain_desync':
+      recs.push(
+        'Ejecute window.__openmcpNetworkDiagnostics.heal() para resincronizar el estado entre localStorage y el Service Worker.',
+      );
+      break;
+    case 'platform_streaming_stalled':
+    case 'platform_requests_failing':
+      recs.push(
+        'El servidor MCP y la extensión funcionan correctamente; el fallo proviene de la plataforma IA o de un proxy/firewall de red.',
+      );
+      break;
+    default:
+      break;
+  }
+
+  if (swBridge.wakeState === 'cold_start_slow') {
+    recs.push(
+      'El Service Worker mostró latencia de arranque en frío; mantener actividad periódica evita suspensiones agresivas en MV3.',
+    );
+  }
+
+  if (internet.resourceAnalysis.latencyTrend === 'degrading') {
+    recs.push(
+      'La latencia de la plataforma web se está degradando progresivamente; considere refrescar la conversación si el stream se congela.',
+    );
+  }
+
+  if (mcp.splitBrainDetected && rootCause.code !== 'split_brain_desync') {
+    recs.push(
+      'Sincronice el estado local de conexión MCP ejecutando window.__openmcpNetworkDiagnostics.heal().',
+    );
+  }
+
+  if (recs.length === 0) {
+    recs.push('No se requieren acciones correctivas; todas las capas de transporte están operativas.');
+  }
+
+  return recs;
+}
+
+function buildTemporalCorrelation(
+  now: number,
+  internet: InternetPlatformLayerReport,
+  swBridge: ServiceWorkerBridgeLayerReport,
+  mcp: McpTransportLayerReport,
+): TemporalCorrelationEntry[] {
+  const timeline: TemporalCorrelationEntry[] = [];
+
+  for (const sample of internet.resourceAnalysis.samples) {
+    if (sample.outcome !== 'ok') {
+      const eventTs = Math.max(0, now - sample.ageMs);
+      timeline.push({
+        timestamp: eventTs,
+        relativeMs: -sample.ageMs,
+        layer: 'internet_platform',
+        event: `Recurso ${sample.initiatorType} en ${sample.origin} -> ${sample.outcome} (${sample.durationMs} ms, HTTP ${sample.httpStatus})`,
+      });
+    }
+  }
+
+  for (const t of inMemoryTransitions.slice(-10)) {
+    timeline.push({
+      timestamp: t.timestamp,
+      relativeMs: t.timestamp - now,
+      layer: 'mcp_transport',
+      event: `Transición MCP -> ${t.state}${t.reason ? ` (${t.reason})` : ''}`,
+    });
+  }
+
+  if (!swBridge.pingSucceeded || swBridge.wakeState !== 'active_fast') {
+    timeline.push({
+      timestamp: now,
+      relativeMs: 0,
+      layer: 'extension_mv3_bridge',
+      event: `Estado Service Worker MV3: ${swBridge.wakeState} (pingMs=${swBridge.pingMs ?? (swBridge.wakeState === 'pending_measurement' ? 'sin medir' : 'timeout')})`,
+    });
+  }
+
+  return timeline.sort((a, b) => a.timestamp - b.timestamp).slice(-15);
+}
+
+function MaxSeverity(
+  a: NetworkHealthStatus,
+  b: NetworkHealthStatus,
+  c: NetworkHealthStatus,
+): NetworkHealthStatus {
+  const rank: Record<NetworkHealthStatus, number> = {
     ok: 0,
     warning: 1,
     critical: 2,
   };
+  const max = Math.max(rank[a], rank[b], rank[c]);
+  if (max === 2) return 'critical';
+  if (max === 1) return 'warning';
+  return 'ok';
+}
 
-  const worstRank = Math.max(
-    severityRank[internetAndHost.layerStatus],
-    severityRank[extensionChannel.layerStatus],
-    severityRank[mcpTransport.layerStatus],
+function assembleReport(
+  startedPerf: number,
+  now: number,
+  internetPlatform: InternetPlatformLayerReport,
+  serviceWorkerBridge: ServiceWorkerBridgeLayerReport,
+  mcpTransport: McpTransportLayerReport,
+): BridgeNetworkDiagnosticsReport {
+  const overallStatus = MaxSeverity(
+    internetPlatform.status,
+    serviceWorkerBridge.status,
+    mcpTransport.status,
   );
 
-  const status: NetworkHealthClassification =
-    worstRank === 2 ? 'critical' : worstRank === 1 ? 'warning' : 'ok';
+  const rootCauseAnalysis = inferRootCause(internetPlatform, serviceWorkerBridge, mcpTransport);
+  const summary = buildSpanishSummary(
+    overallStatus,
+    rootCauseAnalysis,
+    internetPlatform,
+    serviceWorkerBridge,
+    mcpTransport,
+  );
+  const recommendations = buildRecommendations(
+    rootCauseAnalysis,
+    internetPlatform,
+    serviceWorkerBridge,
+    mcpTransport,
+  );
+  const temporalCorrelation = buildTemporalCorrelation(
+    now,
+    internetPlatform,
+    serviceWorkerBridge,
+    mcpTransport,
+  );
 
-  const healthScore = computeHealthScore(internetAndHost, extensionChannel, mcpTransport);
-  const recommendations: string[] = [];
-  let primaryCause: BridgeNetworkRootCauseCode = 'healthy';
-  let confidence = 0.96;
-  let affectedLayer: BridgeNetworkRootCauseAnalysis['affectedLayer'] = 'none';
-  let explanation =
-    'Las tres capas (Internet/Host, Service Worker MV3 y Transporte MCP) operan dentro de parámetros saludables.';
-  let temporalCorrelation =
-    'Sin eventos de reconexión ni anomalías de red correlacionadas en los últimos 60 segundos.';
-
-  if (!internetAndHost.online) {
-    primaryCause = 'internet_offline';
-    confidence = 0.99;
-    affectedLayer = 'internet_and_host';
-    explanation =
-      'El navegador reporta pérdida total de interfaz de red (navigator.onLine = false), lo que impide la comunicación con la plataforma IA aunque el servidor local exista.';
-    recommendations.push(
-      'Verificar la conexión Wi-Fi/Ethernet del equipo y desactivar modo avión o VPN bloqueada.',
-    );
-  } else if (extensionChannel.contextInvalidated) {
-    primaryCause = 'extension_context_invalidated';
-    confidence = 0.99;
-    affectedLayer = 'extension_channel';
-    explanation =
-      'La extensión SuperAssistant se recargó o actualizó mientras esta pestaña estaba abierta, invalidando el contexto del content script.';
-    recommendations.push(
-      'Recargar esta pestaña del navegador (F5) para reinyectar el content script actualizado de SuperAssistant.',
-    );
-  } else if (!extensionChannel.reachable || extensionChannel.channelZombieSuspected) {
-    primaryCause = 'service_worker_channel_zombie';
-    confidence = 0.93;
-    affectedLayer = 'extension_channel';
-    explanation =
-      'Internet hacia la plataforma funciona, pero el Background Service Worker MV3 de la extensión no responde a los mensajes de chrome.runtime (suspendido o bloqueado).';
-    recommendations.push(
-      'Despertar el Service Worker abriendo el popup/sidebar de la extensión o ejecutando window.__openmcpNetworkDiagnostics.heal().',
-    );
-  } else if (!mcpTransport.isConnected || mcpTransport.zombieTransportSuspected) {
-    primaryCause = 'mcp_transport_disconnected';
-    confidence = 0.94;
-    affectedLayer = 'mcp_transport';
-    explanation =
-      'Tanto la red hacia la plataforma web como el Service Worker MV3 están activos, por lo que el corte se localiza exclusivamente entre el Service Worker y el servidor MCP local (127.0.0.1).';
-    recommendations.push(
-      'Comprobar que el servidor MCP local está escuchando en el puerto configurado (ej. 3006) y disparar una reconexión con mcp:force-reconnect.',
-    );
-  } else if (mcpTransport.isFlapping) {
-    primaryCause = 'mcp_transport_flapping';
-    confidence = 0.91;
-    affectedLayer = 'mcp_transport';
-    explanation = `Se detectaron ${mcpTransport.reconnectCountLast60s} reconexiones en 60s (jitter ${mcpTransport.jitterMs}ms) mientras Internet permanece estable; indica colisión de sesiones SSE/WS o reinicios repetidos del puente local.`;
-    recommendations.push(
-      'Evitar múltiples pestañas forzando reconexión simultánea y verificar la estabilidad del endpoint SSE/WebSocket local.',
-    );
-  } else if (
-    internetAndHost.resources.streamingStalledCount > 0 ||
-    internetAndHost.resources.blockedOrAbortedCount > 0
-  ) {
-    primaryCause = 'platform_streaming_blocked';
-    confidence = 0.88;
-    affectedLayer = 'internet_and_host';
-    explanation = `El puente MCP local y el Service Worker están sanos, pero se detectaron ${internetAndHost.resources.blockedOrAbortedCount} peticiones bloqueadas/abortadas y ${internetAndHost.resources.streamingStalledCount} streams estancados hacia ${internetAndHost.platformOrigin}.`;
-    recommendations.push(
-      'Verificar si la plataforma IA aplicó rate-limit (HTTP 429/403) o si la sesión del host requiere refrescarse.',
-    );
-  } else if (internetAndHost.layerStatus !== 'ok') {
-    primaryCause = 'platform_host_degraded';
-    confidence = 0.85;
-    affectedLayer = 'internet_and_host';
-    explanation = `El transporte MCP local funciona correctamente, pero la red hacia ${internetAndHost.platformOrigin} presenta alta latencia o peticiones lentas (>3000ms).`;
-    recommendations.push(
-      'Revisar la latencia de red hacia la plataforma web; el puente local MCP no es la causa de la lentitud.',
-    );
-  } else if (extensionChannel.swWakeupDelayed) {
-    primaryCause = 'service_worker_wakeup_delayed';
-    confidence = 0.87;
-    affectedLayer = 'extension_channel';
-    explanation = `El Service Worker MV3 tardó ${extensionChannel.pingMs}ms en responder al ping desde el content script, síntoma típico de despertar tras hibernación MV3.`;
-    recommendations.push(
-      'Mantener activo el heartbeat del cliente MCP para evitar que Chromium suspenda el Service Worker en mitad de un turno.',
-    );
-  } else if (mcpTransport.splitBrainDetected) {
-    primaryCause = 'mcp_split_brain_state';
-    confidence = 0.9;
-    affectedLayer = 'mcp_transport';
-    explanation =
-      'El estado de conexión almacenado en la página no coincide con el estado real del Service Worker MV3 (desincronización de eventos).';
-    recommendations.push(
-      'Ejecutar window.__openmcpNetworkDiagnostics.heal() para resincronizar el estado de conexión MCP.',
-    );
-  }
-
-  if (mcpTransport.transitionsLast60s > 0 && extensionChannel.swWakeupDelayed) {
-    temporalCorrelation = `Correlación detectada: ${mcpTransport.transitionsLast60s} transición(es) MCP en los últimos 60s coinciden con despertar lento del Service Worker (${extensionChannel.pingMs}ms).`;
-  } else if (internetAndHost.resources.failedCount > 0 && mcpTransport.reconnectCountLast60s === 0) {
-    temporalCorrelation = `Aislamiento confirmado: ${internetAndHost.resources.failedCount} fallo(s) HTTP ocurrieron en el origen de la plataforma sin caída del túnel MCP local.`;
-  } else if (mcpTransport.reconnectCountLast60s > 0 && internetAndHost.resources.failedCount === 0) {
-    temporalCorrelation = `Aislamiento confirmado: ${mcpTransport.reconnectCountLast60s} reconexión(es) del túnel MCP ocurrieron mientras la red hacia ${internetAndHost.platformOrigin} no registró errores.`;
-  }
-
-  if (recommendations.length === 0) {
-    recommendations.push(
-      'No se requieren acciones correctivas: las tres capas de red y transporte están operativas.',
-    );
-  }
-
-  const summary =
-    status === 'ok'
-      ? `Diagnóstico de red OK: ${internetAndHost.summary} · ${extensionChannel.summary} · ${mcpTransport.summary}`
-      : `[${status.toUpperCase()}] ${explanation} (${internetAndHost.summary} | ${extensionChannel.summary} | ${mcpTransport.summary})`;
-
-  return {
-    status,
-    healthScore,
+  const report: BridgeNetworkDiagnosticsReport = {
+    timestamp: now,
+    status: overallStatus,
     summary,
-    recommendations,
-    rootCause: {
-      primaryCause,
-      confidence,
-      affectedLayer,
-      explanation,
-      temporalCorrelation,
+    rootCause: `${rootCauseAnalysis.code}: ${rootCauseAnalysis.summary}`,
+    rootCauseAnalysis,
+    layers: {
+      internetPlatform,
+      serviceWorkerBridge,
+      mcpTransport,
     },
+    temporalCorrelation,
+    recommendations,
+    durationMs: Math.max(0, Math.round(safePerfNow() - startedPerf)),
   };
+
+  lastReport = report;
+  diagnosticHistory.push(report);
+  if (diagnosticHistory.length > MAX_DIAGNOSTIC_HISTORY) {
+    diagnosticHistory.shift();
+  }
+
+  return report;
+}
+
+function buildFallbackErrorReport(
+  startedPerf: number,
+  now: number,
+  err: unknown,
+): BridgeNetworkDiagnosticsReport {
+  const errMsg = err instanceof Error ? err.message : String(err);
+  const rootCauseAnalysis: RootCauseInference = {
+    layer: 'cross_layer',
+    code: 'split_brain_desync',
+    confidence: 0.5,
+    summary: `Fallo aislado durante la recolección de métricas: ${errMsg}`,
+    evidence: [errMsg],
+  };
+  const fallback: BridgeNetworkDiagnosticsReport = {
+    timestamp: now,
+    status: 'warning',
+    summary: `[Estado de Red: ADVERTENCIA] Diagnóstico ejecutado en modo seguro por error interno aislado (${errMsg}).`,
+    rootCause: `${rootCauseAnalysis.code}: ${rootCauseAnalysis.summary}`,
+    rootCauseAnalysis,
+    layers: {
+      internetPlatform: {
+        status: 'ok',
+        online: true,
+        networkInfo: {
+          available: false,
+          effectiveType: null,
+          rttMs: null,
+          downlinkMbps: null,
+          saveData: null,
+        },
+        resourceAnalysis: {
+          totalInspected: 0,
+          bufferEntryCount: 0,
+          bufferSaturated: false,
+          recentWindowMs: 120_000,
+          failedCount: 0,
+          slowCount: 0,
+          stalledStreamCount: 0,
+          opaqueOrBlockedCount: 0,
+          p50DurationMs: null,
+          p95DurationMs: null,
+          latencyTrend: 'insufficient_data',
+          degradationRatio: null,
+          samples: [],
+        },
+        issues: [],
+      },
+      serviceWorkerBridge: {
+        status: 'warning',
+        extensionContextValid: false,
+        runtimeAvailable: false,
+        extensionIdPresent: false,
+        pingAttempted: false,
+        pingSucceeded: false,
+        pingMs: null,
+        wakeState: 'unavailable',
+        backgroundMcpConnected: null,
+        lastError: errMsg,
+        issues: [errMsg],
+      },
+      mcpTransport: {
+        status: 'warning',
+        currentState: 'unknown',
+        serverUri: null,
+        lastConnectedAt: null,
+        lastDisconnectReason: errMsg,
+        reconnectionsLast60s: 0,
+        transitionsLast60s: 0,
+        flappingDetected: false,
+        jitterScore: 0,
+        meanIntervalBetweenDropsMs: null,
+        splitBrainDetected: false,
+        splitBrainDetails: null,
+        stateSources: {
+          localStorageState: null,
+          runtimeGlobalState: null,
+          backgroundReportedState: null,
+        },
+        issues: [],
+      },
+    },
+    temporalCorrelation: [],
+    recommendations: ['Verifique el estado de la extensión y recargue la pestaña si el problema persiste.'],
+    durationMs: Math.max(0, Math.round(safePerfNow() - startedPerf)),
+  };
+  lastReport = fallback;
+  return fallback;
 }
 
 /**
- * Ejecuta el autodiagnóstico completo de las tres capas de red del puente.
+ * Synchronous-first network diagnostics inspector.
+ * Returns a direct `BridgeNetworkDiagnosticsReport` object (not a Promise),
+ * satisfying `typeof netSub.then !== 'function'` in `bridgeSelfDiagnostics.ts`
+ * while also resolving transparently when awaited (`await inspectBridgeNetworkDiagnosticsSync()`).
+ */
+export function inspectBridgeNetworkDiagnosticsSync(
+  options: RunBridgeNetworkDiagnosticsOptions = {},
+): BridgeNetworkDiagnosticsReport {
+  const startedPerf = safePerfNow();
+  const now = safeNow(options.now);
+
+  try {
+    const resolvedOptions = {
+      pingTimeoutMs: options.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS,
+      slowResourceThresholdMs: options.slowResourceThresholdMs ?? DEFAULT_SLOW_RESOURCE_MS,
+      slowWakeThresholdMs: options.slowWakeThresholdMs ?? DEFAULT_SLOW_WAKE_MS,
+      flappingWindowMs: options.flappingWindowMs ?? DEFAULT_FLAPPING_WINDOW_MS,
+      flappingThreshold: options.flappingThreshold ?? DEFAULT_FLAPPING_THRESHOLD,
+      maxResourceSamples: options.maxResourceSamples ?? DEFAULT_MAX_RESOURCE_SAMPLES,
+      now,
+    };
+
+    const internetPlatform = inspectInternetAndPlatformLayer(resolvedOptions);
+    const serviceWorkerBridge = inspectServiceWorkerBridgeLayerSync(resolvedOptions);
+    const mcpTransport = inspectMcpTransportLayer(serviceWorkerBridge, resolvedOptions);
+
+    return assembleReport(startedPerf, now, internetPlatform, serviceWorkerBridge, mcpTransport);
+  } catch (err) {
+    return buildFallbackErrorReport(startedPerf, now, err);
+  }
+}
+
+/**
+ * Runs the complete 3-layer network self-diagnostics in the Content Script,
+ * awaiting the real round-trip ping to the Background Service Worker MV3.
+ * Never throws unhandled exceptions.
  */
 export async function runBridgeNetworkDiagnostics(
-  options?: BridgeNetworkDiagnosticsOptions,
+  options: RunBridgeNetworkDiagnosticsOptions = {},
 ): Promise<BridgeNetworkDiagnosticsReport> {
-  const capturedAt = Date.now();
+  const startedPerf = safePerfNow();
+  const now = safeNow(options.now);
 
-  await hydrateMcpConnectionStateFromChromeStorage();
-
-  const internetAndHost = inspectInternetAndHostLayer({
-    slowResourceThresholdMs: options?.slowResourceThresholdMs,
-    maxResourceEntries: options?.maxResourceEntries,
-  });
-
-  const extensionChannel = await probeExtensionChannelLayer({
-    runtimePingTimeoutMs: options?.runtimePingTimeoutMs,
-    swWakeupThresholdMs: options?.swWakeupThresholdMs,
-  });
-
-  const mcpTransport = inspectMcpTransportLayer(extensionChannel, {
-    flappingWindowMs: options?.flappingWindowMs,
-    now: capturedAt,
-  });
-
-  const synthesis = synthesizeDiagnostics(internetAndHost, extensionChannel, mcpTransport);
-
-  return {
-    capturedAt,
-    status: synthesis.status,
-    healthStatus: synthesis.status,
-    overallStatus: synthesis.status,
-    healthScore: synthesis.healthScore,
-    summary: synthesis.summary,
-    recommendations: synthesis.recommendations,
-    rootCause: synthesis.rootCause,
-    layers: {
-      internetAndHost,
-      extensionChannel,
-      mcpTransport,
-    },
-    internet: internetAndHost,
-    serviceWorkerChannel: extensionChannel,
-    mcpConnection: mcpTransport,
-  };
-}
-
-/**
- * Instantánea síncrona rápida (sin esperar el ping asíncrono) útil para inspectores síncronos.
- */
-export function inspectBridgeNetworkQuickSnapshot(
-  options?: BridgeNetworkDiagnosticsOptions,
-): BridgeNetworkDiagnosticsReport {
-  const capturedAt = Date.now();
-  const internetAndHost = inspectInternetAndHostLayer({
-    slowResourceThresholdMs: options?.slowResourceThresholdMs,
-    maxResourceEntries: options?.maxResourceEntries,
-  });
-
-  let contextValid = false;
-  let extensionId: string | null = null;
   try {
-    contextValid = Boolean(typeof chrome !== 'undefined' && chrome.runtime?.id);
-    extensionId = chrome?.runtime?.id || null;
-  } catch {
-    contextValid = false;
+    const resolvedOptions = {
+      pingTimeoutMs: options.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS,
+      slowResourceThresholdMs: options.slowResourceThresholdMs ?? DEFAULT_SLOW_RESOURCE_MS,
+      slowWakeThresholdMs: options.slowWakeThresholdMs ?? DEFAULT_SLOW_WAKE_MS,
+      flappingWindowMs: options.flappingWindowMs ?? DEFAULT_FLAPPING_WINDOW_MS,
+      flappingThreshold: options.flappingThreshold ?? DEFAULT_FLAPPING_THRESHOLD,
+      maxResourceSamples: options.maxResourceSamples ?? DEFAULT_MAX_RESOURCE_SAMPLES,
+      now,
+    };
+
+    const internetPlatform = inspectInternetAndPlatformLayer(resolvedOptions);
+    const serviceWorkerBridge = await inspectServiceWorkerBridgeLayerAsync(resolvedOptions);
+    const mcpTransport = inspectMcpTransportLayer(serviceWorkerBridge, resolvedOptions);
+
+    return assembleReport(startedPerf, now, internetPlatform, serviceWorkerBridge, mcpTransport);
+  } catch (err) {
+    return buildFallbackErrorReport(startedPerf, now, err);
   }
-
-  const lastPing =
-    recentPingSamplesMs.length > 0 ? recentPingSamplesMs[recentPingSamplesMs.length - 1]! : null;
-  const extensionChannel: ExtensionChannelLayerDiagnostic = {
-    layerStatus: contextValid ? 'ok' : 'critical',
-    contextValid,
-    contextInvalidated: !contextValid,
-    extensionId,
-    reachable: contextValid,
-    pingMs: lastPing,
-    swWakeupDelayed: Boolean(
-      lastPing !== null &&
-        lastPing >= (options?.swWakeupThresholdMs ?? DEFAULT_SW_WAKEUP_THRESHOLD_MS),
-    ),
-    channelZombieSuspected: false,
-    backgroundReportedConnected: null,
-    backgroundReportedStatus: null,
-    lastError: contextValid ? null : 'Extension context invalidated',
-    summary: contextValid
-      ? `Contexto de extensión activo${lastPing !== null ? ` (último ping ${lastPing}ms)` : ''}.`
-      : 'Contexto de extensión invalidado.',
-  };
-
-  const mcpTransport = inspectMcpTransportLayer(extensionChannel, {
-    flappingWindowMs: options?.flappingWindowMs,
-    now: capturedAt,
-  });
-
-  const synthesis = synthesizeDiagnostics(internetAndHost, extensionChannel, mcpTransport);
-
-  return {
-    capturedAt,
-    status: synthesis.status,
-    healthStatus: synthesis.status,
-    overallStatus: synthesis.status,
-    healthScore: synthesis.healthScore,
-    summary: synthesis.summary,
-    recommendations: synthesis.recommendations,
-    rootCause: synthesis.rootCause,
-    layers: {
-      internetAndHost,
-      extensionChannel,
-      mcpTransport,
-    },
-    internet: internetAndHost,
-    serviceWorkerChannel: extensionChannel,
-    mcpConnection: mcpTransport,
-  };
 }
 
 /**
- * Ejecuta acciones de autorrecuperación y mitigación no destructivas sobre el transporte
- * de red y el canal hacia el Service Worker MV3.
+ * Records an MCP connection transition in memory and persists it into
+ * `localStorage['mcp:connection-state']` for flapping/jitter correlation.
+ */
+export function recordMcpConnectionTransition(
+  state: 'connected' | 'disconnected' | 'reconnecting' | 'error',
+  reason?: string,
+  timestamp?: number,
+): void {
+  try {
+    const ts = safeNow(timestamp);
+    inMemoryTransitions.push({ timestamp: ts, state, reason });
+    if (inMemoryTransitions.length > MAX_STORED_TRANSITIONS) {
+      inMemoryTransitions.shift();
+    }
+
+    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+      let currentObj: Record<string, any> = {};
+      try {
+        const raw = localStorage.getItem(MCP_CONNECTION_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') currentObj = parsed;
+        }
+      } catch {
+        currentObj = {};
+      }
+
+      const history = Array.isArray(currentObj.history) ? currentObj.history : [];
+      history.push({ timestamp: ts, state, ...(reason ? { reason } : {}) });
+      while (history.length > MAX_STORED_TRANSITIONS) {
+        history.shift();
+      }
+
+      const updated = {
+        ...currentObj,
+        status: state,
+        isConnected: state === 'connected',
+        ...(state === 'connected' ? { lastConnectedAt: ts } : {}),
+        ...(reason ? { lastError: reason } : {}),
+        updatedAt: ts,
+        history,
+      };
+
+      localStorage.setItem(MCP_CONNECTION_STORAGE_KEY, JSON.stringify(updated));
+    }
+  } catch {
+    // Never throw from telemetry persistence
+  }
+}
+
+/**
+ * Non-destructive self-recovery (`heal` / `mitigate`).
+ * Attempts to wake a suspended Service Worker via `mcp:get-connection-status`,
+ * resynchronize split-brain MCP state, and trigger `mcp:force-reconnect` if the
+ * MCP transport is disconnected or flapping.
  */
 export async function healBridgeNetwork(
-  options?: BridgeNetworkHealOptions,
+  options: RunBridgeNetworkDiagnosticsOptions & { reason?: string } = {},
 ): Promise<BridgeNetworkHealResult> {
   const actionsTaken: string[] = [];
-  const reportBefore = await runBridgeNetworkDiagnostics();
-  const now = Date.now();
+  const beforeReport = await runBridgeNetworkDiagnostics(options);
+  const beforeStatus = beforeReport.status;
+
+  if (beforeStatus === 'ok' && !beforeReport.layers.mcpTransport.splitBrainDetected) {
+    return {
+      timestamp: safeNow(options.now),
+      attempted: false,
+      recovered: true,
+      // Empty on purpose: the watchdog copies these entries into its own list and treats a non-empty list as "a repair was applied". Nothing was done here; the explanation lives in `summary`.
+      actionsTaken: [],
+      beforeStatus,
+      afterStatus: beforeStatus,
+      summary: 'La red y el transporte MCP ya se encontraban en estado óptimo.',
+      report: beforeReport,
+    };
+  }
 
   try {
+    const swLayer = beforeReport.layers.serviceWorkerBridge;
+    const mcpLayer = beforeReport.layers.mcpTransport;
+    const chromeObj = typeof chrome !== 'undefined' ? chrome : (globalThis as any).chrome;
+    const runtime = chromeObj?.runtime;
+
+    // 1. Wake up suspended / zombie Service Worker or request authoritative MCP status
     if (
-      reportBefore.layers.mcpTransport.splitBrainDetected &&
-      reportBefore.layers.extensionChannel.backgroundReportedStatus
+      swLayer.runtimeAvailable &&
+      swLayer.extensionIdPresent &&
+      (!swLayer.pingSucceeded || mcpLayer.splitBrainDetected || mcpLayer.currentState !== 'connected')
     ) {
-      const realStatus = reportBefore.layers.extensionChannel.backgroundReportedStatus;
-      recordMcpConnectionStateTransition(realStatus, 'split_brain_sync');
-      actionsTaken.push(`Estado MCP en página sincronizado con el Service Worker (${realStatus}).`);
-    }
-
-    const shouldReconnect =
-      options?.forceReconnect ||
-      !reportBefore.layers.mcpTransport.isConnected ||
-      reportBefore.layers.mcpTransport.zombieTransportSuspected;
-
-    if (shouldReconnect && reportBefore.layers.extensionChannel.contextValid) {
-      if (now - lastHealReconnectAt >= HEAL_RECONNECT_COOLDOWN_MS || options?.forceReconnect) {
-        lastHealReconnectAt = now;
-        recordMcpConnectionStateTransition(
-          'reconnecting',
-          options?.reason || 'network_self_heal',
-        );
-
-        if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function') {
-          document.dispatchEvent(new CustomEvent('mcp:force-reconnect'));
-        }
-
-        if (typeof chrome !== 'undefined' && typeof chrome.runtime?.sendMessage === 'function') {
-          await new Promise<void>(resolve => {
-            const timer = setTimeout(resolve, 2500);
-            try {
-              chrome.runtime.sendMessage(
-                {
-                  type: 'mcp:force-reconnect',
-                  payload: { reason: options?.reason || 'bridgeNetworkDiagnostics.heal' },
-                  origin: 'content',
-                  timestamp: Date.now(),
+      actionsTaken.push('Enviando solicitud mcp:get-connection-status al Service Worker MV3.');
+      try {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => resolve(), options.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS);
+          try {
+            runtime.sendMessage(
+              {
+                type: 'mcp:get-connection-status',
+                origin: 'content',
+                timestamp: Date.now(),
+                payload: {
+                  reason: options.reason || 'auto_heal',
                 },
-                (resp: any) => {
-                  clearTimeout(timer);
-                  const connected = Boolean(resp?.payload?.isConnected ?? resp?.isConnected);
-                  if (connected) {
-                    recordMcpConnectionStateTransition('connected', 'heal_reconnect_ok');
+              },
+              (resp: any) => {
+                clearTimeout(timer);
+                const isConn = extractBackgroundMcpConnected(resp);
+                if (typeof isConn === 'boolean') {
+                  recordMcpConnectionTransition(
+                    isConn ? 'connected' : 'disconnected',
+                    'Synced from background Service Worker',
+                  );
+                  if (typeof window !== 'undefined') {
+                    window.__mcpConnectionStatus = isConn ? 'connected' : 'disconnected';
                   }
-                  resolve();
-                },
-              );
-            } catch {
-              clearTimeout(timer);
-              resolve();
-            }
-          });
-        }
-        actionsTaken.push('Solicitada reconexión limpia del transporte MCP hacia el Service Worker.');
-      } else {
-        actionsTaken.push(
-          'Reconexión MCP omitida por ventana de enfriamiento antitormenta (protección contra flapping).',
-        );
+                  actionsTaken.push(
+                    `Estado MCP resincronizado desde Service Worker: ${isConn ? 'connected' : 'disconnected'}.`,
+                  );
+                }
+                resolve();
+              },
+            );
+          } catch {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      } catch {
+        // Ignore wake error
       }
     }
 
-    if (
-      typeof performance !== 'undefined' &&
-      typeof performance.clearResourceTimings === 'function' &&
-      reportBefore.layers.internetAndHost.resources.inspectedCount >= 150
-    ) {
-      performance.clearResourceTimings();
-      actionsTaken.push('Buffer PerformanceResourceTiming compactado para priorizar métricas frescas.');
+    // 2. Reconcile local split-brain if background was already known
+    if (mcpLayer.splitBrainDetected && typeof swLayer.backgroundMcpConnected === 'boolean') {
+      const authoritative = swLayer.backgroundMcpConnected ? 'connected' : 'disconnected';
+      recordMcpConnectionTransition(authoritative, 'Split-brain reconciliation');
+      if (typeof window !== 'undefined') {
+        window.__mcpConnectionStatus = authoritative;
+      }
+      actionsTaken.push(
+        `Divergencia split-brain corregida en almacenamiento local hacia estado '${authoritative}'.`,
+      );
     }
-  } catch (err) {
-    actionsTaken.push(
-      `Mitigación parcial con aviso: ${err instanceof Error ? err.message : String(err)}`,
-    );
+
+    // 3. Request non-destructive MCP reconnect via real background handler `mcp:force-reconnect`
+    if (
+      swLayer.runtimeAvailable &&
+      swLayer.extensionIdPresent &&
+      (mcpLayer.currentState === 'disconnected' ||
+        mcpLayer.currentState === 'error' ||
+        mcpLayer.flappingDetected)
+    ) {
+      actionsTaken.push('Solicitando reconexión controlada (mcp:force-reconnect) al Service Worker.');
+      try {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => resolve(), options.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS);
+          try {
+            runtime.sendMessage(
+              {
+                type: 'mcp:force-reconnect',
+                origin: 'content',
+                timestamp: Date.now(),
+                payload: {
+                  reason: options.reason || 'network_self_diagnostics_heal',
+                },
+              },
+              (resp: any) => {
+                clearTimeout(timer);
+                const isConn = extractBackgroundMcpConnected(resp);
+                if (isConn === true) {
+                  recordMcpConnectionTransition('connected', 'Reconnected via mcp:force-reconnect');
+                  if (typeof window !== 'undefined') {
+                    window.__mcpConnectionStatus = 'connected';
+                  }
+                }
+                resolve();
+              },
+            );
+          } catch {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      } catch {
+        // Ignore
+      }
+    }
+  } catch {
+    // Never throw during self-healing
   }
 
-  if (actionsTaken.length === 0) {
-    actionsTaken.push(
-      'Verificación de red completada sin anomalías que requieran reconexión forzada.',
-    );
-  }
+  const afterReport = await runBridgeNetworkDiagnostics(options);
+  const afterStatus = afterReport.status;
+  const recovered =
+    afterStatus === 'ok' || (beforeStatus === 'critical' && afterStatus === 'warning');
 
-  const reportAfter = await runBridgeNetworkDiagnostics();
   return {
-    healedAt: Date.now(),
+    timestamp: safeNow(options.now),
+    attempted: true,
+    recovered,
     actionsTaken,
-    reportBefore,
-    reportAfter,
+    beforeStatus,
+    afterStatus,
+    summary: recovered
+      ? `Auto-recuperación exitosa: el estado pasó de ${beforeStatus.toUpperCase()} a ${afterStatus.toUpperCase()}.`
+      : `Auto-recuperación ejecutada (${actionsTaken.length} acciones), pero persiste estado ${afterStatus.toUpperCase()}.`,
+    report: afterReport,
   };
 }
 
-export const mitigateBridgeNetworkAnomaly = healBridgeNetwork;
+let lastObservedMcpState: 'connected' | 'disconnected' | 'reconnecting' | 'error' | null = null;
+let lastObservedMcpStateAt = 0;
+let eventBusSubscriptionInstalled = false;
+const DUPLICATE_TRANSITION_WINDOW_MS = 1500;
 
 /**
- * Instala listeners pasivos para registrar automáticamente transiciones de
- * `mcp:connection-state`, cambios online/offline y registrar el objeto global
- * `window.__openmcpNetworkDiagnostics`.
+ * Shared entry point for passively observed MCP transitions (runtime messages and eventBus).
+ * The same transition can be delivered by several sources (store, mcp-client, background broadcast),
+ * so duplicates are dropped to avoid inflating the flapping counter.
+ * Returns true when the transition was recorded.
  */
-export function registerBridgeNetworkDiagnosticsOnWindow(): void {
-  if (typeof window === 'undefined') return;
+export function recordObservedMcpTransition(
+  state: 'connected' | 'disconnected' | 'reconnecting' | 'error',
+  reason?: string,
+  timestamp?: number,
+): boolean {
+  try {
+    const ts = safeNow(timestamp);
+    const isDuplicate =
+      lastObservedMcpState === state &&
+      (state === 'connected' || Math.abs(ts - lastObservedMcpStateAt) < DUPLICATE_TRANSITION_WINDOW_MS);
+    if (isDuplicate) return false;
+    lastObservedMcpState = state;
+    lastObservedMcpStateAt = ts;
+    recordMcpConnectionTransition(state, reason, ts);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-  (window as any).__openmcpNetworkDiagnostics = {
-    inspect: runBridgeNetworkDiagnostics,
-    inspectSync: inspectBridgeNetworkQuickSnapshot,
+/**
+ * Registers `window.__openmcpNetworkDiagnostics` and attaches passive listeners
+ * to track online/offline events and MCP connection transitions.
+ */
+export function installBridgeNetworkDiagnostics(): OpenMcpNetworkDiagnosticsNamespace {
+  const api: OpenMcpNetworkDiagnosticsNamespace = {
+    inspect: inspectBridgeNetworkDiagnosticsSync,
+    inspectAsync: runBridgeNetworkDiagnostics,
     heal: healBridgeNetwork,
-    mitigate: mitigateBridgeNetworkAnomaly,
-    recordTransition: recordMcpConnectionStateTransition,
-    getHistory: getMcpConnectionHistorySnapshot,
+    mitigate: healBridgeNetwork,
+    getLastReport: () => lastReport,
+    recordConnectionTransition: recordMcpConnectionTransition,
+    getHistory: () => [...diagnosticHistory],
   };
 
-  if (observersAttached) return;
-  observersAttached = true;
+  try {
+    if (typeof window !== 'undefined') {
+      window.__openmcpNetworkDiagnostics = api;
+    }
+  } catch {
+    // Ignore window assignment issues in restricted sandboxes
+  }
 
   try {
-    window.addEventListener('mcp:connection-status-changed', (ev: Event) => {
-      const detail = (ev as CustomEvent)?.detail ?? {};
-      const status =
-        detail.status ??
-        detail.state ??
-        (detail.isConnected === true
-          ? 'connected'
-          : detail.isConnected === false
-            ? 'disconnected'
-            : undefined);
-      if (status) {
-        recordMcpConnectionStateTransition(
-          String(status),
-          detail.error || 'event:mcp:connection-status-changed',
-        );
-      }
-    });
-
-    window.addEventListener('mcp:connection-state', (ev: Event) => {
-      const detail = (ev as CustomEvent)?.detail ?? {};
-      const status = detail.status ?? detail.state;
-      if (status) {
-        recordMcpConnectionStateTransition(
-          String(status),
-          detail.reason || 'event:mcp:connection-state',
-        );
-      }
-    });
-
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('mcp:force-reconnect', () => {
-        recordMcpConnectionStateTransition('reconnecting', 'event:mcp:force-reconnect');
-      });
-    }
-
-    if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
-      chrome.runtime.onMessage.addListener((message: any) => {
+    const chromeObj = typeof chrome !== 'undefined' ? chrome : (globalThis as any).chrome;
+    if (chromeObj?.runtime?.onMessage && typeof chromeObj.runtime.onMessage.addListener === 'function') {
+      chromeObj.runtime.onMessage.addListener((message: any) => {
         try {
+          if (!message || typeof message !== 'object') return;
           if (
-            message?.type === 'connection:status-changed' ||
-            message?.type === 'mcp:connection-status-changed'
+            message.type === 'mcp:connection-status-changed' ||
+            message.type === 'mcp:status-changed' ||
+            message.type === 'connection:status-changed'
           ) {
-            const payload = message.payload ?? {};
-            const status =
-              payload.status ??
-              (typeof payload.isConnected === 'boolean'
-                ? payload.isConnected
-                  ? 'connected'
-                  : 'disconnected'
-                : undefined);
-            if (status) {
-              recordMcpConnectionStateTransition(
-                String(status),
-                payload.error || `runtime:${message.type}`,
+            const payload = message.payload ?? message;
+            const normalized = normalizeMcpState(payload);
+            if (normalized) {
+              recordObservedMcpTransition(
+                normalized,
+                typeof payload.error === 'string' ? payload.error : undefined,
               );
+              if (typeof window !== 'undefined') {
+                window.__mcpConnectionStatus = normalized;
+              }
             }
           }
         } catch {
-          // Ignorar errores en listener pasivo
+          // Ignore passive listener errors
         }
       });
     }
-
-    const currentWinStatus = (window as any).__mcpConnectionStatus;
-    if (typeof currentWinStatus === 'string') {
-      lastKnownWindowMcpStatus = currentWinStatus;
-      recordMcpConnectionStateTransition(currentWinStatus, 'initial_window_status');
-    }
-    window.setInterval(() => {
-      try {
-        const nextStatus = (window as any).__mcpConnectionStatus;
-        if (typeof nextStatus === 'string' && nextStatus !== lastKnownWindowMcpStatus) {
-          lastKnownWindowMcpStatus = nextStatus;
-          recordMcpConnectionStateTransition(nextStatus, 'window_status_poll');
-        }
-      } catch {
-        // Ignorar
-      }
-    }, 2000);
   } catch {
-    // Nunca romper la inicialización de la página
+    // Ignore listener installation errors
   }
+
+  if (!eventBusSubscriptionInstalled) {
+    eventBusSubscriptionInstalled = true;
+    // Static import (not import()): the content script ships as a single IIFE, so a dynamic import could
+    // depend on chunking behaviour. index.ts already bundles this same eventBus statically.
+    try {
+      if (eventBus && typeof (eventBus as any).on === 'function') {
+        (eventBus as any).on('connection:status-changed', (data: any) => {
+          try {
+            const normalized = normalizeMcpState(data?.status);
+            if (normalized) {
+              recordObservedMcpTransition(
+                normalized,
+                typeof data?.error === 'string' ? data.error : undefined,
+              );
+            }
+          } catch {
+            // Passive listener: never throw into the event bus
+          }
+        });
+      } else {
+        eventBusSubscriptionInstalled = false;
+      }
+    } catch {
+      eventBusSubscriptionInstalled = false;
+    }
+  }
+
+  return api;
 }
 
-if (typeof window !== 'undefined') {
-  registerBridgeNetworkDiagnosticsOnWindow();
+// Auto-register on module load in browser / content-script environments
+try {
+  if (typeof window !== 'undefined') {
+    installBridgeNetworkDiagnostics();
+  }
+} catch {
+  // Never fail module evaluation
 }

@@ -12,6 +12,7 @@
 
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { resetWebInstanceRegistry } from '../WebInstanceRegistry.js'
+import type { ExecutionDiagnosticEvent } from '../ExecutionDiagnostics.js'
 
 // ─── Mock controls ───────────────────────────────────────────────────────────
 
@@ -33,12 +34,12 @@ const mockStampControl = {
 }
 
 const mockExecutionActivity = {
-  events: [] as Array<Record<string, unknown>> | null,
+  events: [] as ExecutionDiagnosticEvent[] | null,
 }
 const mockConversationSnapshot = {
   agentId: 'agent-1',
   available: true,
-  messages: [{ role: 'assistant', text: 'Respuesta de prueba' }],
+  messages: [{ role: 'assistant' as const, text: 'Respuesta de prueba' }],
   truncated: false,
 }
 

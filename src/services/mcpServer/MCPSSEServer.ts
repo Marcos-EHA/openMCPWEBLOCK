@@ -32,6 +32,10 @@ import {
 import { URL } from 'url'
 import { getOpenWeblockCoreTools } from './ToolAdapter.js'
 import { getSentinelMCPTools } from './SentinelMCPTools.js'
+import {
+  getBridgeDiagnosticsMCPTools,
+  getCompactBridgeDiagnosticsMetadata,
+} from './BridgeDiagnosticsMCPTools.js'
 import { MCP_PORT } from './mcpPort.js'
 import { sharedActivityJournal } from '../observability/SharedActivityJournal.js'
 import { initializeSharedActivitySources } from '../observability/SharedActivitySources.js'
@@ -92,7 +96,7 @@ export interface ToolDefinition {
   name: string
   description: string
   inputSchema: Record<string, unknown>  // JSON Schema format
-  execute: (args: Record<string, unknown>) => Promise<
+  execute: (args: Record<string, unknown>, context?: { signal?: AbortSignal }) => Promise<
     string | Pick<CallToolResult, 'content' | 'isError'>
   >
 }
@@ -161,6 +165,7 @@ export class MCPSSEServer {
     this.registerTools([
       ...getOpenWeblockCoreTools() as unknown as ToolDefinition[],
       ...getSentinelMCPTools(),
+      ...getBridgeDiagnosticsMCPTools(),
       ...getWorkspaceContextMCPTools() as ToolDefinition[],
     ])
   }
@@ -396,7 +401,7 @@ export class MCPSSEServer {
     })
 
     // Handle tools/call
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name, arguments: args } = request.params
       const inputArgs = args && typeof args === 'object' && !Array.isArray(args)
         ? args as Record<string, unknown>
@@ -531,7 +536,26 @@ export class MCPSSEServer {
             },
           })
         }
-        result = await tool.execute(callArgs)
+        const progressToken = extra?._meta?.progressToken ?? request.params._meta?.progressToken
+        let progressTick = 0
+        const progressHeartbeat = progressToken !== undefined && typeof extra?.sendNotification === 'function'
+          ? setInterval(() => {
+              progressTick += 1
+              void extra.sendNotification({
+                method: 'notifications/progress',
+                params: {
+                  progressToken,
+                  progress: progressTick,
+                  message: `Running ${name} (${Math.round((Date.now() - startedAt) / 1000)}s)`,
+                },
+              } as any).catch(() => undefined)
+            }, 5000)
+          : undefined
+        try {
+          result = await tool.execute(callArgs, { signal: extra?.signal })
+        } finally {
+          if (progressHeartbeat !== undefined) clearInterval(progressHeartbeat)
+        }
         if (issuedAccess) {
           const participant = typeof result === 'string' ? JSON.parse(result) : result
           result = JSON.stringify({
@@ -663,7 +687,34 @@ export class MCPSSEServer {
         }
       }
       if (typeof result !== 'string') return result
-      return { content: [{ type: 'text', text: result }] }
+      let finalResultText = result
+      if (
+        !name.startsWith('bridge_') &&
+        finalResultText.startsWith('{') &&
+        finalResultText.endsWith('}')
+      ) {
+        try {
+          const candidateInstanceId =
+            typeof callArgs.instanceId === 'string'
+              ? callArgs.instanceId
+              : typeof callArgs.agentId === 'string'
+                ? callArgs.agentId
+                : undefined
+          const bridgeMeta = getCompactBridgeDiagnosticsMetadata(candidateInstanceId)
+          if (bridgeMeta) {
+            const parsed = JSON.parse(finalResultText)
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && !('_bridge_diagnostics' in parsed)) {
+              finalResultText = JSON.stringify({
+                ...parsed,
+                _bridge_diagnostics: bridgeMeta,
+              })
+            }
+          }
+        } catch {
+          // Never break execution for diagnostic metadata attachment.
+        }
+      }
+      return { content: [{ type: 'text', text: finalResultText }] }
     })
 
     return server

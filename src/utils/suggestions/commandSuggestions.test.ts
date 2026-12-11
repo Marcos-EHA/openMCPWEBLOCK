@@ -23,6 +23,7 @@ describe('MCP subcommand suggestions', () => {
     expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session add --platform chatx [nombre]')
     expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session add --platform kimi [nombre]')
     expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session add --platform arena [nombre]')
+    expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session add --platform useai [nombre]')
     expect(suggestions.map(item => item.displayText)).toContain('/mcp master-session remove <id>')
     expect(suggestions.map(item => item.displayText)).not.toContain('/mcp')
     expect(suggestions.every(item => Boolean(item.description))).toBe(true)
@@ -32,6 +33,13 @@ describe('MCP subcommand suggestions', () => {
     const suggestions = generateCommandSuggestions('/mcp set-mode w', [])
 
     expect(suggestions.map(item => item.displayText)).toEqual(['/mcp set-mode web'])
+  })
+
+  test('shows Use AI Master Session creation while typing the master-session command', () => {
+    const suggestions = generateCommandSuggestions('/mcp mas', [])
+
+    expect(suggestions.map(item => item.displayText))
+      .toContain('/mcp master-session add --platform useai [nombre]')
   })
 
   test('shows Master Session removal in the visible suggestions while typing its name', () => {
@@ -90,6 +98,8 @@ describe('MCP subcommand suggestions', () => {
     expect(suggestions.map(item => item.displayText))
       .toContain('/mcp master-session add --platform arena [nombre]')
     expect(suggestions.map(item => item.displayText))
+      .toContain('/mcp master-session add --platform useai [nombre]')
+    expect(suggestions.map(item => item.displayText))
       .toContain('/mcp master-session remove <id>')
   })
 
@@ -107,6 +117,13 @@ describe('MCP subcommand suggestions', () => {
       .toEqual(['/mcp master-session add --platform chatx [nombre]'])
   })
 
+  test('filters Use AI Master Session creation by platform while completing its command', () => {
+    const suggestions = generateCommandSuggestions('/mcp master-session add --platform u', [])
+
+    expect(suggestions.map(item => item.displayText))
+      .toEqual(['/mcp master-session add --platform useai [nombre]'])
+  })
+
   test('filters nested Master Session suggestions while typing the command', () => {
     const suggestions = generateCommandSuggestions('/mcp master-session a', [])
     expect(suggestions.map(item => item.displayText))
@@ -115,6 +132,8 @@ describe('MCP subcommand suggestions', () => {
       .toContain('/mcp master-session add --platform zai [nombre]')
     expect(suggestions.map(item => item.displayText))
       .toContain('/mcp master-session add --platform chatx [nombre]')
+    expect(suggestions.map(item => item.displayText))
+      .toContain('/mcp master-session add --platform useai [nombre]')
     expect(suggestions.map(item => item.displayText))
       .not.toContain('/mcp master-session status <id>')
   })

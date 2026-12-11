@@ -38,7 +38,11 @@ export function MasterSessionLaunchSetup({ onComplete }: Props) {
       try {
         const result = await openMasterSessionSource(sourceId)
         opened.push(
-          `${result.sourceName} (${result.sourceId}): ${result.authenticated ? 'authenticated' : 'open; sign-in required'}, ` +
+          `${result.sourceName} (${result.sourceId}): ${result.canConverse
+            ? source.platformId === 'useai'
+              ? 'Use AI composer available; authentication unverified'
+              : 'Arena Direct Chat disponible; autenticación no verificada'
+            : result.authenticated ? 'authenticated' : 'open; sign-in required'}, ` +
           `SuperAssistant ready, Master Session source ready, port ${result.debugPort}`,
         )
       } catch (caught) {
@@ -85,7 +89,7 @@ export function MasterSessionLaunchSetup({ onComplete }: Props) {
               value: source.id,
               description: `Open or reuse this persistent ${source.platformId} account profile on port ${source.debugPort}.`,
             }))}
-            onSubmit={values => { void openSelectedSources(values) }}
+            onSubmit={(values: string[]) => { void openSelectedSources(values) }}
             onCancel={() => onComplete('Master-only launch cancelled')}
             submitButtonText="Open selected"
             visibleOptionCount={Math.min(8, sources.length)}

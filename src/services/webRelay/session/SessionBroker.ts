@@ -23,6 +23,7 @@ import {
   type MasterSessionSource,
 } from './MasterSessionRegistry.js'
 import { isArenaDirectChatPath } from '../ArenaRoutes.js'
+import { ARENA_COMPOSER_CHECK_EXPRESSION } from '../ArenaDom.js'
 
 export interface SessionCookieParam {
   name: string
@@ -68,7 +69,8 @@ export function isMasterSessionReadyForConversation(
 ): boolean {
   return status.active &&
     status.debugPort !== null &&
-    (status.hasValidSession || (source.platformId === 'arena' && status.canConverse === true))
+    (status.hasValidSession ||
+      ((source.platformId === 'arena' || source.platformId === 'useai') && status.canConverse === true))
 }
 
 const DEFAULT_MASTER_SESSION_SOURCE = 'loco-verde'
@@ -86,9 +88,15 @@ const ALLOWED_COOKIE_DOMAINS_BY_PLATFORM = {
   chatx: ['chatx.ai'],
   kimi: ['kimi.ai'],
   arena: ['arena.ai'],
+  useai: [],
+  qwen: ['qwen.ai', 'chat.qwen.ai'],
+  deepseek: ['deepseek.com', 'chat.deepseek.com'],
+  gemini: ['google.com', 'gemini.google.com'],
+  grok: ['grok.com', 'x.com'],
+  perplexity: ['perplexity.ai'],
 } as const
 
-type MasterSessionPlatformId = 'chatgpt' | 'claude' | 'zai' | 'chatx' | 'kimi' | 'arena'
+type MasterSessionPlatformId = 'chatgpt' | 'claude' | 'zai' | 'chatx' | 'kimi' | 'arena' | 'useai' | 'qwen' | 'deepseek' | 'gemini' | 'grok' | 'perplexity'
 
 /**
  * Returns true if the domain belongs to ChatGPT / OpenAI.
@@ -156,7 +164,7 @@ export function classifyCookiesForPlatform(
       continue
     }
 
-    if ((platformId === 'claude' && cookie.name === 'sessionKey') ||
+    if ((platformId === 'claude' && cookie.name === 'sessionKey') || (platformId === 'arena' && /^arena-auth-prod-v\d+(?:\.\d+)?$/.test(cookie.name)) ||
       (platformId === 'kimi' && /(?:session|auth|token)/i.test(cookie.name) &&
         !/csrf/i.test(cookie.name))) {
       sessionCookies.push(cookie)
@@ -287,13 +295,147 @@ export async function getPageWsUrl(port: number, urlFilter?: string): Promise<st
   throw new Error(`No CDP page target found on http://127.0.0.1:${port}/json`)
 }
 
+async function checkArenaDirectChatReady(port: number): Promise<boolean> {
+  const [targetsResp, browserWsUrl] = await Promise.all([
+    fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(3000) }),
+    fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })
+      .then(async r => r.ok ? ((await r.json() as { webSocketDebuggerUrl?: string })?.webSocketDebuggerUrl) : undefined)
+      .catch(() => undefined),
+  ])
+  if (!targetsResp.ok) {
+    throw new Error(`Failed to fetch /json from port ${port}: HTTP ${targetsResp.status}`)
+  }
+  const targets = (await targetsResp.json()) as Array<{
+    id?: string
+    type: string
+    url?: string
+    webSocketDebuggerUrl?: string
+  }>
+  const pageTarget = targets.find(t => t.type === 'page' && t.url && t.url.includes('arena.ai'))
+  if (!pageTarget?.url) return false
+
+  try {
+    const parsedUrl = new URL(pageTarget.url)
+    if (parsedUrl.hostname !== 'arena.ai' && !parsedUrl.hostname.endsWith('.arena.ai')) return false
+    if (!isArenaDirectChatPath(parsedUrl.pathname)) return false
+  } catch {
+    return false
+  }
+
+  if (browserWsUrl && pageTarget.id) {
+    const ws = new WebSocket(browserWsUrl)
+    let nextId = 1
+    let sessionId: string | undefined
+    const send = (method: string, params: Record<string, unknown> = {}, sid?: string, timeoutMs = 1500): Promise<any> =>
+      new Promise((resolve, reject) => {
+        const id = nextId++
+        const timer = setTimeout(() => {
+          ws.off('message', onMsg)
+          reject(new Error(`CDP ${method} timed out`))
+        }, timeoutMs)
+        const onMsg = (raw: Buffer | string) => {
+          try {
+            const msg = JSON.parse(raw.toString())
+            if (msg.id === id && (!sid || msg.sessionId === sid)) {
+              clearTimeout(timer)
+              ws.off('message', onMsg)
+              if (msg.error) reject(new Error(msg.error.message || 'CDP error'))
+              else resolve(msg.result)
+            }
+          } catch { /* ignore */ }
+        }
+        ws.on('message', onMsg)
+        ws.send(JSON.stringify({ id, method, params, ...(sid ? { sessionId: sid } : {}) }))
+      })
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Browser WS connect timeout')), 2000)
+        ws.once('open', () => { clearTimeout(timer); resolve() })
+        ws.once('error', err => { clearTimeout(timer); reject(err) })
+      })
+      const attachRes = await send('Target.attachToTarget', { targetId: pageTarget.id, flatten: true }, undefined, 1500)
+      if (typeof attachRes?.sessionId === 'string' && attachRes.sessionId) {
+        sessionId = attachRes.sessionId
+      }
+      // Wake Blink renderer scheduling on occluded/minimized windows (visibilityState === 'hidden')
+      await send('DOM.getDocument', { depth: 0 }, sessionId, 1000).catch(() => undefined)
+      try {
+        const evalRes = await send(
+          'Runtime.evaluate',
+          { expression: ARENA_COMPOSER_CHECK_EXPRESSION, returnByValue: true },
+          sessionId,
+          1200,
+        )
+        if (typeof evalRes?.result?.value === 'boolean') {
+          return evalRes.result.value
+        }
+      } catch {
+        // If V8 is busy rendering an active /c/<id> conversation, Direct Chat is active
+        const pathname = new URL(pageTarget.url).pathname.replace(/\/+$/, '')
+        if (/^\/c\/[^/]+$/.test(pathname)) return true
+      }
+      return false
+    } finally {
+      if (sessionId) {
+        try {
+          ws.send(JSON.stringify({ id: 999999, method: 'Target.detachFromTarget', params: { sessionId } }))
+        } catch { /* ignore */ }
+      }
+      try {
+        ws.removeAllListeners()
+        ws.close()
+      } catch { /* ignore */ }
+    }
+  }
+
+  const wsUrl = pageTarget.webSocketDebuggerUrl || (await getPageWsUrl(port, 'arena.ai'))
+  const result = await sendCdpCommand<{ result?: { value?: boolean } }>(
+    wsUrl,
+    'Runtime.evaluate',
+    { expression: ARENA_COMPOSER_CHECK_EXPRESSION, returnByValue: true },
+    3000,
+  )
+  return result?.result?.value === true
+}
+
+export const USEAI_COMPOSER_CHECK_EXPRESSION = `(() => {
+  const hostname = location.hostname.toLowerCase();
+  if ((hostname !== 'use.ai' && !hostname.endsWith('.use.ai')) ||
+      !/^\\/[a-z]{2}(?:-[a-z]{2})?(?:\\/|$)/i.test(location.pathname)) {
+    return false;
+  }
+  const input = document.querySelector(
+    'textarea[data-testid="guest-shell-textarea"], ' +
+    'textarea[placeholder*="Use AI" i], textarea[placeholder*="Pregúntale" i], ' +
+    'textarea[placeholder*="Ask" i], textarea[aria-label*="Use AI" i], ' +
+    '[role="textbox"][contenteditable="true"]'
+  );
+  if (!input || input.disabled || input.readOnly) return false;
+  const bounds = input.getBoundingClientRect();
+  const style = getComputedStyle(input);
+  return bounds.width > 0 && bounds.height > 0 &&
+    style.display !== 'none' && style.visibility !== 'hidden';
+})()`
+
+export async function checkUseAIComposerReady(port: number): Promise<boolean> {
+  const wsUrl = await getPageWsUrl(port, 'use.ai')
+  const result = await sendCdpCommand<{ result?: { value?: unknown } }>(
+    wsUrl,
+    'Runtime.evaluate',
+    { expression: USEAI_COMPOSER_CHECK_EXPRESSION, returnByValue: true },
+    3000,
+  )
+  return result?.result?.value === true
+}
+
 /**
  * Check if a debug port is currently answering CDP requests.
  */
 export async function isPortActive(port: number): Promise<boolean> {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
-      signal: AbortSignal.timeout(800),
+      signal: AbortSignal.timeout(1500),
     })
     return res.ok
   } catch {
@@ -341,20 +483,45 @@ function execFileOutput(file: string, args: string[], timeout: number): Promise<
   })
 }
 
+let cachedNetstatPromise: Promise<string> | null = null
+let cachedNetstatExpiresAt = 0
+const pidCommandLineCache = new Map<string, string>()
+
+function getCachedWindowsNetstat(): Promise<string> {
+  const now = Date.now()
+  if (cachedNetstatPromise && now < cachedNetstatExpiresAt) {
+    return cachedNetstatPromise
+  }
+  cachedNetstatExpiresAt = now + 1500
+  cachedNetstatPromise = execFileOutput('netstat.exe', ['-ano', '-p', 'tcp'], 5000).catch(error => {
+    cachedNetstatPromise = null
+    cachedNetstatExpiresAt = 0
+    throw error
+  })
+  return cachedNetstatPromise
+}
+
 async function getListeningProcessCommandLine(port: number): Promise<string> {
   if (process.platform === 'win32') {
-    const netstatOutput = await execFileOutput('netstat.exe', ['-ano', '-p', 'tcp'], 5000)
+    const netstatOutput = await getCachedWindowsNetstat()
     const ownerPid = getListeningPid(netstatOutput, port)
     if (!ownerPid) return ''
+    const cachedCommandLine = pidCommandLineCache.get(ownerPid)
+    if (cachedCommandLine) return cachedCommandLine
 
     const script =
       `$process = Get-CimInstance Win32_Process -Filter "ProcessId = ${ownerPid}"; ` +
       'if ($process) { $process.CommandLine }'
-    return execFileOutput(
+    const commandLine = await execFileOutput(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', script],
       15000,
     )
+    if (commandLine.trim()) {
+      if (pidCommandLineCache.size > 256) pidCommandLineCache.clear()
+      pidCommandLineCache.set(ownerPid, commandLine)
+    }
+    return commandLine
   }
 
   const pid = (await execFileOutput('lsof', ['-t', `-iTCP:${port}`, '-sTCP:LISTEN'], 5000))
@@ -404,7 +571,9 @@ export async function hasRestorableMasterPage(
         pageUrl.hostname.endsWith(`.${platformUrl.hostname}`)
       const routeMatches = platformId === 'arena'
         ? isArenaDirectChatPath(pageUrl.pathname)
-        : platformUrl.pathname === '/' || pageUrl.pathname === platformUrl.pathname
+        : platformId === 'useai'
+          ? /^\/[a-z]{2}(?:-[a-z]{2})?(?:\/|$)/i.test(pageUrl.pathname)
+          : platformUrl.pathname === '/' || pageUrl.pathname === platformUrl.pathname
       return hostnameMatches && routeMatches
     } catch {
       return false
@@ -508,6 +677,7 @@ function getWebPlatformUrl(platformId: MasterSessionPlatformId): string {
   if (platformId === 'chatx') return 'https://chatx.ai/es/gpt'
   if (platformId === 'kimi') return 'https://www.kimi.ai/'
   if (platformId === 'arena') return 'https://arena.ai/text/direct?model_a=max'
+  if (platformId === 'useai') return 'https://use.ai/es'
   return 'https://chatgpt.com/'
 }
 
@@ -604,30 +774,7 @@ export class SessionBroker {
     const source = getMasterSessionSource(sourceId)
     if (source.platformId === 'arena') {
       try {
-        const wsUrl = await getPageWsUrl(activePort, 'arena.ai')
-        const result = await sendCdpCommand<{ result?: { value?: boolean } }>(
-          wsUrl,
-          'Runtime.evaluate',
-          {
-            expression: `(() => {
-              const input = document.querySelector(
-                'form textarea[name="message"]'
-              );
-              if (location.hostname !== 'arena.ai' ||
-                  !(/^\\/c\\/[^/]+$/.test(location.pathname.replace(/\\/+$/, '')) ||
-                    location.pathname.replace(/\\/+$/, '') === '/text/direct') ||
-                  !(input instanceof HTMLTextAreaElement) || input.disabled || input.readOnly) {
-                return false;
-              }
-              const bounds = input.getBoundingClientRect();
-              const style = getComputedStyle(input);
-              return bounds.width > 0 && bounds.height > 0 &&
-                style.display !== 'none' && style.visibility !== 'hidden';
-            })()`,
-            returnByValue: true,
-          },
-        )
-        const canConverse = result?.result?.value === true
+        const canConverse = await checkArenaDirectChatReady(activePort)
         return {
           active: true,
           debugPort: activePort,
@@ -651,6 +798,35 @@ export class SessionBroker {
           cookieCount: 0,
           canConverse: false,
           reason: `Could not check Arena Direct Chat readiness: ${detail}`,
+        }
+      }
+    }
+    if (source.platformId === 'useai') {
+      try {
+        const canConverse = await checkUseAIComposerReady(activePort)
+        return {
+          active: true,
+          debugPort: activePort,
+          profileDir,
+          hasValidSession: false,
+          authenticationState: 'unverified',
+          cookieCount: 0,
+          canConverse,
+          reason: canConverse
+            ? 'Use AI composer is available; account authentication is not verified.'
+            : 'Use AI composer is not ready; open the Use AI chat page in the Master window.',
+        }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        return {
+          active: true,
+          debugPort: activePort,
+          profileDir,
+          hasValidSession: false,
+          authenticationState: 'unverified',
+          cookieCount: 0,
+          canConverse: false,
+          reason: `Could not check Use AI composer readiness: ${detail}`,
         }
       }
     }
@@ -705,30 +881,30 @@ export class SessionBroker {
           reason: `Could not verify Z.ai session: ${msg}`,
         }
       }
-      if (source.platformId === 'kimi') {
-        try {
-          const { verifyKimiAuth } = await import('./KimiAuthVerifier.js')
-          const result = await verifyKimiAuth(activePort)
-          return {
-            active: true,
-            debugPort: activePort,
-            profileDir,
-            hasValidSession: result.hasValidSession,
-            authenticationState: result.status,
-            cookieCount: result.cookieCount,
-            reason: result.reason,
-          }
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err)
-          return {
-            active: true,
-            debugPort: activePort,
-            profileDir,
-            hasValidSession: false,
-            authenticationState: 'unverified',
-            cookieCount: 0,
-            reason: `Could not verify Kimi session: ${msg}`,
-          }
+    }
+    if (source.platformId === 'kimi') {
+      try {
+        const { verifyKimiAuth } = await import('./KimiAuthVerifier.js')
+        const result = await verifyKimiAuth(activePort)
+        return {
+          active: true,
+          debugPort: activePort,
+          profileDir,
+          hasValidSession: result.hasValidSession,
+          authenticationState: result.status,
+          cookieCount: result.cookieCount,
+          reason: result.reason,
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return {
+          active: true,
+          debugPort: activePort,
+          profileDir,
+          hasValidSession: false,
+          authenticationState: 'unverified',
+          cookieCount: 0,
+          reason: `Could not verify Kimi session: ${msg}`,
         }
       }
     }
@@ -778,6 +954,12 @@ export class SessionBroker {
           : source.platformId === 'zai' ? 'chat.z.ai'
             : source.platformId === 'kimi' ? 'kimi.ai'
               : source.platformId === 'arena' ? 'arena.ai'
+                      : source.platformId === 'useai' ? 'use.ai'
+                : source.platformId === 'qwen' ? 'qwen.ai'
+                  : source.platformId === 'deepseek' ? 'deepseek.com'
+                    : source.platformId === 'gemini' ? 'gemini.google.com'
+                      : source.platformId === 'grok' ? 'grok.com'
+                        : source.platformId === 'perplexity' ? 'perplexity.ai'
               : 'chatgpt.com',
     )
 
@@ -794,6 +976,18 @@ export class SessionBroker {
                 ? ['https://www.kimi.ai']
                 : getMasterSessionSource(sourceId).platformId === 'arena'
                   ? ['https://arena.ai']
+                  : getMasterSessionSource(sourceId).platformId === 'useai'
+                    ? ['https://use.ai']
+                  : getMasterSessionSource(sourceId).platformId === 'qwen'
+                    ? ['https://chat.qwen.ai', 'https://qwen.ai']
+                    : getMasterSessionSource(sourceId).platformId === 'deepseek'
+                      ? ['https://chat.deepseek.com', 'https://deepseek.com']
+                      : getMasterSessionSource(sourceId).platformId === 'gemini'
+                        ? ['https://gemini.google.com']
+                        : getMasterSessionSource(sourceId).platformId === 'grok'
+                          ? ['https://grok.com', 'https://x.com']
+                          : getMasterSessionSource(sourceId).platformId === 'perplexity'
+                            ? ['https://www.perplexity.ai', 'https://perplexity.ai']
               : ['https://chatgpt.com', 'https://openai.com', 'https://auth.openai.com', 'https://auth0.openai.com']),
       ],
     })
@@ -812,15 +1006,18 @@ export class SessionBroker {
     platformId: MasterSessionPlatformId = 'chatgpt',
   ): Promise<SessionTransferResult> {
     const source = getMasterSessionSource(sourceId)
-    if (source.platformId === 'zai' || platformId === 'zai' ||
+    if (source.platformId === 'useai' || platformId === 'useai' ||
+      source.platformId === 'zai' || platformId === 'zai' ||
       source.platformId === 'chatx' || platformId === 'chatx' ||
       source.platformId === 'kimi' || platformId === 'kimi' ||
-      source.platformId === 'arena' || platformId === 'arena') {
+      false) { // arena habilitado: ya no se rechaza la transferencia
       return {
         ok: false,
         count: 0,
         hasSessionToken: false,
-        reason: source.platformId === 'arena' || platformId === 'arena'
+        reason: source.platformId === 'useai' || platformId === 'useai'
+          ? 'Use AI Master Session conversation is supported directly; cookie transfer to Relay is not enabled or verified.'
+          : source.platformId === 'arena' || platformId === 'arena'
           ? 'Arena.ai Master Session authentication transfer is not supported or verified.'
           : source.platformId === 'kimi' || platformId === 'kimi'
           ? 'Kimi Master Session authentication transfer is not supported or verified.'
@@ -912,14 +1109,14 @@ export class SessionBroker {
     relayPort: number,
     platformId: MasterSessionPlatformId = 'chatgpt',
   ): Promise<{ ok: boolean; count: number; hasSessionToken: boolean }> {
-    if (platformId === 'zai' || platformId === 'chatx' || platformId === 'kimi') {
+    if (platformId === 'useai' || platformId === 'zai' || platformId === 'chatx' || platformId === 'kimi') {
       return { ok: false, count: 0, hasSessionToken: false }
     }
     try {
       const relayWsUrl = await getPageWsUrl(relayPort)
       await sendCdpCommand(relayWsUrl, 'Network.enable')
       const result = await sendCdpCommand<{ cookies: SessionCookieParam[] }>(relayWsUrl, 'Network.getCookies', {
-        urls: platformId === 'claude'
+        urls: platformId === 'arena' ? ['https://arena.ai'] : platformId === 'claude'
           ? ['https://claude.ai']
           : ['https://chatgpt.com', 'https://openai.com', 'https://auth.openai.com'],
       })

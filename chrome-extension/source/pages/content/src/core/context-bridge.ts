@@ -172,7 +172,7 @@ class ContextBridge {
       } catch (error) {
         if (this.isExtensionContextValid) {
           this.isExtensionContextValid = false;
-          logger.error('[ContextBridge] Extension context invalidated:', error);
+          logger.debug('[ContextBridge] Extension context invalidated:', error);
           eventBus.emit('context:bridge-invalidated', {
             timestamp: now,
             error: error instanceof Error ? error.message : String(error)
@@ -530,7 +530,7 @@ class ContextBridge {
         excludeOrigin,
       });
     } catch (error) {
-      logger.error('[ContextBridge] Error broadcasting message:', error);
+      logger.debug('[ContextBridge] Error broadcasting message:', error);
 
       // Check if this is an extension context invalidation
       if (error instanceof Error &&

@@ -114,6 +114,49 @@ export function getBridgeScript(): string {
     return calls;
   }
 
+  // ─── JSONL Parser: SuperAssistant function_call_* events ──────
+  function parseJSONLFunctionCalls(text) {
+    var calls = [];
+    var callsById = Object.create(null);
+    var currentCall = null;
+    var lines = text.split(/\\r?\\n/);
+
+    for (var i = 0; i < lines.length; i++) {
+      var event;
+      try {
+        event = JSON.parse(lines[i]);
+      } catch(e) {
+        continue;
+      }
+
+      if (event.type === 'function_call_start' && event.name) {
+        var callId = event.call_id != null ? String(event.call_id) : ('jsonl_' + (++callCounter));
+        currentCall = {
+          id: callId,
+          name: event.name,
+          input: {},
+          complete: false
+        };
+        callsById[callId] = currentCall;
+        calls.push(currentCall);
+      } else if (event.type === 'parameter' && currentCall && event.key) {
+        currentCall.input[event.key] = event.value == null ? '' : event.value;
+      } else if (event.type === 'function_call_end') {
+        var endingCallId = event.call_id != null ? String(event.call_id) : null;
+        if (currentCall && (!endingCallId || endingCallId === currentCall.id)) {
+          currentCall.complete = true;
+          currentCall = null;
+        } else if (endingCallId && callsById[endingCallId]) {
+          callsById[endingCallId].complete = true;
+        }
+      }
+    }
+
+    return calls
+      .filter(function(call) { return call.complete; })
+      .map(function(call) { return { id: call.id, name: call.name, input: call.input }; });
+  }
+
   // ─── Main: Scan a text node for tool calls ────────────────────
   function extractToolCalls(text) {
     // Try SA's <function_calls> format first (most reliable)
@@ -125,6 +168,11 @@ export function getBridgeScript(): string {
     if (text.includes('<tool_use>')) {
       var calls2 = parseToolUseXML(text);
       if (calls2.length > 0) return calls2;
+    }
+    // Try SuperAssistant's JSONL event protocol
+    if (text.includes('"function_call_start"')) {
+      var jsonlCalls = parseJSONLFunctionCalls(text);
+      if (jsonlCalls.length > 0) return jsonlCalls;
     }
     // Try JSON format
     var calls3 = parseJSONFunctionCalls(text);
@@ -138,6 +186,13 @@ export function getBridgeScript(): string {
     var msgs = document.querySelectorAll(
       '[data-message-role="assistant"], ' +
       '[data-message-author-role="assistant"], ' +
+      '[data-role="assistant"], ' +
+      '[data-testid*="assistant-message"], ' +
+      '[data-testid*="model-response"], ' +
+      '[data-testid*="response"], ' +
+      '[class*="assistant-message"], ' +
+      '[class*="assistantMessage"], ' +
+      '[class*="response-content"], ' +
       '[data-assistant-markdown], ' +
       'article, ' +
       '.model-response-text, ' +

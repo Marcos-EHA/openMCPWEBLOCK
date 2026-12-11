@@ -17,6 +17,7 @@ export type SiteType =
   | 'perplexity'
   | 'chatgpt'
   | 'claude'
+  | 'useai'
   | 'arena'
   | 'grok'
   | 'zai'
@@ -585,6 +586,9 @@ export abstract class BaseSidebarManager {
    * Render the sidebar
    */
   protected render(): void {
+    if (this.shadowHost && !this.shadowHost.isConnected && document.body) {
+      document.body.appendChild(this.shadowHost);
+    }
     if (!this.root || !this.container) {
       logMessage('Cannot render: Root or container not available.');
       return;

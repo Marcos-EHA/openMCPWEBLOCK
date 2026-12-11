@@ -515,4 +515,18 @@ describe('SuperAssistant startup automation controls', () => {
       width: document.documentElement.style.getPropertyValue('--sidebar-width-mcp'),
     }))).toEqual({ collapsed: true, width: '56px' })
   })
+
+  test('skips clicking the compact composer button during startup when persisted preferences are already valid and skipPanelOpenWhenPersistedValid is enabled', async () => {
+    await installFixture({ enabled: true })
+    await runSAStartupAutomationControls(evaluate, {
+      platformId: 'arena',
+      configure: true,
+      timeoutMs: 1200,
+      pollIntervalMs: 40,
+      skipPanelOpenWhenPersistedValid: true,
+    })
+    expect((await stats()).opens).toBe(0)
+    expect((await stats()).closes).toBe(0)
+    expect(await page.$('.mcp-popover')).toBeNull()
+  })
 })

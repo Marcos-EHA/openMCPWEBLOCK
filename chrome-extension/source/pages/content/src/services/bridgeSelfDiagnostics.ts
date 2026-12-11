@@ -218,6 +218,14 @@ let lastSnapshotSignature = '';
 let lastLaunchHistorySyncAt = 0;
 let lastLaunchHistorySignature = '';
 let healthCache: { key: string; at: number; report: BridgeHealthReport } | null = null;
+// Call-flow parsing is the most expensive part of a probe (it runs the real parser over every block).
+// The result is reused while the DOM signature that matters for that scan stays unchanged.
+let lastCallFlowScan: {
+  signature: string;
+  complete: number;
+  rendered: number;
+  unrendered: number;
+} | null = null;
 // Newest conversation snapshot that throttling kept out of storage; flushed on pagehide so a reload never loses it.
 let pendingSnapshotWrite: { key: string; serialized: string } | null = null;
 
@@ -410,12 +418,11 @@ function runStorageWriteSelfTest(force = false): boolean {
 
 function isElementVisible(el: Element | null): el is HTMLElement {
   if (!(el instanceof HTMLElement) || !el.isConnected) return false;
+  // Layout read first: style is already computed for layout, so the computed-style check below is cheap.
+  // (The previous order forced a style recalc AND a layout recalc on every probe while typing.)
+  if (el.getClientRects().length === 0) return false;
   const style = window.getComputedStyle(el);
-  if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
-    return false;
-  }
-  const rect = el.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0;
+  return style.visibility !== 'hidden' && Number(style.opacity) !== 0;
 }
 
 function findVisibleElement(selector: string): HTMLElement | null {
@@ -564,6 +571,86 @@ export function inspectBridgeHealth(
   return report;
 }
 
+/**
+ * Newest <pre>/<code> blocks, found by walking the DOM backwards (O(tail), not O(conversation)).
+ * Only the tail matters: a call that still needs rendering belongs to the live turn, and the
+ * MutationObserver already owns the full history. This keeps probes cheap on long chats.
+ */
+function collectTailCallBlocks(root: Element, count = 80, budget = 8000): Element[] {
+  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  let node: Node | null = null;
+  for (let last = walker.lastChild(); last; last = walker.lastChild()) node = last;
+  const found: Element[] = [];
+  let inspected = 0;
+  while (node && node !== root && inspected < budget) {
+    inspected++;
+    const el = node as Element;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'pre' || (tag === 'code' && !el.closest('pre'))) {
+      found.push(el);
+      if (found.length === count) break;
+    }
+    node = walker.previousNode();
+  }
+  return found.reverse();
+}
+
+/**
+ * Counts complete call blocks in the live tail, reusing the previous result while the tail
+ * signature (recent text + rendered card count) is unchanged. The structural parser only runs
+ * on the bounded tail, never over the whole conversation.
+ */
+function scanCallFlow(): { completeCount: number; rendered: number; unrendered: number } {
+  const functionBlockCount = document.querySelectorAll('.function-block').length;
+  const signature = `${lastMainTextSnapshot}#${functionBlockCount}`;
+  if (lastCallFlowScan && lastCallFlowScan.signature === signature) {
+    return {
+      completeCount: lastCallFlowScan.complete,
+      rendered: lastCallFlowScan.rendered,
+      unrendered: lastCallFlowScan.unrendered,
+    };
+  }
+  let completeCount = 0;
+  let rendered = 0;
+  let unrendered = 0;
+  try {
+    const root = document.querySelector('main') || document.body;
+    if (root) {
+      for (const node of collectTailCallBlocks(root)) {
+        if (node.closest(USER_OR_RESULT_CONTAINER)) continue;
+        if (node.closest('.function-block')) {
+          completeCount++;
+          rendered++;
+          continue;
+        }
+        const text = node.textContent || '';
+        if (!text || isQuotedProtocolBlock(text)) continue;
+        let isCompleteCall = false;
+        try {
+          const info = containsFunctionCalls(node as HTMLElement);
+          isCompleteCall = Boolean(info.hasFunctionCalls && info.isComplete);
+        } catch {
+          isCompleteCall = false;
+        }
+        if (!isCompleteCall) continue;
+        completeCount++;
+        const blockId = node.getAttribute('data-block-id');
+        const hasCard = Boolean(
+          node.previousElementSibling?.classList.contains('function-block') ||
+            node.parentElement?.querySelector('.function-block') ||
+            (blockId && document.querySelector(`.function-block[data-block-id="${blockId}"]`)),
+        );
+        if (hasCard) rendered++;
+        else unrendered++;
+      }
+    }
+  } catch {
+    // Keep zero counts rather than break the page on a diagnostic probe.
+  }
+  lastCallFlowScan = { signature, complete: completeCount, rendered, unrendered };
+  return { completeCount, rendered, unrendered };
+}
+
 function computeBridgeHealth(connectionOverride: BridgeConnectionOverride | undefined, force: boolean): BridgeHealthReport {
   const now = Date.now();
   const msSinceLastDomTextChange = sampleConversationTextChange(force);
@@ -602,38 +689,15 @@ function computeBridgeHealth(connectionOverride: BridgeConnectionOverride | unde
         submitButton.hasAttribute('disabled')),
   );
 
-  // Call flow inspection (using the exact structural parser & container guards as MutationObserver)
-  const nodes = Array.from(document.querySelectorAll('pre, code'));
-  const completeCallNodes = nodes.filter(node => {
-    if (node.tagName.toLowerCase() === 'code' && node.closest('pre')) return false;
-    if (node.closest(USER_OR_RESULT_CONTAINER)) return false;
-    if (node.closest('.function-block')) return true;
-    const text = node.textContent || '';
-    if (!text || isQuotedProtocolBlock(text)) return false;
-    try {
-      const info = containsFunctionCalls(node as HTMLElement);
-      return Boolean(info.hasFunctionCalls && info.isComplete);
-    } catch {
-      return false;
-    }
-  });
-
-  let renderedCallBlocks = 0;
-  let unrenderedCallCandidates = 0;
-  for (const node of completeCallNodes) {
-    const blockId = node.getAttribute('data-block-id');
-    const hasCard = Boolean(
-      node.closest('.function-block') ||
-        node.previousElementSibling?.classList.contains('function-block') ||
-        node.parentElement?.querySelector('.function-block') ||
-        (blockId && document.querySelector(`.function-block[data-block-id="${blockId}"]`)),
-    );
-    if (hasCard) renderedCallBlocks++;
-    else unrenderedCallCandidates++;
-  }
+  // Call flow inspection (using the exact structural parser & container guards as MutationObserver).
+  // The scan is cached: the parser runs only when the DOM signature that matters for it changes.
+  const callFlowScan = scanCallFlow();
+  const completeCallCount = callFlowScan.completeCount;
+  let renderedCallBlocks = callFlowScan.rendered;
+  let unrenderedCallCandidates = callFlowScan.unrendered;
   renderedCallBlocks = Math.max(renderedCallBlocks, document.querySelectorAll('.function-block').length);
 
-  const hasCompletedToolCallInDom = completeCallNodes.length > 0;
+  const hasCompletedToolCallInDom = completeCallCount > 0;
   const activeStreamingCount = Math.max(
     streamingObservers ? streamingObservers.size : 0,
     typeof getActiveStreamIntervalCount === 'function' ? getActiveStreamIntervalCount() : 0,
@@ -798,7 +862,8 @@ function computeBridgeHealth(connectionOverride: BridgeConnectionOverride | unde
   // Storage self-test & historical contrast across reloads and other instance launches
   const storageSelfTestOk = runStorageWriteSelfTest(force);
   const pathnameHash = hashPathname(window.location.pathname || '/');
-  const mainTextLength = (document.querySelector('main')?.textContent || '').length;
+  // Never read `main.textContent`: it serializes the whole conversation on every probe. Use the sampled tail length instead.
+  const mainTextLength = lastMainTextSnapshot.length;
   const prevReloadSnap = readAndRecordConversationBootSnapshot({
     pathnameHash,
     stopButtonVisible,
@@ -944,9 +1009,9 @@ function computeBridgeHealth(connectionOverride: BridgeConnectionOverride | unde
       summary:
         unrenderedCallCandidates > 0
           ? `${unrenderedCallCandidates} llamada(s) completa(s) sin tarjeta visual .function-block`
-          : `Tarjetas renderizadas: ${renderedCallBlocks}/${completeCallNodes.length} · Streams activos: ${activeStreamingCount}`,
+          : `Tarjetas renderizadas: ${renderedCallBlocks}/${completeCallCount} · Streams activos: ${activeStreamingCount}`,
       details: [
-        `Bloques de llamada completos: ${completeCallNodes.length} · Renderizados: ${renderedCallBlocks} · Sin renderizar: ${unrenderedCallCandidates}`,
+        `Bloques de llamada completos: ${completeCallCount} · Renderizados: ${renderedCallBlocks} · Sin renderizar: ${unrenderedCallCandidates}`,
         `Streams en curso: ${activeStreamingCount} · Streams estancados: ${stalledStreamCount}`,
       ],
       canAutoHeal: unrenderedCallCandidates > 0,
@@ -990,6 +1055,11 @@ function computeBridgeHealth(connectionOverride: BridgeConnectionOverride | unde
     },
   ];
 
+  // What the deep network diagnostic found. It is folded into the global status and summary below, because the
+  // component card alone would otherwise say "degraded" while the badge and the summary say "all healthy".
+  let networkSeverity: DiagnosticSeverity = 'ok';
+  let networkSummary = '';
+
   // Dynamic enrichment from specialized parallel diagnostic subsystems (Network, Fluidity, Adapter Contract)
   try {
     const netSub = (window as any).__openmcpNetworkDiagnostics?.inspect?.();
@@ -1009,6 +1079,9 @@ function computeBridgeHealth(connectionOverride: BridgeConnectionOverride | unde
         }
         if (netSub.status === 'critical' || netSub.status === 'error') netComp.status = 'error';
         else if (netSub.status === 'warning' && netComp.status === 'ok') netComp.status = 'warning';
+        if (netSub.status === 'critical' || netSub.status === 'error') networkSeverity = 'error';
+        else if (netSub.status === 'warning') networkSeverity = 'warning';
+        if (typeof netSub.summary === 'string') networkSummary = netSub.summary.trim();
       }
     }
   } catch {
@@ -1056,14 +1129,26 @@ function computeBridgeHealth(connectionOverride: BridgeConnectionOverride | unde
     // Fault isolation
   }
 
+  // The badge and the summary must agree with the component cards: a degraded network can no longer read "all healthy".
+  // `issues` stays untouched on purpose: it drives the automatic repairs, and the network subsystem has its own heal.
+  const reportedStatus: DiagnosticSeverity =
+    overallStatus === 'error' || networkSeverity === 'error'
+      ? 'error'
+      : overallStatus === 'warning' || networkSeverity === 'warning'
+        ? 'warning'
+        : 'ok';
+  const networkNote =
+    networkSeverity !== 'ok'
+      ? `Red: ${networkSummary || 'el diagnóstico profundo de red detectó una degradación.'}`
+      : '';
   const summaryText =
     issues.length === 0
-      ? 'Autodiagnóstico completo: los 6 componentes y el contraste histórico están sanos.'
-      : issues.map(i => i.title).join(' · ');
+      ? networkNote || 'Autodiagnóstico completo: los 6 componentes y el contraste histórico están sanos.'
+      : [issues.map(i => i.title).join(' · '), networkNote].filter(Boolean).join(' · ');
 
   return {
     capturedAt: now,
-    overallStatus,
+    overallStatus: reportedStatus,
     summaryText,
     components,
     historicalContrast,
@@ -1089,7 +1174,7 @@ function computeBridgeHealth(connectionOverride: BridgeConnectionOverride | unde
       stuckGeneratingSuspected,
     },
     callFlow: {
-      completeCallCandidates: completeCallNodes.length,
+      completeCallCandidates: completeCallCount,
       renderedCallBlocks,
       unrenderedCallCandidates,
       activeStreamingCount,

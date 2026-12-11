@@ -20,7 +20,17 @@ function stdioConfig(scope: 'local' | 'project' | 'user' | 'enterprise', command
   }
 }
 
-function makeDependencies(overrides: Partial<McpDoctorDependencies> = {}): McpDoctorDependencies {
+type DependencyOverrides = {
+  [K in keyof McpDoctorDependencies]?: (...args: Parameters<McpDoctorDependencies[K]>) => unknown
+}
+
+// The doubles are partial on purpose (no MCP client, no memoize cache), so the cast to the real
+// dependency type happens once, here, instead of at every call site.
+function makeDependencies(overrides: DependencyOverrides = {}): McpDoctorDependencies {
+  return buildDoubles(overrides) as McpDoctorDependencies
+}
+
+function buildDoubles(overrides: DependencyOverrides): DependencyOverrides {
   return {
     getAllMcpConfigs: async () => ({ servers: {}, errors: [] }),
     getMcpConfigsByScope: () => ({ servers: {}, errors: [] }),

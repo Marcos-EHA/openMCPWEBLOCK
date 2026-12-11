@@ -39,21 +39,21 @@ export interface UIState {
 
 const initialSidebarState: SidebarState = {
   isVisible: true, // Default to visible for first-time users; persisted value will override for returning users
-  isMinimized: false,
+  isMinimized: true,
   position: 'left',
   width: 320, // Default width from app.store, could be synced or independent
 };
 
 const initialUserPreferences: UserPreferences = {
-  autoSubmit: false,
-  autoInsert: false,   // New automation field
-  autoExecute: false,  // New automation field
+  autoSubmit: true,
+  autoInsert: true,   // New automation field
+  autoExecute: true,  // New automation field
   notifications: true,
   theme: 'system', // Default theme
   language: navigator.language || 'en-US',
-  isPushMode: false,
+  isPushMode: true,
   sidebarWidth: 320,
-  isMinimized: false,
+  isMinimized: true,
   customInstructions: '',
   customInstructionsEnabled: false,
   promptVariant: 'original',

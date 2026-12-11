@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Box, Text } from '../../ink.js'
 import { Spinner } from '../../components/Spinner.js'
-import { getMasterSessionSource, getOrCreateMasterSessionSource, listMasterSessionSources, removeMasterSessionSource } from '../../services/webRelay/session/MasterSessionRegistry.js'
+import { getMasterSessionSource, getOrCreateMasterSessionSource, listMasterSessionSources, removeMasterSessionSource, resetMasterSessionProfile } from '../../services/webRelay/session/MasterSessionRegistry.js'
 import { openMasterSessionSource } from '../../services/webRelay/session/MasterSessionController.js'
 import { sendMasterSessionPrompt } from '../../services/webRelay/session/MasterSessionConversation.js'
 import { closeMasterSession, SessionBroker } from '../../services/webRelay/session/SessionBroker.js'
@@ -34,23 +34,29 @@ export function MasterSessionManager({ args, onComplete }: Props) {
           } catch (caught) {
             const preparationError = caught instanceof Error ? caught.message : String(caught)
             let recoveryGuidance =
-              `Comprueba el estado de la pestaña del perfil y vuelve a intentar con ` +
-              `/mcp master-session open ${source.id}.`
-            if (source.platformId === 'arena') {
+              created
+                ? `El perfil de Chrome se conserva porque la ventana puede seguir abierta. ` +
+                  `Reintenta con /mcp master-session open ${source.id}; si quieres borrar sus datos, ` +
+                  `usa /mcp master-session reset ${source.id}.`
+                : `Comprueba el estado de la pestaña del perfil y vuelve a intentar con ` +
+                  `/mcp master-session open ${source.id}. Si el problema persiste, ` +
+                  `usa /mcp master-session reset ${source.id} para limpiar credenciales.`
+            if (source.platformId === 'arena' || source.platformId === 'useai') {
               try {
                 const status = await SessionBroker.getInstance().getMasterStatus(source.id)
-                recoveryGuidance = status.canConverse
-                  ? `Arena Direct Chat está disponible; no se detectó un bloqueo del composer. ` +
+                const platformName = source.platformId === 'arena' ? 'Arena Direct Chat' : 'Use AI'
+                recoveryGuidance += status.canConverse
+                  ? ` ${platformName} está disponible; no se detectó un bloqueo del composer. ` +
                     `La interfaz SA pudo no haber terminado de montarse. Reintenta con ` +
-                    `/mcp master-session open ${source.id} o repite el comando add con ese mismo nombre.`
-                  : `No se pudo confirmar que el composer de Arena esté listo. Revisa si la pestaña sigue ` +
+                    `/mcp master-session open ${source.id}.`
+                  : ` No se pudo confirmar que el composer de ${platformName} esté listo. Revisa si la pestaña sigue ` +
                     `cargando o muestra un inicio de sesión/desafío; después reintenta con ` +
                     `/mcp master-session open ${source.id}.`
               } catch (statusError) {
                 const statusErrorMessage = statusError instanceof Error
                   ? statusError.message
                   : String(statusError)
-                recoveryGuidance += ` No se pudo comprobar el estado de Arena: ${statusErrorMessage}.`
+                recoveryGuidance += ` No se pudo comprobar el estado de ${source.platformId}: ${statusErrorMessage}.`
               }
             }
             throw new Error(
@@ -62,17 +68,32 @@ export function MasterSessionManager({ args, onComplete }: Props) {
           if (cancelled) return
           setMessage(
             `Fuente ${source.platformId} "${result.sourceName}" (${result.sourceId}) ${created ? 'registrada' : 'reutilizada'} con SuperAssistant listo en el puerto ${result.debugPort}. ` +
-            `Inicia sesión en esa ventana; luego ejecuta /mcp master-session status ${result.sourceId}.`,
+            `${result.canConverse
+              ? source.platformId === 'useai'
+                ? 'El composer de Use AI está disponible; la autenticación no se verifica.'
+                : 'Arena Direct Chat está disponible; la autenticación no se verifica por cookies.'
+              : 'Inicia sesión en esa ventana si la plataforma lo requiere.'} ` +
+            `Consulta /mcp master-session status ${result.sourceId} para verificarla.`,
           )
           return
         }
 
         if (action === 'open' && rest[0]) {
-          const result = await openMasterSessionSource(rest[0])
+          const sourceId = rest[0]
+          const source = getMasterSessionSource(sourceId)
+          const result = await openMasterSessionSource(sourceId)
           if (cancelled) return
+
+          // Smart post-open check: if the session opened but has no valid auth,
+          // inform the user about reset as a recovery option
+          let statusHint = ''
+          if (!result.authenticated && !result.canConverse) {
+            statusHint = ` No se detectó sesión válida. Si ves credenciales de un intento anterior fallido, ` +
+              `usa /mcp master-session reset ${sourceId} para limpiar el perfil y empezar de cero.`
+          }
           setMessage(
-            `Abierta la fuente ${getMasterSessionSource(result.sourceId).platformId} "${result.sourceName}" ` +
-            `(${result.sourceId}) con SuperAssistant listo en el puerto ${result.debugPort}.`,
+            `Abierta la fuente ${source.platformId} "${result.sourceName}" ` +
+            `(${result.sourceId}) con SuperAssistant listo en el puerto ${result.debugPort}.${statusHint}`,
           )
           return
         }
@@ -84,7 +105,20 @@ export function MasterSessionManager({ args, onComplete }: Props) {
           if (cancelled) return
           setMessage(
             `Fuente Master Session "${removed.name}" (${removed.id}) eliminada del registro. ` +
-            `Se cerró su ventana si estaba abierta; el perfil de Chrome se conserva en disco.`,
+            `Se cerró su ventana si estaba abierta y se borró su perfil de Chrome del disco.`,
+          )
+          return
+        }
+
+        if (action === 'reset' && rest[0]) {
+          const source = getMasterSessionSource(rest[0])
+          await closeMasterSession(source.id)
+          const reset = resetMasterSessionProfile(source.id)
+          if (cancelled) return
+          setMessage(
+            `Perfil de Chrome de "${reset.name}" (${reset.id}) limpiado. ` +
+            `Se conserva en el registro (${reset.platformId} :${reset.debugPort}). ` +
+            `Abre con /mcp master-session open ${reset.id} para iniciar sesión de nuevo.`,
           )
           return
         }
@@ -110,8 +144,10 @@ export function MasterSessionManager({ args, onComplete }: Props) {
           const source = listMasterSessionSources().find(item => item.id === rest[0])
           if (!source) throw new Error(`Unknown Master Session source "${rest[0]}".`)
           if (cancelled) return
-          const accountState = source.platformId === 'arena' && status.canConverse
-            ? 'Direct Chat disponible; autenticación no verificada'
+          const accountState = source.platformId === 'useai' && status.canConverse
+            ? 'composer disponible; autenticación no verificada'
+            : source.platformId === 'arena' && status.canConverse
+              ? 'Direct Chat disponible; autenticación no verificada'
             : status.hasValidSession ? 'cuenta autenticada' : status.reason ?? 'requiere inicio de sesión'
           setMessage(
             `${source.name} (${source.id}, ${source.platformId}): ${status.active ? 'Chrome abierto' : 'Chrome cerrado'}, ` +
@@ -131,8 +167,10 @@ export function MasterSessionManager({ args, onComplete }: Props) {
           ? 'No hay fuentes Master Session registradas.'
           : statuses.map(({ source, status }) =>
             `${source.name} (${source.id}, ${source.platformId}): ${status.active ? 'abierta' : 'cerrada'}, ` +
-            `${source.platformId === 'arena' && status.canConverse
-              ? 'Direct Chat disponible; autenticación no verificada'
+            `${source.platformId === 'useai' && status.canConverse
+              ? 'composer disponible; autenticación no verificada'
+              : source.platformId === 'arena' && status.canConverse
+                ? 'Direct Chat disponible; autenticación no verificada'
               : status.hasValidSession ? 'autenticada' : status.reason ?? 'requiere inicio de sesión'}, ` +
             `puerto ${status.debugPort ?? source.debugPort}`,
           ).join('\n'))

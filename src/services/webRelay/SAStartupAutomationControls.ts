@@ -26,7 +26,11 @@ const DOM_HELPERS = `
   const button = all(${JSON.stringify(SA_COMPOSER_BUTTON_SELECTOR)}).find(visible) || null;
 `
 
-function inspectionScript(configure: boolean, allowOpenPanel: boolean): string {
+function inspectionScript(
+  configure: boolean,
+  allowOpenPanel: boolean,
+  skipPanelOpenWhenPersistedValid = false,
+): string {
   return `(async () => {
     ${DOM_HELPERS}
     let state = {};
@@ -121,8 +125,53 @@ function inspectionScript(configure: boolean, allowOpenPanel: boolean): string {
       rendered
     };
 
+    const compactLayoutIsStale = minimized && visible(sidebar) &&
+      sidebarInlineWidth <= 56.5 && sidebarComputedWidth <= 56.5 &&
+      (!rootCollapsed || pushLayoutWidth !== '56px');
+    const persistedAutomationValid = persisted.storageReadable && persisted.mcpEnabled &&
+      persisted.autoInsert && persisted.autoSubmit && persisted.autoExecute && sidebarPreferencesValid;
+    const buttonActive = Boolean(button && !button.disabled && !button.classList.contains('inactive'));
+
     // Recheck after every render. An expanded button may still be mounting its portal.
     if (!popover) {
+      if (${JSON.stringify(skipPanelOpenWhenPersistedValid)} && persistedAutomationValid && buttonActive) {
+        if (rendered.pushContentMode === true && compactLayoutIsStale) {
+          const manager = window.activeSidebarManager;
+          if (manager && typeof manager.setPushContentMode === 'function') {
+            manager.setPushContentMode(true, 56, true);
+            observation.action = 'apply-compact-push-layout';
+          }
+          return observation;
+        }
+        if (${JSON.stringify(configure)}) {
+          if (rendered.pushContentMode === false && rendered.pushContentModeVisible &&
+              push && !push.disabled && push.getAttribute('aria-disabled') !== 'true') {
+            push.click();
+            observation.action = 'enable-isPushMode';
+            return observation;
+          }
+          if (persisted.sidebarVisible && !rendered.sidebarVisible) {
+            const manager = window.activeSidebarManager;
+            if (manager && typeof manager.show === 'function') {
+              await manager.show();
+              observation.action = 'show-sidebar';
+            }
+            return observation;
+          }
+          const minimize = sidebar?.querySelector('button[aria-label="Minimize sidebar"]');
+          if (!minimized && visible(minimize) && !minimize.disabled &&
+              !sidebar.classList.contains('sidebar-transitioning')) {
+            minimize.click();
+            observation.action = 'minimize-sidebar';
+            return observation;
+          }
+        }
+        if (sidebarRenderedValid) {
+          observation.ready = true;
+          observation.valid = true;
+        }
+        return observation;
+      }
       if (${JSON.stringify(allowOpenPanel)} && button && !button.disabled &&
           button.getAttribute('aria-expanded') !== 'true') {
         button.click();
@@ -132,9 +181,6 @@ function inspectionScript(configure: boolean, allowOpenPanel: boolean): string {
       return observation;
     }
 
-    const compactLayoutIsStale = minimized && visible(sidebar) &&
-      sidebarInlineWidth <= 56.5 && sidebarComputedWidth <= 56.5 &&
-      (!rootCollapsed || pushLayoutWidth !== '56px');
     if (rendered.pushContentMode === true && compactLayoutIsStale) {
       const manager = window.activeSidebarManager;
       if (manager && typeof manager.setPushContentMode === 'function') {
@@ -185,6 +231,7 @@ export async function runSAStartupAutomationControls(
     configure: boolean
     timeoutMs?: number
     pollIntervalMs?: number
+    skipPanelOpenWhenPersistedValid?: boolean
   },
 ): Promise<void> {
   const deadline = Date.now() + (options.timeoutMs ?? 15_000)
@@ -198,7 +245,11 @@ export async function runSAStartupAutomationControls(
     while (Date.now() < deadline) {
       try {
         lastState = await evaluate<ControlObservation>(
-          inspectionScript(options.configure, !openedPanel || !validConfigurationObserved),
+          inspectionScript(
+            options.configure,
+            !openedPanel || !validConfigurationObserved,
+            options.skipPanelOpenWhenPersistedValid === true,
+          ),
         )
         lastEvaluationTimeout = undefined
       } catch (error) {

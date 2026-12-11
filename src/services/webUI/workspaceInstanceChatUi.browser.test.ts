@@ -8,6 +8,7 @@ let server: ReturnType<typeof Bun.serve>
 const messages = new Map<string, Array<Record<string, unknown>>>()
 const sent: Array<{ instanceId: string; text: string; conversationId: string; expectedModel?: string }> = []
 const instanceContextRequests: string[] = []
+let masterSessionsFixture: Array<Record<string, unknown>> = []
 let instanceChatContextFixture: Record<string, unknown> = {
   conversationId: 'chat-fixture',
   ready: true,
@@ -24,6 +25,8 @@ let orchestratorBrainFixture: 'api' | 'web' = 'api'
 let localConversationListRequests = 0
 let transcriptHistoryFixture: Array<Record<string, unknown>> = []
 const sentinelChats: string[] = []
+const handoffRequests: Array<{ instanceId: string; mode: string; targetInstanceId: string; objective: string }> = []
+const canvasTaskPosts: Array<{ title: string; description: string }> = []
 const sentinelThread: Array<Record<string, unknown>> = []
 const confirmedSentinelLaunches: Array<Record<string, unknown>> = []
 let failSentinelHistoryRequest = false
@@ -73,7 +76,7 @@ beforeAll(async () => {
             sessionMode: 'authenticated',
             inWebRelayPool: true,
           }],
-          masterSessions: [],
+          masterSessions: masterSessionsFixture,
           localInstances: localInstancesFixture,
           orchestratorBrain: localCoordinatorFixture ? 'local' : orchestratorBrainFixture,
           localCoordinator: localCoordinatorFixture,
@@ -223,11 +226,48 @@ beforeAll(async () => {
           lienzoTasks: [],
           lienzoBlockers: [],
           timeline: [],
-          allConversations: [],
+          allConversations: [{
+            sourceId: instanceId,
+            platformId: 'chatgpt',
+            conversationUrl: 'https://arena.ai/c/saved-arena-conv',
+            pageTitle: 'Conversación previa guardada',
+            capturedAt: '2026-10-19T18:00:00.000Z',
+            messages: [
+              { role: 'user', text: 'Pregunta de sesión anterior' },
+              { role: 'assistant', text: 'Respuesta larga guardada: ' + 'A'.repeat(420) + ' FIN_COMPLETO' },
+            ],
+          }],
           canResume: true,
         })
       }
+      if (url.pathname === '/api/workspace/instance-context/handoff') {
+        const instanceId = url.searchParams.get('instanceId') || ''
+        const conversationId = url.searchParams.get('conversationId') || ''
+        const mode = url.searchParams.get('mode') || 'compact-bar'
+        const targetInstanceId = url.searchParams.get('targetInstanceId') || ''
+        const objective = url.searchParams.get('objective') || ''
+        handoffRequests.push({ instanceId, mode, targetInstanceId, objective, ...(conversationId ? { conversationId } : {}) } as any)
+        const text = `[RELEVO VERIFICADO ${mode}] origen=${instanceId} conv=${conversationId || 'default'} destino=${targetInstanceId} obj=${objective} [LITERAL COMPLETO]`
+        return Response.json({
+          text,
+          charCount: text.length,
+          canvasTitle: `[Relevo ${instanceId}] Continuar en ${targetInstanceId || 'destino'}`,
+          canvasDescription: text,
+        })
+      }
+      if (url.pathname === '/api/workspace/canvas/tasks' && request.method === 'POST') {
+        const body = await request.json() as { title: string; description: string }
+        canvasTaskPosts.push(body)
+        return Response.json({ task: { id: 'T-101', title: body.title, description: body.description, status: 'pending' } })
+      }
       if (url.pathname === '/api/workspace/instance-chat/context') {
+        const requestedConv = url.searchParams.get('conversationId') || ''
+        if (requestedConv && typeof instanceChatContextFixture.byConversation === 'object' && instanceChatContextFixture.byConversation) {
+          const map = instanceChatContextFixture.byConversation as Record<string, Record<string, unknown>>
+          if (map[requestedConv]) {
+            return Response.json(map[requestedConv])
+          }
+        }
         return Response.json(instanceChatContextFixture)
       }
       if (url.pathname === '/api/workspace/instance-chat') {
@@ -334,6 +374,242 @@ afterAll(async () => {
 })
 
 describe('Workspace instance chat experience', () => {
+  test('shows a usable Arena Master as ready without claiming authentication', async () => {
+    masterSessionsFixture = [{
+      id: 'arena-master',
+      name: 'Arena Master',
+      platformId: 'arena',
+      active: true,
+      authenticated: true,
+      canConverse: true,
+      authenticationState: 'unverified',
+      debugPort: 9426,
+    }]
+    try {
+      for (const canvas of [false, true]) {
+        const page = await browser.newPage()
+        try {
+          await page.evaluateOnNewDocument(() => {
+            class LocalWebSocket {
+              readyState = 0
+              onopen: (() => void) | null = null
+              onclose: (() => void) | null = null
+              onmessage: ((event: { data: string }) => void) | null = null
+              constructor() {
+                setTimeout(() => {
+                  this.readyState = 1
+                  this.onopen?.()
+                }, 0)
+              }
+              send() {}
+              close() {
+                this.readyState = 3
+                this.onclose?.()
+              }
+            }
+            Object.defineProperty(window, 'WebSocket', { configurable: true, value: LocalWebSocket })
+          })
+          await page.goto(`http://127.0.0.1:${server.port}/${canvas ? '?view=canvas' : ''}`)
+          await page.waitForFunction(() => [...document.querySelectorAll<HTMLElement>('.panel')].some(panel =>
+            panel.querySelector('.panel-name')?.textContent?.includes('Arena Master') &&
+            panel.querySelector('.panel-status')?.textContent?.includes('Direct Chat disponible'),
+          ))
+          const status = await page.evaluate(() => {
+            const panel = [...document.querySelectorAll<HTMLElement>('.panel')].find(item =>
+              item.querySelector('.panel-name')?.textContent?.includes('Arena Master'),
+            )
+            const badge = panel?.querySelector<HTMLElement>('.panel-status')
+            return { text: badge?.textContent, className: badge?.className }
+          })
+          expect(status.text).toBe('Direct Chat disponible; autenticación no verificada')
+          expect(status.className).toContain('ok')
+        } finally {
+          await page.close()
+        }
+      }
+    } finally {
+      masterSessionsFixture = []
+    }
+  })
+
+  test('shows a usable Use AI Master as ready without claiming authentication', async () => {
+    masterSessionsFixture = [{
+      id: 'useai-master',
+      name: 'Use AI Master',
+      platformId: 'useai',
+      active: true,
+      authenticated: false,
+      canConverse: true,
+      authenticationState: 'unverified',
+      debugPort: 9427,
+    }]
+    try {
+      for (const canvas of [false, true]) {
+        sent.length = 0
+        messages.clear()
+        const page = await browser.newPage()
+        try {
+          await page.evaluateOnNewDocument(() => {
+            class LocalWebSocket {
+              readyState = 0
+              onopen: (() => void) | null = null
+              onclose: (() => void) | null = null
+              onmessage: ((event: { data: string }) => void) | null = null
+              constructor() {
+                setTimeout(() => {
+                  this.readyState = 1
+                  this.onopen?.()
+                }, 0)
+              }
+              send() {}
+              close() {
+                this.readyState = 3
+                this.onclose?.()
+              }
+            }
+            Object.defineProperty(window, 'WebSocket', { configurable: true, value: LocalWebSocket })
+          })
+          await page.goto(`http://127.0.0.1:${server.port}/${canvas ? '?view=canvas' : ''}`)
+          await page.waitForFunction(() => [...document.querySelectorAll<HTMLElement>('.panel')].some(panel =>
+            panel.querySelector('.panel-name')?.textContent?.includes('Use AI Master') &&
+            panel.querySelector('.panel-status')?.textContent?.includes('Use AI listo'),
+          ))
+          const status = await page.evaluate(() => {
+            const panel = [...document.querySelectorAll<HTMLElement>('.panel')].find(item =>
+              item.querySelector('.panel-name')?.textContent?.includes('Use AI Master'),
+            )
+            const badge = panel?.querySelector<HTMLElement>('.panel-status')
+            return { text: badge?.textContent, className: badge?.className }
+          })
+          expect(status.text).toBe('Use AI listo; autenticación no verificada')
+          expect(status.className).toContain('ok')
+          await page.waitForFunction(() => document.querySelector('#conn')?.textContent === 'Conectado')
+          const destinationOption = await page.$eval('#destination', select => {
+            const option = [...(select as HTMLSelectElement).options].find(item => item.value === 'master:useai-master')
+            return { disabled: option?.disabled, text: option?.textContent }
+          })
+          expect(destinationOption.disabled).toBe(false)
+          expect(destinationOption.text).toContain('composer disponible; autenticación no verificada')
+          await page.evaluate(() => {
+            const destination = document.querySelector<HTMLSelectElement>('#destination')!
+            destination.value = 'master:useai-master'
+            destination.dispatchEvent(new Event('change', { bubbles: true }))
+            const prompt = document.querySelector<HTMLInputElement>('#prompt')!
+            prompt.value = 'Mensaje fixture a Use AI'
+            document.querySelector<HTMLButtonElement>('#inputbar button[onclick="send()"]')!.click()
+          })
+          await page.waitForFunction(() => document.querySelector<HTMLInputElement>('#prompt')?.value === '')
+          expect(sent).toContainEqual({
+            instanceId: 'master-session:useai-master',
+            text: 'Mensaje fixture a Use AI',
+            conversationId: 'main',
+          })
+          await page.waitForFunction(() => {
+            const card = document.querySelector<HTMLElement>(
+              '.workspace-instance.master[data-roster-key="master:useai-master"]',
+            )
+            const input = card?.querySelector<HTMLTextAreaElement>('.instance-chat-input')
+            return card?.querySelector<HTMLElement>('.instance-status')?.textContent
+                ?.includes('Use AI listo') === true &&
+              card.querySelector<HTMLElement>('.instance-status')?.classList.contains('ok') === true &&
+              input !== null && input !== undefined && !input.disabled
+          })
+          const compactStatus = await page.$eval(
+            '.workspace-instance.master[data-roster-key="master:useai-master"]',
+            card => ({
+              text: card.querySelector('.instance-status')?.textContent,
+              inputDisabled: (card.querySelector('.instance-chat-input') as HTMLTextAreaElement).disabled,
+            }),
+          )
+          expect(compactStatus.text).toBe('Use AI listo; autenticación no verificada')
+          expect(compactStatus.inputDisabled).toBe(false)
+        } finally {
+          await page.close()
+        }
+      }
+    } finally {
+      masterSessionsFixture = []
+    }
+  })
+
+  test('reveals an active Use AI compact card on first visit and preserves an explicitly hidden roster', async () => {
+    masterSessionsFixture = [{
+      id: 'useai-master',
+      name: 'Use AI Master',
+      platformId: 'useai',
+      active: true,
+      authenticated: false,
+      canConverse: true,
+      authenticationState: 'unverified',
+      debugPort: 9427,
+    }]
+    try {
+      for (const hidden of [false, true]) {
+        const page = await browser.newPage()
+        try {
+          await page.evaluateOnNewDocument((persistHidden: boolean) => {
+            try {
+              localStorage.setItem('openmcp-workspace-layout-v1', JSON.stringify(
+                persistHidden
+                  ? { __preset: 'conversation', 'instance-roster': { hidden: true } }
+                  : {},
+              ))
+            } catch {}
+            class LocalWebSocket {
+              readyState = 0
+              onopen: (() => void) | null = null
+              onclose: (() => void) | null = null
+              onmessage: ((event: { data: string }) => void) | null = null
+              constructor() {
+                setTimeout(() => {
+                  this.readyState = 1
+                  this.onopen?.()
+                }, 0)
+              }
+              send() {}
+              close() {}
+            }
+            Object.defineProperty(window, 'WebSocket', { configurable: true, value: LocalWebSocket })
+          }, hidden)
+          await page.goto(`http://127.0.0.1:${server.port}/`)
+          await page.waitForFunction(() => document.querySelector('#conn')?.textContent === 'Conectado')
+          await page.waitForFunction(() => {
+            const roster = document.querySelector<HTMLElement>('#instance-roster')?.closest<HTMLElement>('.wl-component')
+            const card = document.querySelector<HTMLElement>(
+              '.workspace-instance.master[data-roster-key="master:useai-master"]',
+            )
+            const chat = card?.querySelector<HTMLElement>('.instance-chat-panel')
+            return roster !== null && roster !== undefined && card !== null && chat !== null && chat !== undefined &&
+              (roster.hidden || chat.dataset.contextReady === 'true')
+          })
+          const result = await page.$eval('#instance-roster', roster => {
+            const component = roster.closest<HTMLElement>('.wl-component')
+            const card = roster.querySelector<HTMLElement>(
+              '.workspace-instance.master[data-roster-key="master:useai-master"]',
+            )
+            const chat = card?.querySelector<HTMLElement>('.instance-chat-panel')
+            return {
+              componentHidden: component?.hidden,
+              cardVisible: Boolean(card && card.getClientRects().length),
+              contextReady: chat?.dataset.contextReady,
+              inputDisabled: chat?.querySelector<HTMLTextAreaElement>('.instance-chat-input')?.disabled,
+            }
+          })
+          expect(result.componentHidden).toBe(hidden)
+          expect(result.cardVisible).toBe(!hidden)
+          if (!hidden) {
+            expect(result.contextReady).toBe('true')
+            expect(result.inputDisabled).toBe(false)
+          }
+        } finally {
+          await page.close()
+        }
+      }
+    } finally {
+      masterSessionsFixture = []
+    }
+  })
+
   for (const canvas of [false, true]) {
     test(`keeps the draft in the Sentinel card when sending fails (${canvas ? 'Canvas' : 'Clásica'})`, async () => {
       sentinelChats.length = 0
@@ -2148,4 +2424,390 @@ describe('Workspace instance chat experience', () => {
       }
     })
   }
+
+  test('ejecuta relevo inteligente hacia barras compactas, Sentinel y Lienzo sin sobrescribir barras bloqueadas ni borradores', async () => {
+    handoffRequests.length = 0
+    canvasTaskPosts.length = 0
+    sentinelChats.length = 0
+    const page = await browser.newPage()
+    try {
+      await page.setViewport({ width: 1440, height: 1000 })
+      await page.evaluateOnNewDocument(() => {
+        class LocalWebSocket {
+          readyState = 0
+          onopen: (() => void) | null = null
+          onclose: (() => void) | null = null
+          onmessage: ((event: { data: string }) => void) | null = null
+          constructor() {
+            setTimeout(() => {
+              this.readyState = 1
+              this.onopen?.()
+            }, 0)
+          }
+          send() {}
+          close() {}
+        }
+        Object.defineProperty(window, 'WebSocket', { configurable: true, value: LocalWebSocket })
+      })
+      await page.goto(`http://127.0.0.1:${server.port}/`)
+      await page.waitForFunction(() => document.querySelector('#conn')?.textContent === 'Conectado')
+      await page.waitForFunction(() => [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+        .some(panel => panel.dataset.instanceChatId === 'relay-fixture' && panel.dataset.contextReady === 'true'))
+      await page.evaluate(() => {
+        document.querySelector<HTMLElement>('.workspace-instance[data-instance-id="relay-fixture"] .instance-context-recovery')?.click()
+      })
+      await page.waitForFunction(() =>
+        [...document.querySelectorAll<HTMLElement>('.session-context-panel.open .session-intelligent-handoff')].length > 0,
+      )
+
+      await page.evaluate(() => {
+        const box = document.querySelector<HTMLElement>('.session-context-panel.open .session-intelligent-handoff')!
+        const obj = box.querySelector<HTMLInputElement>('[data-handoff-objective]')!
+        obj.value = 'Evitar tocar src/services/webUI/WebUIServer.ts en paralelo'
+        const targetSel = box.querySelector<HTMLSelectElement>('[data-handoff-target]')!
+        targetSel.value = 'relay-fixture'
+      })
+
+      // 1. Verificar con Sentinel envía el paquete usando sendSentinelChatMessage(text, sentinelInput)
+      await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll<HTMLButtonElement>('.session-context-panel.open .session-intelligent-handoff button')]
+        buttons.find(b => b.textContent?.includes('Verificar con Sentinel'))?.click()
+      })
+      await page.waitForFunction(() =>
+        document.querySelector('.session-context-panel.open .session-intelligent-handoff')?.textContent?.includes('Enviado a Sentinel') === true,
+      )
+      expect(sentinelChats.length).toBe(1)
+      expect(sentinelChats[0]).toContain('[RELEVO VERIFICADO sentinel-verify]')
+
+      // 2. Proteger borrador manual sin enviar en la barra destino
+      await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        const inp = panel.querySelector<HTMLTextAreaElement>('.instance-chat-input')!
+        inp.value = 'Borrador manual del usuario'
+        const buttons = [...document.querySelectorAll<HTMLButtonElement>('.session-context-panel.open .session-intelligent-handoff button')]
+        buttons.find(b => b.textContent?.includes('Inyectar en barra destino'))?.click()
+      })
+      await page.waitForFunction(() =>
+        document.querySelector('.session-context-panel.open .session-intelligent-handoff')?.textContent?.includes('borrador sin enviar') === true,
+      )
+      const keptDraft = await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        return panel.querySelector<HTMLTextAreaElement>('.instance-chat-input')!.value
+      })
+      expect(keptDraft).toBe('Borrador manual del usuario')
+
+      // 3. Proteger barra destino bloqueada (disabled)
+      await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        const inp = panel.querySelector<HTMLTextAreaElement>('.instance-chat-input')!
+        inp.value = ''
+        inp.disabled = true
+        const buttons = [...document.querySelectorAll<HTMLButtonElement>('.session-context-panel.open .session-intelligent-handoff button')]
+        buttons.find(b => b.textContent?.includes('Inyectar en barra destino'))?.click()
+      })
+      await page.waitForFunction(() =>
+        document.querySelector('.session-context-panel.open .session-intelligent-handoff')?.textContent?.includes('Barra destino bloqueada') === true,
+      )
+      const disabledVal = await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        return panel.querySelector<HTMLTextAreaElement>('.instance-chat-input')!.value
+      })
+      expect(disabledVal).toBe('')
+
+      // 4. Inyectar en barra destino cuando está habilitada y libre
+      await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        const inp = panel.querySelector<HTMLTextAreaElement>('.instance-chat-input')!
+        inp.disabled = false
+        const buttons = [...document.querySelectorAll<HTMLButtonElement>('.session-context-panel.open .session-intelligent-handoff button')]
+        buttons.find(b => b.textContent?.includes('Inyectar en barra destino'))?.click()
+      })
+      await page.waitForFunction(() =>
+        document.querySelector('.session-context-panel.open .session-intelligent-handoff')?.textContent?.includes('Inyectado en') === true,
+      )
+      const injectedVal = await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        return panel.querySelector<HTMLTextAreaElement>('.instance-chat-input')!.value
+      })
+      expect(injectedVal).toContain('[RELEVO VERIFICADO compact-bar]')
+
+      // 5. Publicar alcance y tarea en el Lienzo compartido
+      await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll<HTMLButtonElement>('.session-context-panel.open .session-intelligent-handoff button')]
+        buttons.find(b => b.textContent?.includes('Pasar al Lienzo'))?.click()
+      })
+      await page.waitForFunction(() =>
+        document.querySelector('.session-context-panel.open .session-intelligent-handoff')?.textContent?.includes('Publicado en el Lienzo compartido') === true,
+      )
+      expect(canvasTaskPosts.length).toBe(1)
+      expect(canvasTaskPosts[0].title.length).toBeLessThanOrEqual(160)
+      expect(canvasTaskPosts[0].description).toContain('[RELEVO VERIFICADO canvas-brief]')
+    } finally {
+      await page.close()
+    }
+  })
+
+  test('permite alternar entre Seguir en vivo y Explorar en tarjeta y usar conversaciones reconocidas en relevos', async () => {
+    handoffRequests.length = 0
+    sentinelChats.length = 0
+    const recognizedConversations = [
+      {
+        conversationId: 'chat-fixture',
+        title: 'Auditoría en vivo',
+        url: 'https://arena.ai/c/chat-fixture',
+        messageCount: 2,
+        isActiveInBrowser: true,
+        isSelected: true,
+        hasSnapshot: true,
+        source: 'live-tab',
+      },
+      {
+        conversationId: 'saved-arena-conv',
+        title: 'Conversación previa guardada',
+        url: 'https://arena.ai/c/saved-arena-conv',
+        messageCount: 2,
+        isActiveInBrowser: false,
+        isSelected: false,
+        hasSnapshot: true,
+        source: 'persisted',
+      },
+      {
+        conversationId: 'sidebar-only-conv',
+        title: 'Idea en barra lateral',
+        url: 'https://arena.ai/c/sidebar-only-conv',
+        messageCount: 0,
+        isActiveInBrowser: false,
+        isSelected: false,
+        hasSnapshot: false,
+        source: 'sidebar',
+      },
+    ]
+    instanceChatContextFixture = {
+      activeConversationId: 'chat-fixture',
+      conversationId: 'chat-fixture',
+      ready: true,
+      recognizedConversations,
+      observedMessages: [
+        { role: 'user', text: 'Sigue el plan original' },
+        { role: 'assistant', text: 'Respuesta reconocida desde la aplicación web' },
+      ],
+      observedCapturedAt: '2026-10-20T00:00:00.000Z',
+      byConversation: {
+        'saved-arena-conv': {
+          activeConversationId: 'chat-fixture',
+          conversationId: 'saved-arena-conv',
+          ready: false,
+          recognizedConversations,
+          observedMessages: [
+            { role: 'user', text: 'Pregunta de sesión anterior' },
+            { role: 'assistant', text: 'Respuesta guardada en disco de sesión anterior' },
+          ],
+          observedCapturedAt: '2026-10-19T18:00:00.000Z',
+        },
+        'sidebar-only-conv': {
+          activeConversationId: 'chat-fixture',
+          conversationId: 'sidebar-only-conv',
+          ready: false,
+          recognizedConversations,
+          observedMessages: [],
+        },
+      },
+    }
+    const page = await browser.newPage()
+    try {
+      await page.setViewport({ width: 1440, height: 1000 })
+      await page.evaluateOnNewDocument(() => {
+        class LocalWebSocket {
+          readyState = 0
+          onopen: (() => void) | null = null
+          onclose: (() => void) | null = null
+          onmessage: ((event: { data: string }) => void) | null = null
+          constructor() {
+            setTimeout(() => {
+              this.readyState = 1
+              this.onopen?.()
+            }, 0)
+          }
+          send() {}
+          close() {}
+        }
+        Object.defineProperty(window, 'WebSocket', { configurable: true, value: LocalWebSocket })
+      })
+      await page.goto(`http://127.0.0.1:${server.port}/`)
+      await page.waitForFunction(() => document.querySelector('#conn')?.textContent === 'Conectado')
+      await page.waitForFunction(() => [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+        .some(panel => panel.dataset.instanceChatId === 'relay-fixture' && panel.dataset.contextReady === 'true'))
+
+      // Verificar que inicia en modo Seguir en vivo y con las 3 conversaciones en el selector
+      const initialState = await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        const modeBtn = panel.querySelector<HTMLButtonElement>('[data-instance-chat-mode-toggle]')!
+        const select = panel.querySelector<HTMLSelectElement>('[data-instance-chat-conv-select]')!
+        return {
+          modeText: modeBtn.textContent || '',
+          followMode: panel.dataset.followMode || '',
+          options: Array.from(select.options).map(o => ({ value: o.value, text: o.textContent || '' })),
+        }
+      })
+      expect(initialState.followMode).toBe('live')
+      expect(initialState.modeText).toContain('Seguir en vivo')
+      expect(initialState.options.map(o => o.value)).toEqual(['chat-fixture', 'saved-arena-conv', 'sidebar-only-conv'])
+
+      // Seleccionar 'saved-arena-conv' cambia a modo Explorar en tarjeta y muestra sus mensajes guardados
+      await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        const select = panel.querySelector<HTMLSelectElement>('[data-instance-chat-conv-select]')!
+        select.value = 'saved-arena-conv'
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await page.waitForFunction(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')
+        return panel?.textContent?.includes('Respuesta guardada en disco de sesión anterior') === true
+      })
+      const pinnedState = await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        const modeBtn = panel.querySelector<HTMLButtonElement>('[data-instance-chat-mode-toggle]')!
+        const status = panel.querySelector<HTMLElement>('.instance-chat-status')!
+        const input = panel.querySelector<HTMLTextAreaElement>('.instance-chat-input')!
+        return {
+          followMode: panel.dataset.followMode,
+          modeText: modeBtn.textContent || '',
+          statusText: status.textContent || '',
+          inputDisabled: input.disabled,
+        }
+      })
+      expect(pinnedState.followMode).toBe('pinned')
+      expect(pinnedState.modeText).toContain('Explorar en tarjeta')
+      expect(pinnedState.statusText).toContain('Explorando en tarjeta')
+      expect(pinnedState.inputDisabled).toBe(true)
+
+      // Abrir Contexto y enviar relevo a Sentinel usa automáticamente 'saved-arena-conv'
+      await page.evaluate(() => {
+        document.querySelector<HTMLElement>('.workspace-instance[data-instance-id="relay-fixture"] .instance-context-recovery')?.click()
+      })
+      await page.waitForFunction(() =>
+        [...document.querySelectorAll<HTMLElement>('.session-context-panel.open .session-intelligent-handoff')].length > 0,
+      )
+      await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll<HTMLButtonElement>('.session-context-panel.open .session-intelligent-handoff button')]
+        buttons.find(b => b.textContent?.includes('Verificar con Sentinel'))?.click()
+      })
+      await page.waitForFunction(() =>
+        document.querySelector('.session-context-panel.open .session-intelligent-handoff')?.textContent?.includes('Enviado a Sentinel') === true,
+      )
+      expect(sentinelChats.at(-1)).toContain('conv=saved-arena-conv')
+
+      const ctxPanelState = await page.evaluate(function() {
+        const ctx = document.querySelector('.session-context-panel.open')
+        if (!ctx) return { beforeExpand: true, afterExpand: false, hasSelectConvBtn: false, hasSelectedConvHeader: false }
+        const prevHeader = [...ctx.querySelectorAll('.session-context-section-title')].find(function(el) { return el.textContent?.includes('Conversaciones previas') })
+        if (prevHeader) (prevHeader as any).click()
+        const expandBtn = ctx.querySelector('.session-context-expand-msg')
+        const beforeExpand = ctx.textContent?.includes('FIN_COMPLETO') === true
+        if (expandBtn) (expandBtn as any).click()
+        const afterExpand = ctx.textContent?.includes('FIN_COMPLETO') === true
+        const hasSelectConvBtn = Boolean(ctx.querySelector('.session-context-select-conv-btn'))
+        return { beforeExpand, afterExpand, hasSelectConvBtn, hasSelectedConvHeader: ctx.textContent?.includes('Conversación en navegador') === true }
+      })
+      expect(ctxPanelState.hasSelectedConvHeader).toBe(true)
+      expect(ctxPanelState.beforeExpand).toBe(false)
+      expect(ctxPanelState.afterExpand).toBe(true)
+      expect(ctxPanelState.hasSelectConvBtn).toBe(true)
+
+      // Pulsar el botón de modo vuelve a Seguir en vivo y recupera la conversación activa en el navegador
+      await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        panel.querySelector<HTMLButtonElement>('[data-instance-chat-mode-toggle]')!.click()
+      })
+      await page.waitForFunction(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')
+        return panel?.dataset.followMode === 'live' && panel?.dataset.contextReady === 'true' && panel?.dataset.contextRefreshing === 'false'
+      })
+
+      // Verificar que una conversación con >30 mensajes muestra la sección desplegable y no se borra ante un poll vacío
+      const thirtyFiveMessages = Array.from({ length: 35 }, (_, idx) => ({
+        role: idx % 2 === 0 ? 'user' : 'assistant',
+        text: `Turno acumulado #${idx + 1}`,
+      }))
+      instanceChatContextFixture = {
+        activeConversationId: 'chat-fixture',
+        conversationId: 'chat-fixture',
+        ready: true,
+        recognizedConversations,
+        observedMessages: thirtyFiveMessages,
+        observedCapturedAt: '2026-10-20T00:05:00.000Z',
+      }
+      await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        panel.querySelector<HTMLButtonElement>('.instance-chat-refresh')!.click()
+      })
+      await page.waitForFunction(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')
+        return panel?.dataset.contextRefreshing === 'false' && Boolean(panel?.querySelector('details.instance-chat-observed-older'))
+      })
+      const olderSummaryText = await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        return panel.querySelector('details.instance-chat-observed-older summary')?.textContent || ''
+      })
+      expect(olderSummaryText).toContain('Ver los 5 mensajes anteriores capturados')
+
+      // Simular un poll transitorio vacío ([]) en la misma conversación: debe conservar los 35 mensajes
+      instanceChatContextFixture = {
+        activeConversationId: 'chat-fixture',
+        conversationId: 'chat-fixture',
+        ready: true,
+        recognizedConversations,
+        observedMessages: [],
+        observedCapturedAt: '2026-10-20T00:06:00.000Z',
+      }
+      await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        panel.querySelector<HTMLButtonElement>('.instance-chat-refresh')!.click()
+      })
+      await page.waitForFunction(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')
+        return panel?.dataset.contextRefreshing === 'false'
+      })
+      const preservedAfterEmptyPoll = await page.evaluate(() => {
+        const panel = [...document.querySelectorAll<HTMLElement>('.instance-chat-panel')]
+          .find(el => el.dataset.instanceChatId === 'relay-fixture')!
+        return {
+          hasOlderDetails: Boolean(panel.querySelector('details.instance-chat-observed-older')),
+          hasLatestTurn: panel.textContent?.includes('Turno acumulado #35') === true,
+          statusText: panel.querySelector('.instance-chat-status')?.textContent || '',
+        }
+      })
+      expect(preservedAfterEmptyPoll.hasOlderDetails).toBe(true)
+      expect(preservedAfterEmptyPoll.hasLatestTurn).toBe(true)
+      expect(preservedAfterEmptyPoll.statusText).toContain('35 mensajes reconocidos en la web')
+    } finally {
+      instanceChatContextFixture = {
+        conversationId: 'chat-fixture',
+        ready: true,
+        observedMessages: [
+          { role: 'user', text: 'Sigue el plan original' },
+          { role: 'assistant', text: 'Respuesta reconocida desde la aplicación web' },
+        ],
+        observedCapturedAt: '2026-10-20T00:00:00.000Z',
+      }
+      await page.close()
+    }
+  })
 })

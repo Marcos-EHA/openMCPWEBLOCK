@@ -212,7 +212,7 @@ export function createChromeContext(
         }
       },
     }),
-    trackEvent: (eventName, metadata) => {
+    trackEvent: (eventName: string, metadata?: Record<string, unknown> | null) => {
       const safeMetadata: {
         [key: string]:
           | boolean

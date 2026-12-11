@@ -76,6 +76,12 @@ export interface GeminiOrchestratorConfig {
   projectDir?: string
   systemPrompt?: string
   requestTimeoutMs?: number
+  maxToolRounds?: number
+}
+
+export interface GeminiChatOptions {
+  maxToolRounds?: number
+  onToolCall?: (toolName: string, args: Record<string, unknown>, round: number) => void | Promise<void>
 }
 
 export interface OrchestratorTool {
@@ -122,6 +128,9 @@ export class GeminiOrchestrator {
       requestTimeoutMs: config.requestTimeoutMs && config.requestTimeoutMs > 0
         ? config.requestTimeoutMs
         : DEFAULT_REQUEST_TIMEOUT_MS,
+      maxToolRounds: config.maxToolRounds && config.maxToolRounds > 0
+        ? Math.min(20, Math.floor(config.maxToolRounds))
+        : MAX_TOOL_ROUNDS_PER_CHAT,
     }
   }
 
@@ -157,14 +166,17 @@ export class GeminiOrchestrator {
   }
 
   /** Send a message and get a response (may trigger tool calls) */
-  async chat(message: string): Promise<{ text: string; toolCalls: string[] }> {
+  async chat(message: string, options: GeminiChatOptions = {}): Promise<{ text: string; toolCalls: string[] }> {
     const previousHistory = this.history
     this.history = [...previousHistory]
     this.history.push({ role: 'user', parts: [{ text: message }] })
     const toolCalls: string[] = []
+    const maxRounds = options.maxToolRounds && options.maxToolRounds > 0
+      ? Math.min(20, Math.floor(options.maxToolRounds))
+      : this.config.maxToolRounds
 
     try {
-      for (let round = 0; round < MAX_TOOL_ROUNDS_PER_CHAT; round++) {
+      for (let round = 0; round < maxRounds; round++) {
         const data = await this.callGeminiAPI()
         const parts = data.candidates?.[0]?.content?.parts || []
 
@@ -189,6 +201,13 @@ export class GeminiOrchestrator {
         for (const part of functionCalls) {
           const { name, args } = part.functionCall!
           toolCalls.push(name)
+          if (options.onToolCall) {
+            try {
+              await options.onToolCall(name, args ?? {}, round + 1)
+            } catch {
+              // Ignore observer callback errors so tool execution is never interrupted
+            }
+          }
           const tool = this.tools.get(name)
           const result = tool
             ? await tool.execute(args)

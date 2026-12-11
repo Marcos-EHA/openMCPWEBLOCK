@@ -49,6 +49,24 @@ describe('SuperAssistant composer readiness', () => {
     })).toBe(true)
   })
 
+  test('requires Use AI compact control to be inside its composer', () => {
+    expect(isSACompactComposerReady('useai', {
+      visible: true,
+      compact: false,
+      insideComposer: true,
+    })).toBe(false)
+    expect(isSACompactComposerReady('useai', {
+      visible: true,
+      compact: true,
+      insideComposer: false,
+    })).toBe(false)
+    expect(isSACompactComposerReady('useai', {
+      visible: true,
+      compact: true,
+      insideComposer: true,
+    })).toBe(true)
+  })
+
   test('finds the stable identifier independently of translated labels', async () => {
     expect(await inspect(composer('data-testid="mcp-settings-button" aria-label="Parametres"')))
       .toMatchObject({ buttonPresent: true, compact: true, insideComposer: true, visible: true })
@@ -89,6 +107,23 @@ describe('SuperAssistant composer readiness', () => {
       '<div id="mcp-popover-container"><button data-testid="mcp-settings-button">M</button></div>' +
       '<textarea id="prompt"></textarea></div>'))
       .toMatchObject({ buttonPresent: true, visible: true, insideComposer: true })
+  })
+
+  test('recognizes Use AI controls beside its chat-input/send actions without semantic composer wrappers', async () => {
+    expect(await inspect('<div style="display:flex;flex-direction:column;position:relative;width:500px;height:120px">' +
+      '<div style="width:450px;height:60px"><textarea data-testid="chat-input-textarea" ' +
+      'style="width:400px;height:40px"></textarea></div>' +
+      '<div style="display:flex;align-items:center;width:450px;height:40px">' +
+      '<div style="display:flex;align-items:center;width:120px;height:36px">' +
+      '<div id="mcp-popover-container"><div id="mcp-popover-container">' +
+      '<button data-testid="mcp-settings-button">M</button></div></div>' +
+      '<button data-testid="send-button">Send</button></div></div></div>'))
+      .toMatchObject({
+        buttonPresent: true,
+        compact: true,
+        insideComposer: true,
+        visible: true,
+      })
   })
 
   test('accepts an in-flow control across narrow, normal and wide viewports', async () => {

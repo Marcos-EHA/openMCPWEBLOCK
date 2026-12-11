@@ -13,6 +13,7 @@ class FakeElement {
   dispatchedEvents: string[] = []
   attributes = new Map<string, string>()
   form: FakeElement | null = null
+  parentElement: FakeElement | null = null
   buttons: FakeElement[] = []
   type = ''
   title = ''
@@ -53,6 +54,13 @@ class FakeElement {
     return selector === 'form' ? this.form : null
   }
 
+  contains(element: FakeElement): boolean {
+    for (let ancestor: FakeElement | null = element; ancestor; ancestor = ancestor.parentElement) {
+      if (ancestor === this) return true
+    }
+    return false
+  }
+
   getAttribute(name: string): string | null {
     return this.attributes.get(name) ?? null
   }
@@ -82,8 +90,13 @@ const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
 const originalInputEvent = Object.getOwnPropertyDescriptor(globalThis, 'InputEvent')
 const originalKeyboardEvent = Object.getOwnPropertyDescriptor(globalThis, 'KeyboardEvent')
+const originalHTMLTextAreaElement = Object.getOwnPropertyDescriptor(globalThis, 'HTMLTextAreaElement')
 
 function installPage(documentValue: unknown): void {
+  Object.defineProperty(globalThis, 'HTMLTextAreaElement', {
+    configurable: true,
+    value: FakeHTMLTextAreaElement,
+  })
   Object.defineProperty(globalThis, 'document', {
     configurable: true,
     value: documentValue,
@@ -122,6 +135,7 @@ afterEach(() => {
   restoreGlobal('window', originalWindow)
   restoreGlobal('InputEvent', originalInputEvent)
   restoreGlobal('KeyboardEvent', originalKeyboardEvent)
+  restoreGlobal('HTMLTextAreaElement', originalHTMLTextAreaElement)
 })
 
 describe('ChatGPT platform adapter', () => {
@@ -894,5 +908,72 @@ describe('Qwen platform adapter', () => {
   test('does not report success when the composer is unavailable', () => {
     installPage({ querySelectorAll: () => [] })
     expect(Function(`return (${getAdapter('qwen').submitForm})`)()).toBe(false)
+  })
+})
+
+describe('Use AI platform adapter', () => {
+  test('inserts into the observed Spanish Use AI composer and submits its labeled button', () => {
+    const input = new FakeHTMLTextAreaElement('TEXTAREA', 'useai-composer')
+    input.attributes.set('placeholder', 'Pregúntale lo que quieras a Use AI…')
+    const button = new FakeElement('BUTTON', 'useai-send')
+    button.attributes.set('aria-label', 'Enviar mensaje')
+    button.attributes.set('data-testid', 'send-button')
+    const form = new FakeElement('FORM', 'useai-form')
+    input.form = form
+    input.parentElement = form
+    button.parentElement = form
+    form.buttons = [button]
+    const documentValue = {
+      querySelectorAll: (selector: string) => selector.includes('button') ? [button] : [input],
+    }
+    installPage(documentValue)
+
+    const inserted = Function(
+      `return (${buildInsertScript(getAdapter('useai'), 'mensaje de prueba')})`,
+    )()
+    const submitted = Function(`return (${getAdapter('useai').submitForm})`)()
+
+    expect(inserted).toBe(true)
+    expect(input.value).toBe('mensaje de prueba')
+    expect(input.dispatchedEvents).toEqual(['input', 'change'])
+    expect(submitted).toBe(true)
+    expect(button.clicked).toBe(true)
+  })
+
+  test('does not click an unrelated or disabled button', () => {
+    const unrelatedButton = new FakeElement('BUTTON', 'settings')
+    unrelatedButton.attributes.set('aria-label', 'Configuración')
+    const disabledButton = new FakeElement('BUTTON', 'disabled-send')
+    disabledButton.attributes.set('aria-label', 'Enviar mensaje')
+    disabledButton.disabled = true
+    installPage({
+      querySelectorAll: (selector: string) => selector === 'button'
+        ? [unrelatedButton, disabledButton]
+        : [],
+    })
+
+    expect(Function(`return (${getAdapter('useai').submitForm})`)()).toBe(false)
+    expect(unrelatedButton.clicked).toBe(false)
+    expect(disabledButton.clicked).toBe(false)
+  })
+
+  test('extracts the latest explicit assistant response without choosing user text', () => {
+    const user = new FakeElement('DIV', 'useai-user')
+    user.innerText = 'User question'
+    user.attributes.set('data-role', 'user')
+    const previous = new FakeElement('DIV', 'useai-assistant-previous')
+    previous.innerText = 'Previous answer'
+    previous.attributes.set('data-role', 'assistant')
+    const latest = new FakeElement('DIV', 'useai-assistant-latest')
+    latest.innerText = 'Latest answer'
+    latest.attributes.set('data-role', 'assistant')
+    installPage({
+      querySelectorAll: (selector: string) => selector.includes('assistant')
+        ? [previous, latest]
+        : [user, previous, latest],
+    })
+
+    expect(getAdapter('useai').assistantMessageSelector).toContain('[data-role="assistant"]')
+    expect(Function(`return (${getAdapter('useai').extractResponse})`)()).toBe('Latest answer')
   })
 })

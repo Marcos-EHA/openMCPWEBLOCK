@@ -54,6 +54,7 @@ import {
 } from '../ChromeCDP.js'
 import { summarizeConversationFlow } from '../ConversationFlowDiagnostics.js'
 import { listMasterSessionSources } from '../session/MasterSessionRegistry.js'
+import { captureWebConversationSnapshot } from '../../webUI/WebSessionConversationSnapshot.js'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -308,6 +309,7 @@ export async function readAgentExecutionActivity(
  */
 export async function readAgentConversation(
   agentId: string,
+  passiveReader: typeof captureWebConversationSnapshot = captureWebConversationSnapshot,
 ): Promise<SentinelConversationSnapshot> {
   const agent = listAgents().find(item => item.agentId === agentId)
   if (!agent) {
@@ -322,7 +324,42 @@ export async function readAgentConversation(
       truncated: false,
     }
   }
-  return readRelayConversation(agentId, agent.debugPort, agent.platformId)
+  const direct = await readRelayConversation(agentId, agent.debugPort, agent.platformId)
+  if (
+    direct.available ||
+    (direct.unavailableReason !== 'unsupported-platform' &&
+      direct.unavailableReason !== 'multiple-platform-tabs')
+  ) {
+    return direct
+  }
+
+  // Fallback pasivo multiplataforma (Arena, Gemini, Claude, DeepSeek, Grok, Perplexity, etc.)
+  // acotado a los últimos 12 turnos (<=600 chars c/u) para no sobrecargar el contexto de Sentinel.
+  try {
+    const passive = await passiveReader(agent.debugPort, agent.platformId, agentId)
+    if (passive && Array.isArray(passive.messages) && passive.messages.length > 0) {
+      const boundedMessages = passive.messages.slice(-12).map(msg => ({
+        role: msg.role,
+        text:
+          msg.text.length > 600
+            ? msg.text.slice(0, 580) + ' …[acotado para Sentinel]'
+            : msg.text,
+      }))
+      return {
+        agentId,
+        available: true,
+        url: passive.conversationUrl,
+        title: passive.pageTitle,
+        messages: boundedMessages,
+        truncated:
+          passive.messages.length > 12 ||
+          passive.messages.slice(-12).some(msg => msg.text.length > 600),
+      }
+    }
+  } catch {
+    // Conservar resultado original si la inspección pasiva falla
+  }
+  return direct
 }
 
 function emitSentinel(event: OrchestratorEvent): void {

@@ -22,13 +22,20 @@ beforeAll(async () => {
   const source = fileURLToPath(new URL('./PlatformAdapters.ts', import.meta.url))
   const chatxSelectors = fileURLToPath(new URL('../../../chrome-extension/source/pages/content/src/plugins/adapters/chatx.adapter.selectors.ts', import.meta.url))
   const arenaSelectors = fileURLToPath(new URL('../../../chrome-extension/source/pages/content/src/plugins/adapters/arena.adapter.selectors.ts', import.meta.url))
+  const useaiSelectors = fileURLToPath(new URL('../../../chrome-extension/source/pages/content/src/plugins/adapters/useai.adapter.selectors.ts', import.meta.url))
   writeFileSync(entry, `import { getAdapter } from ${JSON.stringify(source)};
 import { findChatXInsertionPoint } from ${JSON.stringify(chatxSelectors)};
 import { findArenaInsertionPoint, isSupportedArenaPath } from ${JSON.stringify(arenaSelectors)};
-window.__adapters = { chatgpt: getAdapter('chatgpt'), chatx: getAdapter('chatx') };
+import { findUseAIInsertionPoint } from ${JSON.stringify(useaiSelectors)};
+window.__adapters = {
+  chatgpt: getAdapter('chatgpt'),
+  chatx: getAdapter('chatx'),
+  useai: getAdapter('useai'),
+};
 window.__findChatXInsertionPoint = findChatXInsertionPoint;
 window.__findArenaInsertionPoint = findArenaInsertionPoint;
-window.__isSupportedArenaPath = isSupportedArenaPath;`)
+window.__isSupportedArenaPath = isSupportedArenaPath;
+window.__findUseAIInsertionPoint = findUseAIInsertionPoint;`)
   const built = await Bun.build({ entrypoints: [entry], target: 'browser', format: 'iife' })
   if (!built.success) throw new Error(built.logs.map(log => log.message).join('\n'))
   browser = await puppeteer.launch({
@@ -220,6 +227,104 @@ describe('ChatX Web Relay DOM compatibility', () => {
       }
     })
     expect(result).toEqual({ container: 'inputmodel', after: 'sendchat_btn' })
+  })
+
+  test('places the Use AI compact control beside the send action within its composer', async () => {
+    const result = await page.evaluate(() => {
+      document.body.innerHTML = '<form><textarea placeholder="Ask anything"></textarea>' +
+        '<div id="actions"><button id="attach" type="button">Attach</button>' +
+        '<button id="send" aria-label="Send message">Send</button></div></form>'
+      const point = (window as any).__findUseAIInsertionPoint()
+      return {
+        container: point?.container.id ?? null,
+        before: (point?.insertBefore as HTMLElement | null)?.id ?? null,
+      }
+    })
+    expect(result).toEqual({ container: 'actions', before: 'send' })
+  })
+
+  test('keeps the Use AI compact control inside a non-form composer when no send action is rendered yet', async () => {
+    const result = await page.evaluate(() => {
+      document.body.innerHTML = '<div data-testid="chat-composer"><textarea placeholder="Ask anything"></textarea></div>'
+      const point = (window as any).__findUseAIInsertionPoint()
+      return {
+        container: point?.container.getAttribute('data-testid') ?? null,
+        before: point?.insertBefore ?? null,
+      }
+    })
+    expect(result).toEqual({ container: 'chat-composer', before: null })
+  })
+
+  test('anchors the Use AI control beside its real chat-input and send controls without a form wrapper', async () => {
+    const result = await page.evaluate(() => {
+      document.body.innerHTML = '<textarea id="sidebar-search" placeholder="Ask anything"></textarea>' +
+        '<div style="display:flex;flex-direction:column">' +
+        '<div style="display:flex"><div><textarea data-testid="chat-input-textarea" ' +
+        'placeholder="Pregúntale lo que quieras a Use AI…"></textarea></div></div>' +
+        '<div style="display:flex"><div id="send-actions" style="display:flex">' +
+        '<button id="send" data-testid="send-button" aria-label="Enviar mensaje">Send</button>' +
+        '</div></div></div>'
+      const point = (window as any).__findUseAIInsertionPoint()
+      return {
+        container: point?.container.id ?? null,
+        before: (point?.insertBefore as HTMLElement | null)?.id ?? null,
+      }
+    })
+
+    expect(result).toEqual({ container: 'send-actions', before: 'send' })
+  })
+
+  test('sends through Use AI stable controls and ignores a similarly labeled button outside the composer', async () => {
+    const result = await page.evaluate(() => {
+      document.body.innerHTML = '<button id="outside" aria-label="Enviar mensaje" ' +
+        'style="width:32px;height:32px">Other</button>' +
+        '<div style="display:flex;flex-direction:column;width:500px">' +
+        '<textarea data-testid="chat-input-textarea" placeholder="Pregúntale lo que quieras a Use AI…" ' +
+        'style="width:400px;height:40px"></textarea>' +
+        '<div><button id="send" data-testid="send-button" aria-label="Enviar mensaje" ' +
+        'style="width:32px;height:32px">Send</button></div></div>'
+      const adapter = (window as any).__adapters.useai
+      let outsideClicked = false
+      let sendClicked = false
+      document.querySelector('#outside')!.addEventListener('click', () => { outsideClicked = true })
+      document.querySelector('#send')!.addEventListener('click', () => { sendClicked = true })
+      const prompt = 'Use AI stable composer smoke test'
+      const inserted = Function(
+        `return (${adapter.insertText.replace(/__PROMPT__/g, JSON.stringify(prompt))})`,
+      )()
+      const submitted = Function(`return (${adapter.submitForm})`)()
+      return {
+        inserted,
+        value: document.querySelector<HTMLTextAreaElement>('[data-testid="chat-input-textarea"]')!.value,
+        submitted,
+        outsideClicked,
+        sendClicked,
+      }
+    })
+
+    expect(result).toEqual({
+      inserted: true,
+      value: 'Use AI stable composer smoke test',
+      submitted: true,
+      outsideClicked: false,
+      sendClicked: true,
+    })
+  })
+
+  test('does not use a page-level send button when the Use AI composer has no send action', async () => {
+    const result = await page.evaluate(() => {
+      document.body.innerHTML = '<button id="outside" aria-label="Enviar mensaje" ' +
+        'style="width:32px;height:32px">Other</button>' +
+        '<textarea data-testid="chat-input-textarea" placeholder="Pregúntale lo que quieras a Use AI…" ' +
+        'style="width:400px;height:40px"></textarea>'
+      const adapter = (window as any).__adapters.useai
+      let outsideClicked = false
+      document.querySelector('#outside')!.addEventListener('click', () => { outsideClicked = true })
+      const submitted = Function(`return (${adapter.submitForm})`)()
+      return { submitted, outsideClicked }
+    })
+
+    expect(result).toEqual({ submitted: false, outsideClicked: false })
   })
 
   test('reads only rendered assistant answer containers and ignores user turns', async () => {

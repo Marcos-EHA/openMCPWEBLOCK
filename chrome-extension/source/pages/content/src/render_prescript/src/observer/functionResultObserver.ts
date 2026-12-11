@@ -8,6 +8,73 @@ const logger = createLogger('FunctionResultObserver');
 
 const isProcessing = false;
 let functionResultObserver: MutationObserver | null = null;
+let resultDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+const ignoredResultElements = new WeakSet<HTMLElement>();
+const nonResultElementLengths = new WeakMap<HTMLElement, number>();
+const inspectedStaticResultElements = new WeakSet<HTMLElement>();
+const dirtyResultElements = new Set<HTMLElement>();
+let historicalResultDrainTimer: ReturnType<typeof setTimeout> | null = null;
+let historicalResultPendingElements: HTMLElement[] = [];
+const RESULT_INITIAL_SYNC_LIMIT = 40;
+const RESULT_HISTORICAL_DRAIN_BATCH = 24;
+const RESULT_INTERNAL_IGNORE_SELECTOR =
+  '.function-block, .function-result, #mcp-sidebar-shadow-host, #mcp-popover-container, .stalled-indicator, textarea, input, form, [contenteditable="true"], .ProseMirror, [role="textbox"]';
+
+const collectDirtyResultElement = (el: HTMLElement): void => {
+  if (ignoredResultElements.has(el) || processedResultElements.has(el)) return;
+  inspectedStaticResultElements.delete(el);
+  dirtyResultElements.add(el);
+};
+
+const processSingleResultElement = (element: HTMLElement): boolean => {
+  if (element.isConnected === false || processedResultElements.has(element) || ignoredResultElements.has(element)) {
+    return false;
+  }
+  if (inspectedStaticResultElements.has(element) && !dirtyResultElements.has(element)) {
+    return false;
+  }
+  if (element.closest('.function-block, .function-result, #mcp-sidebar-shadow-host, #mcp-popover-container')) {
+    ignoredResultElements.add(element);
+    return false;
+  }
+  const text = element.textContent || '';
+  const currentLength = text.length;
+  if (nonResultElementLengths.get(element) === currentLength) {
+    inspectedStaticResultElements.add(element);
+    return false;
+  }
+  if (!text.includes('<function_result') && !text.includes('</function_result>') && !text.includes('<system_message')) {
+    nonResultElementLengths.set(element, currentLength);
+    inspectedStaticResultElements.add(element);
+    return false;
+  }
+  const isProcessingRef = { current: isProcessing };
+  const success = renderFunctionResult(element, isProcessingRef);
+  if (success) {
+    nonResultElementLengths.delete(element);
+    inspectedStaticResultElements.delete(element);
+    return true;
+  } else if (!processedResultElements.has(element)) {
+    nonResultElementLengths.set(element, currentLength);
+    inspectedStaticResultElements.add(element);
+  }
+  return false;
+};
+
+const drainHistoricalResultElements = (): void => {
+  historicalResultDrainTimer = null;
+  if (historicalResultPendingElements.length === 0) return;
+  const batch = historicalResultPendingElements.splice(
+    Math.max(0, historicalResultPendingElements.length - RESULT_HISTORICAL_DRAIN_BATCH),
+    RESULT_HISTORICAL_DRAIN_BATCH,
+  );
+  for (const el of batch) {
+    processSingleResultElement(el);
+  }
+  if (historicalResultPendingElements.length > 0) {
+    historicalResultDrainTimer = setTimeout(drainHistoricalResultElements, 16);
+  }
+};
 
 /**
  * Process all function results in the document
@@ -30,17 +97,44 @@ export const checkForUnprocessedFunctionResults = (): number => {
     return 0;
   }
 
-  const targetElements = getTargetElements();
   let processedCount = 0;
 
-  // Process each target element
-  for (const element of targetElements) {
-    if (!processedResultElements.has(element)) {
-      const isProcessingRef = { current: isProcessing };
-      const success = renderFunctionResult(element, isProcessingRef);
-      if (success) {
+  if (dirtyResultElements.size > 0) {
+    const candidates = Array.from(dirtyResultElements);
+    dirtyResultElements.clear();
+    for (const candidate of candidates) {
+      inspectedStaticResultElements.delete(candidate);
+      if (processSingleResultElement(candidate)) {
         processedCount++;
       }
+    }
+    if (CONFIG.debug && processedCount > 0) {
+      logger.debug(`Processed ${processedCount} function results`);
+    }
+    return processedCount;
+  }
+
+  const targetElements = getTargetElements().filter(
+    el => !processedResultElements.has(el) && !ignoredResultElements.has(el) && !inspectedStaticResultElements.has(el),
+  );
+
+  if (targetElements.length > RESULT_INITIAL_SYNC_LIMIT) {
+    const immediateSlice = targetElements.slice(-RESULT_INITIAL_SYNC_LIMIT);
+    historicalResultPendingElements = targetElements.slice(0, -RESULT_INITIAL_SYNC_LIMIT);
+    if (historicalResultDrainTimer === null && historicalResultPendingElements.length > 0) {
+      historicalResultDrainTimer = setTimeout(drainHistoricalResultElements, 16);
+    }
+    for (const element of immediateSlice) {
+      if (processSingleResultElement(element)) {
+        processedCount++;
+      }
+    }
+    return processedCount;
+  }
+
+  for (const element of targetElements) {
+    if (processSingleResultElement(element)) {
+      processedCount++;
     }
   }
 
@@ -72,19 +166,14 @@ const getTargetElements = (): HTMLElement[] => {
           elements.push(match);
         }
       }
-
-      // If the selector contains multiple classes, also try to find elements by individual classes
-      if (selector.includes('.') && selector.includes(' ')) {
-        // This might be a complex selector with multiple classes
-        handleComplexSelector(selector, elements);
-      } else if (selector.startsWith('div.') && selector.split('.').length > 2) {
-        // This is a div with multiple classes like 'div.class1.class2.class3'
-        handleMultiClassSelector(selector, elements);
-      }
     } catch (e) {
       logger.error(`Invalid selector: ${selector}`, e);
-      // Try alternative approach for complex selectors
-      if (selector.includes('.')) {
+      // Try alternative approach for complex selectors with unescaped characters
+      if (selector.includes('.') && selector.includes(' ')) {
+        handleComplexSelector(selector, elements);
+      } else if (selector.startsWith('div.') && selector.split('.').length > 2) {
+        handleMultiClassSelector(selector, elements);
+      } else if (selector.includes('.')) {
         handleFallbackSelector(selector, elements);
       }
     }
@@ -184,9 +273,13 @@ const handleFallbackSelector = (selector: string, elements: HTMLElement[]): void
  * Handle DOM changes by checking for new function results
  */
 const handleDomChanges = (): void => {
-  setTimeout(() => {
+  if (resultDebounceTimer !== null) {
+    clearTimeout(resultDebounceTimer);
+  }
+  resultDebounceTimer = setTimeout(() => {
+    resultDebounceTimer = null;
     processFunctionResults();
-  }, 0);
+  }, 120);
 };
 
 /**
@@ -211,6 +304,8 @@ export const startFunctionResultMonitoring = (): void => {
   // Initial processing
   processFunctionResults();
 
+  const resultSelectorCombined = CONFIG.function_result_selector.join(',');
+
   // Create a new mutation observer
   functionResultObserver = new MutationObserver(mutations => {
     let shouldProcess = false;
@@ -218,48 +313,89 @@ export const startFunctionResultMonitoring = (): void => {
 
     // Check if any mutation might contain a function result
     for (const mutation of mutations) {
+      const targetEl =
+        mutation.target.nodeType === Node.ELEMENT_NODE
+          ? (mutation.target as Element)
+          : mutation.target.parentElement;
+      if (targetEl?.closest(RESULT_INTERNAL_IGNORE_SELECTOR)) {
+        continue;
+      }
+
       if (mutation.type === 'childList') {
         for (const node of Array.from(mutation.addedNodes)) {
           if (node.nodeType === Node.ELEMENT_NODE) {
             const element = node as Element;
-
-            // Check if the element matches any function result selector
-            const isTargetElement = CONFIG.function_result_selector?.some(selector => {
-              try {
-                return element.matches(selector);
-              } catch (e) {
-                return false;
-              }
-            });
-
-            // Check if the element contains any elements matching the function result selectors
-            const hasTargetElements = CONFIG.function_result_selector?.some(selector => {
-              try {
-                return element.querySelectorAll(selector).length > 0;
-              } catch (e) {
-                return false;
-              }
-            });
-
-            // Also check if the content of any text nodes might contain function result patterns
-            if (
-              element.textContent &&
-              (element.textContent.includes('<function_result') || element.textContent.includes('</function_result>'))
-            ) {
-              potentialFunctionResult = true;
+            if (element.matches(RESULT_INTERNAL_IGNORE_SELECTOR) || element.closest(RESULT_INTERNAL_IGNORE_SELECTOR)) {
+              continue;
             }
 
-            if (isTargetElement || hasTargetElements || potentialFunctionResult) {
+            // Fast check for function result markers only when target selector matches
+            let isOrHasTarget = false;
+            try {
+              if (element.matches(resultSelectorCombined)) {
+                isOrHasTarget = true;
+                collectDirtyResultElement(element as HTMLElement);
+              } else if (element.childElementCount < 80) {
+                const foundResults = element.querySelectorAll<HTMLElement>(resultSelectorCombined);
+                if (foundResults.length > 0) {
+                  isOrHasTarget = true;
+                  for (let i = 0; i < foundResults.length; i++) {
+                    collectDirtyResultElement(foundResults[i]);
+                  }
+                }
+              }
+            } catch (_e) {
+              isOrHasTarget = CONFIG.function_result_selector!.some(selector => {
+                try {
+                  if (element.matches(selector)) {
+                    collectDirtyResultElement(element as HTMLElement);
+                    return true;
+                  }
+                  if (element.childElementCount < 80) {
+                    const found = element.querySelectorAll<HTMLElement>(selector);
+                    for (let i = 0; i < found.length; i++) {
+                      collectDirtyResultElement(found[i]);
+                    }
+                    return found.length > 0;
+                  }
+                  return false;
+                } catch (_err) {
+                  return false;
+                }
+              });
+            }
+
+            if (!isOrHasTarget && element.childElementCount > 8) {
+              continue;
+            }
+
+            const textContent = element.textContent || '';
+            if (
+              textContent.includes('<function_result') ||
+              textContent.includes('</function_result>') ||
+              textContent.includes('<system_message')
+            ) {
+              potentialFunctionResult = true;
               shouldProcess = true;
-              break;
+              continue;
+            }
+
+            if (isOrHasTarget && (textContent.length === 0 || textContent.includes('<function_result'))) {
+              shouldProcess = true;
+              continue;
             }
           } else if (node.nodeType === Node.TEXT_NODE) {
             // Also check text nodes for function result patterns
             const textContent = node.textContent || '';
             if (textContent.includes('<function_result') || textContent.includes('</function_result>')) {
+              try {
+                const ancestorResult = node.parentElement?.closest<HTMLElement>(resultSelectorCombined);
+                if (ancestorResult) collectDirtyResultElement(ancestorResult);
+              } catch (_e) {
+                // Ignore invalid combined selector
+              }
               potentialFunctionResult = true;
               shouldProcess = true;
-              break;
             }
           }
         }
@@ -267,12 +403,16 @@ export const startFunctionResultMonitoring = (): void => {
         // Check if the characterData mutation might be adding function result content
         const textContent = mutation.target.textContent || '';
         if (textContent.includes('<function_result') || textContent.includes('</function_result>')) {
+          try {
+            const ancestorResult = mutation.target.parentElement?.closest<HTMLElement>(resultSelectorCombined);
+            if (ancestorResult) collectDirtyResultElement(ancestorResult);
+          } catch (_e) {
+            // Ignore invalid combined selector
+          }
           potentialFunctionResult = true;
           shouldProcess = true;
         }
       }
-
-      if (shouldProcess) break;
     }
 
     if (shouldProcess) {
@@ -288,7 +428,6 @@ export const startFunctionResultMonitoring = (): void => {
     childList: true,
     subtree: true,
     characterData: true,
-    characterDataOldValue: true,
   });
 
   if (CONFIG.debug) {
@@ -300,6 +439,16 @@ export const startFunctionResultMonitoring = (): void => {
  * Stop direct monitoring of content for function results
  */
 export const stopFunctionResultMonitoring = (): void => {
+  if (resultDebounceTimer !== null) {
+    clearTimeout(resultDebounceTimer);
+    resultDebounceTimer = null;
+  }
+  if (historicalResultDrainTimer !== null) {
+    clearTimeout(historicalResultDrainTimer);
+    historicalResultDrainTimer = null;
+  }
+  historicalResultPendingElements = [];
+  dirtyResultElements.clear();
   if (functionResultObserver) {
     functionResultObserver.disconnect();
     functionResultObserver = null;

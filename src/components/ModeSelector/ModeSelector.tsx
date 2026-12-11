@@ -23,6 +23,7 @@ const WEB_PLATFORMS: WebPlatform[] = [
   { id: 'qwen', name: 'Qwen', url: 'https://chat.qwen.ai/', models: ['Choose an available model in Qwen'] },
   { id: 'chathub', name: 'ChatHub', url: 'https://app.chathub.gg/chat/cloud-glm-5.3?cid=d6fb4088-ad5c-41f2-a513-4658ec1f06de', models: ['GLM-5.3'] },
   { id: 'copilot', name: 'Microsoft Copilot', url: 'https://copilot.microsoft.com', models: ['GPT-4o'] },
+  { id: 'useai', name: 'Use AI', url: 'https://use.ai/es', models: ['Choose an available model in Use AI'] },
   { id: 'arena', name: 'Arena.ai Direct', url: 'https://arena.ai/text/direct?model_a=max', models: ['Choose a model in Arena'] },
   { id: 'zai', name: 'Z.ai', url: 'https://chat.z.ai/', models: ['Choose an available model in Z.ai'] },
   { id: 'aistudio', name: 'Google AI Studio', url: 'https://aistudio.google.com/prompts/new_chat', models: ['Choose an available model in AI Studio'] },

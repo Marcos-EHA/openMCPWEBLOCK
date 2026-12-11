@@ -1,6 +1,7 @@
 import type { FunctionInfo } from '../core/types';
 import { CONFIG } from '../core/config';
 import { createLogger } from '@extension/shared/lib/logger';
+import { isQuotedProtocolBlock } from './protocolGuard';
 
 /**
  * JSON function call line types
@@ -13,6 +14,7 @@ interface JSONFunctionLine {
   name?: string;
   call_id?: number | string;
   text?: string;
+  content?: string;
   key?: string;
   value?: any;
 }
@@ -187,44 +189,52 @@ function reconstructJSONObjects(lines: string[]): string[] {
   let currentObject = '';
   let braceDepth = 0;
   let inObject = false;
+  let inString = false;
+  let escapeNext = false;
 
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue; // Skip empty lines
-
-    // Count braces to track object boundaries
-    for (const char of trimmed) {
+  const fullText = lines.map(l => l.trim()).filter(Boolean).join(' ');
+  for (let i = 0; i < fullText.length; i++) {
+    const char = fullText[i];
+    if (!inObject) {
+      if (char === '{') {
+        inObject = true;
+        braceDepth = 1;
+        currentObject = '{';
+      }
+      continue;
+    }
+    currentObject += char;
+    if (escapeNext) {
+      escapeNext = false;
+      continue;
+    }
+    if (char === "\\" && inString) {
+      escapeNext = true;
+      continue;
+    }
+    if (char === "\"") {
+      inString = !inString;
+      continue;
+    }
+    if (!inString) {
       if (char === '{') {
         braceDepth++;
-        inObject = true;
       } else if (char === '}') {
         braceDepth--;
+        if (braceDepth === 0) {
+          reconstructed.push(currentObject.trim());
+          currentObject = '';
+          inObject = false;
+        }
       }
     }
-
-    // Accumulate lines for current object (join with space)
-    currentObject += (currentObject ? ' ' : '') + trimmed;
-
-    // When braces balance back to 0, we have a complete object
-    if (inObject && braceDepth === 0) {
-      reconstructed.push(currentObject);
-      currentObject = '';
-      inObject = false;
-    }
   }
-
-  // If there's leftover content (incomplete object), add it
   if (currentObject.trim()) {
-    reconstructed.push(currentObject);
+    reconstructed.push(currentObject.trim());
   }
-
   return reconstructed;
 }
 
-/**
- * Check if content contains JSON-style function calls
- * Returns detailed information about the JSON function call state
- */
 export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
   let content = '';
 
@@ -281,20 +291,31 @@ export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
     }
   }
 
-  // Priority 4: Use raw textContent but extract JSON objects directly
+  // Priority 4: Use raw textContent, extracting JSON objects only if it looks like a JSON function call
   if (!content) {
     const rawContent = block.textContent?.trim() || '';
-    // Use extractJSONObjects to get clean JSON from potentially polluted content
-    const jsonObjects = extractJSONObjects(rawContent);
-    if (jsonObjects.length > 0) {
-      content = jsonObjects.join('\n');
-      if (CONFIG.debug) {
-        logger.debug('[JSON Parser] Extracted', jsonObjects.length, 'JSON objects from raw content');
+    const mayContainJsonCall =
+      rawContent.includes('"type"') ||
+      rawContent.includes("'type'") ||
+      rawContent.includes('function_call');
+    if (mayContainJsonCall) {
+      const jsonObjects = extractJSONObjects(rawContent);
+      if (jsonObjects.length > 0) {
+        content = jsonObjects.join('\n');
+        if (CONFIG.debug) {
+          logger.debug('[JSON Parser] Extracted', jsonObjects.length, 'JSON objects from raw content');
+        }
+      } else {
+        content = rawContent;
       }
     } else {
       content = rawContent;
     }
   }
+
+  // Result wrappers and neutralised historical replays are never live calls. The test is structural
+  // (first marker wins), so a live call that only MENTIONS these markers in a parameter value still parses.
+  if (isQuotedProtocolBlock(content)) return { hasFunctionCalls: false, isComplete: false, hasInvoke: false, hasParameters: false, hasClosingTags: false, languageTag: null, detectedBlockType: null, partialTagDetected: false };
 
   const result: FunctionInfo = {
     hasFunctionCalls: false,
@@ -328,8 +349,7 @@ export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
 
   const hasParameter =
     content.includes('"parameter"') ||
-    content.includes("'parameter'") ||
-    (hasTypeField && /\bparameter\b/u.test(content));
+    content.includes("'parameter'");
 
   // Also check if it looks like start of JSON object with type field
   const looksLikeJSONStart =
@@ -395,16 +415,8 @@ export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
 
     // Split by "} {" pattern to separate individual JSON objects
     // Use regex to handle optional whitespace between objects
-    const splitContent = content.split(/\}\s*\{/);
-
-    lines = splitContent.map((part, index, array) => {
-      // First object: add closing brace
-      if (index === 0) return part + '}';
-      // Last object: add opening brace
-      if (index === array.length - 1) return '{' + part;
-      // Middle objects: add both braces
-      return '{' + part + '}';
-    });
+    const extracted = extractJSONObjects(content);
+    lines = extracted.length > 0 ? extracted : [content];
 
     if (CONFIG.debug) {
       logger.debug('[JSON Parser] Split into', lines.length, 'separate JSON objects');
@@ -449,16 +461,23 @@ export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
         break;
 
       case 'description':
-        state.description = parsed.text || null;
+        state.description = parsed.text || parsed.content || null;
         break;
 
       case 'parameter':
         state.parameterCount++;
         break;
 
-      case 'function_call_end':
-        state.hasFunctionEnd = true;
+      case 'function_call_end': {
+        const endingCallId = parsed.call_id?.toString() || null;
+        if (
+          state.hasFunctionStart &&
+          (!state.callId || !endingCallId || state.callId === endingCallId)
+        ) {
+          state.hasFunctionEnd = true;
+        }
         break;
+      }
     }
   }
 
@@ -500,7 +519,7 @@ export const extractJSONFunctionInfo = (
   callId: string | null;
   description: string | null;
 } => {
-  const lines = content.split('\n');
+  const lines = [...extractJSONObjects(content), ...content.split(/\r?\n/)];
   let functionName: string | null = null;
   let callId: string | null = null;
   let description: string | null = null;
@@ -535,7 +554,7 @@ export const extractJSONFunctionInfo = (
       functionName = parsed.name || null;
       callId = parsed.call_id?.toString() || null;
     } else if (parsed.type === 'description') {
-      description = parsed.text || null;
+      description = parsed.text || parsed.content || null;
     }
 
     // Early exit once we have all info
@@ -560,7 +579,7 @@ export const extractJSONParameters = (content: string): Record<string, any> => {
     return parameters;
   }
 
-  const lines = content.split('\n');
+  const lines = [...extractJSONObjects(content), ...content.split(/\r?\n/)];
 
   // First pass: Extract from complete, parseable JSON lines
   for (const line of lines) {

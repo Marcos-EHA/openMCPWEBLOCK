@@ -1,5 +1,6 @@
 import { CDPConnection } from './ChromeCDP.js'
 import { getWebPlatformById } from '../../utils/webPlatforms.js'
+import { SA_COMPOSER_BUTTON_SELECTOR } from './SAComposerReadiness.js'
 
 export interface SAConfigurationSnapshot {
   mcpEnabled: boolean | null
@@ -43,6 +44,7 @@ const REQUIRED_BUILT_IN_FACTORIES = [
   'github-copilot-adapter',
   'chatgpt-adapter',
   'claude-adapter',
+  'useai-adapter',
   'arena-adapter',
   'chatx-adapter',
   'deepseek-adapter',
@@ -69,6 +71,7 @@ const PLATFORM_ADAPTERS: Record<string, { factory: string; plugin: string }> = {
   chathub: { factory: 'chathub-adapter', plugin: 'ChatHubAdapter' },
   chatx: { factory: 'chatx-adapter', plugin: 'ChatXAdapter' },
   claude: { factory: 'claude-adapter', plugin: 'ClaudeAdapter' },
+  useai: { factory: 'useai-adapter', plugin: 'UseAIAdapter' },
   arena: { factory: 'arena-adapter', plugin: 'ArenaAdapter' },
   zai: { factory: 'z-adapter', plugin: 'ZAdapter' },
   aistudio: { factory: 'aistudio-adapter', plugin: 'AIStudioAdapter' },
@@ -213,20 +216,25 @@ const inspectExpression = `(() => {
   const preferences = state.preferences && typeof state.preferences === 'object'
     ? state.preferences
     : {};
-  const roots = [document];
-  for (let index = 0; index < roots.length; index++) {
-    for (const element of roots[index].querySelectorAll('*')) {
-      if (element.shadowRoot) roots.push(element.shadowRoot);
-    }
-  }
-  const button = roots.flatMap(root => [
-    ...root.querySelectorAll('#mcp-popover-container button[aria-label^="MCP Settings"]')
-  ]).find(element => {
+  const buttonSelector = '${SA_COMPOSER_BUTTON_SELECTOR}';
+  const isButtonVisible = element => {
     const bounds = element.getBoundingClientRect();
     const style = getComputedStyle(element);
-    return bounds.width > 0 && bounds.height > 0 &&
+    return (document.hidden || (bounds.width > 0 && bounds.height > 0)) &&
       style.display !== 'none' && style.visibility !== 'hidden';
-  });
+  };
+  let button = [...document.querySelectorAll(buttonSelector)].find(isButtonVisible);
+  if (!button) {
+    const roots = [document];
+    for (let index = 0; index < roots.length; index++) {
+      for (const element of roots[index].querySelectorAll('*')) {
+        if (element.shadowRoot) roots.push(element.shadowRoot);
+      }
+    }
+    button = roots.flatMap(root => [
+      ...root.querySelectorAll(buttonSelector)
+    ]).find(isButtonVisible);
+  }
   const container = button?.closest('#mcp-popover-container');
   const buttonBounds = button?.getBoundingClientRect();
   const buttonText = container?.querySelector('.mcp-chatgpt-button-text');

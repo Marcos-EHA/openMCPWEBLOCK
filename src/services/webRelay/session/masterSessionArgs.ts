@@ -17,16 +17,17 @@ export function parseMasterSessionAddArgs(
   if (remaining.startsWith('--')) {
     const platformOption = remaining.match(/^--platform(?:\s+(\S+))?(?:\s+([\s\S]*))?$/i)
     if (!platformOption) {
-      throw new Error('Usage: /mcp master-session add --platform <chatgpt|claude|zai|chatx|kimi|arena> [name].')
+      throw new Error('Usage: /mcp master-session add --platform <chatgpt|claude|zai|chatx|kimi|arena|useai> [name].')
     }
     const requestedPlatform = platformOption[1]?.toLowerCase()
     if (!requestedPlatform) {
-      throw new Error('Usage: /mcp master-session add --platform <chatgpt|claude|zai|chatx|kimi|arena> [name].')
+      throw new Error('Usage: /mcp master-session add --platform <chatgpt|claude|zai|chatx|kimi|arena|useai> [name].')
     }
     if (requestedPlatform !== 'chatgpt' && requestedPlatform !== 'claude' &&
       requestedPlatform !== 'zai' && requestedPlatform !== 'chatx' &&
-      requestedPlatform !== 'kimi' && requestedPlatform !== 'arena') {
-      throw new Error('Platform must be "chatgpt", "claude", "zai", "chatx", "kimi", or "arena".')
+      requestedPlatform !== 'kimi' && requestedPlatform !== 'arena' &&
+      requestedPlatform !== 'useai') {
+      throw new Error('Platform must be "chatgpt", "claude", "zai", "chatx", "kimi", "arena", or "useai".')
     }
     platformId = requestedPlatform
     remaining = (platformOption[2] ?? '').trim()
@@ -51,6 +52,7 @@ export function parseMasterSessionAddArgs(
         : platformId === 'chatx' ? 'ChatX'
           : platformId === 'kimi' ? 'Kimi'
             : platformId === 'arena' ? 'Arena.ai'
+              : platformId === 'useai' ? 'Use AI'
               : 'ChatGPT'
     const existingNames = new Set(existingSources.map(source => source.name.toLocaleLowerCase()))
     let name = baseName

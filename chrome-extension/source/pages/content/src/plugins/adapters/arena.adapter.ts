@@ -1,12 +1,25 @@
 import type { Root } from 'react-dom/client';
 import { BaseAdapterPlugin } from './base.adapter';
 import type { AdapterCapability, PluginContext } from '../plugin-types';
+import { insertTextIntoArenaEditor } from './arena.adapter.editor';
 import {
+  describeArenaInputCandidates,
   findArenaInput,
   findArenaInsertionPoint,
   findArenaSendButton,
+  findArenaStopButton,
+  isArenaTextarea,
+  isEditableArenaInput,
   isSupportedArenaPath,
+  waitForArenaInput,
 } from './arena.adapter.selectors';
+
+/**
+ * How long insertText waits for the composer before giving up. Arena re-mounts the
+ * composer when a conversation opens or a reply finishes, so a tool result that lands
+ * in that gap used to fail with "Could not find the Arena Direct Chat input".
+ */
+const COMPOSER_WAIT_MS = 5000;
 
 export class ArenaAdapter extends BaseAdapterPlugin {
   readonly name = 'ArenaAdapter';
@@ -17,9 +30,18 @@ export class ArenaAdapter extends BaseAdapterPlugin {
   private observer: MutationObserver | null = null;
   private popoverContainer: HTMLElement | null = null;
   private popoverRoot: Root | null = null;
+  private isRenderingPopover = false;
   private compactControlStyles: HTMLStyleElement | null = null;
   private popoverRefreshTimer: number | null = null;
   private readonly refreshPopover = () => {
+    if (
+      this.popoverContainer &&
+      this.popoverContainer.isConnected &&
+      this.popoverRoot &&
+      isSupportedArenaPath(window.location.pathname)
+    ) {
+      return;
+    }
     if (this.popoverRefreshTimer !== null) return;
     this.popoverRefreshTimer = window.setTimeout(() => {
       this.popoverRefreshTimer = null;
@@ -72,24 +94,63 @@ export class ArenaAdapter extends BaseAdapterPlugin {
   }
 
   async insertText(text: string, options?: { targetElement?: HTMLElement }): Promise<boolean> {
-    const input = options?.targetElement ?? findArenaInput();
-    if (!(input instanceof HTMLTextAreaElement) || !input.isConnected || input.disabled || input.readOnly) {
-      this.context.logger.error('Could not find the Arena Direct Chat input');
+    const input = options?.targetElement ?? (await waitForArenaInput(COMPOSER_WAIT_MS));
+    if (!(input instanceof HTMLElement) || !input.isConnected || !isEditableArenaInput(input)) {
+      // Say what the page does contain: the next failure then shows whether Arena renamed the
+      // field, moved it out of its <form>, or never mounted it.
+      this.context.logger.error(
+        `Could not find the Arena Direct Chat input (waited up to ${COMPOSER_WAIT_MS}ms on ${window.location.pathname}; ${describeArenaInputCandidates()})`,
+      );
       return false;
+    }
+
+    if (!isArenaTextarea(input)) {
+      // Arena's composer is a TipTap/ProseMirror editor: it has no `value` to set.
+      const result = await insertTextIntoArenaEditor(input, text);
+      if (!result.inserted) {
+        this.context.logger.error(`Could not insert text into the Arena composer: ${result.reason}`);
+        return false;
+      }
+      this.context.logger.debug(`Inserted ${text.length} characters into the Arena composer (${result.method})`);
+      return true;
     }
 
     input.focus();
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-    if (setter) setter.call(input, text);
-    else input.value = text;
-    input.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }));
+    const existing = input.value ?? '';
+    const nextText = existing.trim().length > 0 ? existing + '\n\n' + text : text;
+    const tracker = (input as HTMLTextAreaElement & { _valueTracker?: { setValue(value: string): void } })._valueTracker;
+    tracker?.setValue(existing);
+    if (setter) setter.call(input, nextText);
+    else input.value = nextText;
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, data: nextText }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
     return true;
   }
 
   async submitForm(options?: { formElement?: HTMLFormElement }): Promise<boolean> {
-    const composer = options?.formElement ?? findArenaInput()?.closest('form');
-    const button = findArenaSendButton(composer);
+    const resolveComposer = () => options?.formElement ?? findArenaInput()?.closest('form');
+    let button = findArenaSendButton(resolveComposer());
+    const startedAt = Date.now();
+    const deadline = startedAt + 10000;
+    while (!button && Date.now() < deadline) {
+      const input = findArenaInput();
+
+      // Nudge React's value tracking for a textarea composer, or fire an input event on ProseMirror.
+      if (input && isArenaTextarea(input) && input.value.trim().length > 0) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+        const tracker = (input as HTMLTextAreaElement & { _valueTracker?: { setValue(value: string): void } })._valueTracker;
+        const currentValue = input.value;
+        tracker?.setValue('');
+        if (setter) setter.call(input, currentValue);
+        input.dispatchEvent(new InputEvent('input', { bubbles: true, data: currentValue }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      } else if (input && !isArenaTextarea(input) && (input.textContent ?? '').trim().length > 0 && Date.now() - startedAt > 1200) {
+        input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '' }));
+      }
+      await new Promise(resolve => window.setTimeout(resolve, 100));
+      button = findArenaSendButton(resolveComposer());
+    }
     if (!button) {
       this.context.logger.error('Could not find an enabled Arena Direct Chat send button');
       return false;
@@ -105,18 +166,28 @@ export class ArenaAdapter extends BaseAdapterPlugin {
       this.removePopover();
       return;
     }
+    if (this.popoverContainer?.isConnected && this.popoverContainer.childElementCount > 0 && this.popoverContainer.closest('form')) {
+      return;
+    }
     const insertionPoint = findArenaInsertionPoint();
     if (!insertionPoint) return;
     const isAtInsertionPoint = (container: Element): boolean =>
       container.parentElement === insertionPoint.container &&
       container.nextElementSibling === insertionPoint.insertBefore;
     if (this.popoverContainer?.isConnected) {
-      if (isAtInsertionPoint(this.popoverContainer)) return;
-      insertionPoint.container.insertBefore(this.popoverContainer, insertionPoint.insertBefore);
+      if (!isAtInsertionPoint(this.popoverContainer)) {
+        insertionPoint.container.insertBefore(this.popoverContainer, insertionPoint.insertBefore);
+      }
+      if (this.popoverContainer.childElementCount === 0 && !this.popoverRoot && !this.isRenderingPopover) {
+        void this.renderPopover(this.popoverContainer);
+      }
       return;
     }
     if (this.popoverContainer) {
       insertionPoint.container.insertBefore(this.popoverContainer, insertionPoint.insertBefore);
+      if (this.popoverContainer.childElementCount === 0 && !this.popoverRoot && !this.isRenderingPopover) {
+        void this.renderPopover(this.popoverContainer);
+      }
       return;
     }
 
@@ -124,6 +195,9 @@ export class ArenaAdapter extends BaseAdapterPlugin {
     if (existingContainer) {
       if (isAtInsertionPoint(existingContainer)) {
         this.popoverContainer = existingContainer as HTMLElement;
+        if (this.popoverContainer.childElementCount === 0 && !this.popoverRoot && !this.isRenderingPopover) {
+          void this.renderPopover(this.popoverContainer);
+        }
         return;
       }
       existingContainer.remove();
@@ -166,14 +240,21 @@ export class ArenaAdapter extends BaseAdapterPlugin {
   }
 
   private async renderPopover(container: HTMLElement): Promise<void> {
+    this.isRenderingPopover = true;
     try {
       const [React, ReactDOM, { MCPPopover }] = await Promise.all([
         import('react'),
         import('react-dom/client'),
         import('../../components/mcpPopover/mcpPopover'),
       ]);
-      if (!container.isConnected || this.popoverContainer !== container) return;
+      if (this.popoverContainer !== container) return;
+      if (!container.isConnected) {
+        const insertionPoint = findArenaInsertionPoint();
+        if (!insertionPoint) return;
+        insertionPoint.container.insertBefore(container, insertionPoint.insertBefore);
+      }
 
+      this.popoverRoot?.unmount();
       this.popoverRoot = ReactDOM.createRoot(container);
       this.popoverRoot.render(
         React.createElement(MCPPopover, {
@@ -187,6 +268,8 @@ export class ArenaAdapter extends BaseAdapterPlugin {
         container.remove();
         this.popoverContainer = null;
       }
+    } finally {
+      this.isRenderingPopover = false;
     }
   }
 

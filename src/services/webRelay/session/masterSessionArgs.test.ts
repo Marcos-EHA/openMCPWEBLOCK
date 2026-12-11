@@ -44,6 +44,13 @@ describe('parseMasterSessionAddArgs', () => {
     })
   })
 
+  test('creates a named Use AI source when only its platform is specified', () => {
+    expect(parseMasterSessionAddArgs('--platform useai', [])).toEqual({
+      platformId: 'useai',
+      name: 'Use AI',
+    })
+  })
+
   test('preserves an explicit quoted name and defaults to ChatGPT', () => {
     expect(parseMasterSessionAddArgs('"Cuenta de trabajo"', [])).toEqual({
       platformId: 'chatgpt',
@@ -53,7 +60,7 @@ describe('parseMasterSessionAddArgs', () => {
 
   test('rejects unknown platforms and incomplete platform options', () => {
     expect(() => parseMasterSessionAddArgs('--platform gemini', [])).toThrow(
-      'chatgpt", "claude", "zai", "chatx", "kimi", or "arena"',
+      'chatgpt", "claude", "zai", "chatx", "kimi", "arena", or "useai"',
     )
     expect(() => parseMasterSessionAddArgs('--platform', [])).toThrow('Usage:')
   })

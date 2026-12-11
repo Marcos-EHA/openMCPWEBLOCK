@@ -23,6 +23,11 @@ declare global {
 export const stalledStreams = new Set<string>(); // Set of stalled blockIds
 export const stalledStreamRetryCount = new Map<string, number>(); // Track retry attempts
 export const preExistingIncompleteBlocks = new Set<string>(); // Track function calls that were incomplete at page load
+const stalledIgnoredElements = new WeakSet<Element>();
+const stalledCheckedLengths = new WeakMap<Element, number>();
+
+const getStalledTargetSelector = (): string =>
+  CONFIG.targetSelectors && CONFIG.targetSelectors.length > 0 ? CONFIG.targetSelectors.join(', ') : 'pre, code';
 
 // Timer for stalled stream detection
 export let stalledStreamCheckTimer: ReturnType<typeof setInterval> | null = null;
@@ -99,10 +104,45 @@ export const detectPreExistingIncompleteBlocks = (): void => {
   // Find all function blocks that are incomplete
   const functionBlocks = document.querySelectorAll('.function-block.function-loading');
 
-  // Also try to find potential function call content that might not be properly marked yet
-  const potentialFunctionCalls = Array.from(document.querySelectorAll('pre, code')).filter(el => {
+  // Only check the tail of the conversation at page load instead of scanning thousands of historical <pre> blocks
+  const allTargets = document.querySelectorAll(getStalledTargetSelector());
+  const tailStartIndex = Math.max(0, allTargets.length - 10);
+  for (let i = 0; i < tailStartIndex; i++) {
+    const historicalEl = allTargets[i];
+    if (historicalEl) stalledIgnoredElements.add(historicalEl);
+  }
+  const recentTargets: Element[] = [];
+  for (let i = tailStartIndex; i < allTargets.length; i++) {
+    const el = allTargets[i];
+    if (el) recentTargets.push(el);
+  }
+  const potentialFunctionCalls = recentTargets.filter((el, idx) => {
+    if (stalledIgnoredElements.has(el)) return false;
+    const existingBlockId = el.getAttribute('data-block-id');
+    if (existingBlockId && renderedFunctionBlocks.has(existingBlockId)) {
+      stalledIgnoredElements.add(el);
+      return false;
+    }
+    if (el.tagName.toLowerCase() === 'code' && el.closest('pre')) {
+      stalledIgnoredElements.add(el);
+      return false;
+    }
+    if (el.closest('.function-block, .function-result, .mcp-function-result')) {
+      stalledIgnoredElements.add(el);
+      return false;
+    }
     const content = el.textContent || '';
-    return content.includes('<function_calls>') || content.includes('<invoke') || content.includes('<parameter');
+    const currentLength = content.length;
+    if (stalledCheckedLengths.get(el) === currentLength) return false;
+    const isPotential = content.includes('<function_calls>') || content.includes('<invoke') || content.includes('<parameter');
+    if (!isPotential) {
+      if (idx < recentTargets.length - 1) {
+        stalledIgnoredElements.add(el);
+      } else {
+        stalledCheckedLengths.set(el, currentLength);
+      }
+    }
+    return isPotential;
   });
 
   // Create a set of elements to process
@@ -234,19 +274,49 @@ export const checkStalledStreams = (): void => {
   const now = Date.now();
   const stalledTimeout = CONFIG.stalledStreamTimeout;
 
-  // Additional check for any incomplete function calls that might have been missed
-  const potentiallyMissedBlocks = Array.from(document.querySelectorAll('pre, code')).filter(el => {
-    // If already processed or part of function block, skip
-    if (el.closest('.function-block') || el.hasAttribute('data-monitored-node')) {
+  // Only inspect the tail of the document (last 5 target blocks) for missed live streams instead of all historical blocks
+  const allTargetNodes = document.querySelectorAll(getStalledTargetSelector());
+  const tailStart = Math.max(0, allTargetNodes.length - 5);
+  const tailCandidates: Element[] = [];
+  for (let i = tailStart; i < allTargetNodes.length; i++) {
+    const el = allTargetNodes[i];
+    if (el) tailCandidates.push(el);
+  }
+  const potentiallyMissedBlocks = tailCandidates.filter((el, idx) => {
+    if (stalledIgnoredElements.has(el) || el.hasAttribute('data-monitored-node')) {
       return false;
     }
-
+    const existingBlockId = el.getAttribute('data-block-id');
+    if (existingBlockId && renderedFunctionBlocks.has(existingBlockId)) {
+      stalledIgnoredElements.add(el);
+      return false;
+    }
+    if (el.tagName.toLowerCase() === 'code' && el.closest('pre')) {
+      stalledIgnoredElements.add(el);
+      return false;
+    }
     const content = el.textContent || '';
-    return (
+    const currentLength = content.length;
+    if (stalledCheckedLengths.get(el) === currentLength) {
+      return false;
+    }
+    // If already processed or part of function block, or rendered result, skip and cache
+    if (el.closest('.function-block, .function-result, .mcp-function-result')) {
+      stalledIgnoredElements.add(el);
+      return false;
+    }
+    const isMissed =
       content.includes('<function_calls>') ||
       content.includes('<invoke') ||
-      (content.includes('<parameter') && !content.includes('</parameter>'))
-    );
+      (content.includes('<parameter') && !content.includes('</parameter>'));
+    if (!isMissed) {
+      if (idx < tailCandidates.length - 1) {
+        stalledIgnoredElements.add(el);
+      } else {
+        stalledCheckedLengths.set(el, currentLength);
+      }
+    }
+    return isMissed;
   });
 
   // Process potentially missed blocks
@@ -297,15 +367,19 @@ export const checkStalledStreams = (): void => {
         logger.debug(`Stream stalled for block: ${blockId}. No updates for ${Math.round((now - lastUpdate) / 1000)}s`);
 
       // Verify if the block content is actually incomplete
-      const functionCallCompleteCheck = (block.textContent || '').includes('</function_calls>');
+      const sourceEl = document.querySelector('pre[data-block-id="' + blockId + '"], code[data-block-id="' + blockId + '"]');
+      const sourceText = (sourceEl?.textContent || block.textContent || '');
+      const functionCallCompleteCheck = sourceText.includes('</function_calls>') || sourceText.includes('function_call_end') || !!block.querySelector('.execute-button');
       const invokeCompleteCheck = (block.textContent || '').includes('<invoke')
         ? (block.textContent || '').includes('</invoke>')
         : true;
 
-      // If the function call or invoke tags are complete, don't mark as stalled
+      // If the function call or invoke tags are complete, clean loading state instead of marking stalled
       if (functionCallCompleteCheck && invokeCompleteCheck) {
         if (CONFIG.debug)
-          logger.debug(`Block ${blockId} appears complete despite loading status, skipping stalled indicator`);
+          logger.debug(`Block ${blockId} appears complete despite loading status, removing loading class`);
+        block.classList.remove('function-loading');
+        block.classList.add('function-complete');
         streamingLastUpdated.delete(blockId);
         return;
       }
@@ -372,11 +446,11 @@ export const startStalledStreamDetection = (): void => {
   // Add styles for the stalled state
   addStalledStreamStyles();
 
-  // Set up detection at the configured interval
-  // stalledStreamCheckTimer = setInterval(
-  //     checkStalledStreams,
-  //     CONFIG.stalledStreamCheckInterval
-  // );
+  // Set up periodic detection at the configured interval
+  stalledStreamCheckTimer = setInterval(
+      checkStalledStreams,
+      CONFIG.stalledStreamCheckInterval
+  );
 
   // Detect pre-existing incomplete blocks on startup
   detectPreExistingIncompleteBlocks();

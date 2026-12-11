@@ -89,6 +89,8 @@
     .wl-notification p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.4}
     .wl-notification button{margin-top:7px;padding:4px 7px;border:1px solid #705b36;border-radius:5px;background:#302719;color:#ffe0a0;cursor:pointer;font:inherit}
     .wl-notification-close{float:right;margin:-4px -4px 0 8px!important;border:0!important;background:transparent!important;color:#c7b99f!important;font-size:17px!important}
+    .wl-focus-flash{outline:2px solid #64d7ff!important;box-shadow:0 0 0 5px #64d7ff33!important;transition:box-shadow .25s ease,outline .25s ease}
+    .wl-toolbar select.wl-preset-select{font:inherit;color:#dbe7f5;background:#20334d;border:1px solid #405978;border-radius:5px;padding:4px 8px;cursor:pointer}
     #header{flex-wrap:wrap;gap:8px}#inputbar{flex-wrap:wrap}#inputbar #prompt{min-width:180px}
     @media(max-width:760px){.wl-component,.wl-component[data-size=compact]{grid-column:span 12}.wl-root{padding:8px;gap:8px}.wl-toolbar{padding:8px}}
   `;
@@ -106,6 +108,15 @@
     saved[entry.id] = { hidden: entry.wrapper.hidden, size: entry.wrapper.dataset.size, order: Number(entry.wrapper.style.order) || 0, height: entry.wrapper.style.height || '' };
     persist();
   }
+  window.openmcpWorkspaceRevealComponent = id => {
+    const entry = entries.get(id);
+    if (!entry || saved[id]?.hidden === true) return false;
+    if (entry.wrapper.hidden) {
+      entry.wrapper.hidden = false;
+      remember(entry);
+    }
+    return true;
+  };
   function move(entry, delta) {
     const siblings = [...entries.values()].filter(item => item.group === entry.group && item.wrapper.isConnected && !item.wrapper.hidden)
       .sort((a,b) => Number(a.wrapper.style.order)-Number(b.wrapper.style.order));
@@ -290,6 +301,198 @@
     ['Cómo se relacionan los componentes','La petición sale del destino elegido hacia una IDE, Master o pool web. Los eventos actualizan participantes, conversación y actividad. El lienzo muestra los aportes que recibe del sistema de colaboración; la integración de todas las rutas sigue en revisión.'],
     ['Estado de esta versión','La guía describe el funcionamiento revisado en código. Continúa pendiente validar el recorrido completo con instancias reales y corregir indicadores heredados del curador. La referencia de desarrollo es docs/WORKSPACE.md.']
   ];
+  const componentSpecs = new Map();
+  function buildReportsToolbarElement() {
+    const bar = el('div', undefined, 'workspace-reports-toolbar');
+    bar.dataset.workspaceReportsToolbar = 'true';
+    const brushBtn = button('🖌 Señalar con pincel', () => activateReportMode(true), 'Activar el pincel para señalar un elemento o sección del Workspace');
+    brushBtn.className = 'workspace-report-brush-btn';
+    brushBtn.dataset.activateReportBrush = 'true';
+    const filterLabel = el('label', 'Estado ', 'workspace-reports-filter-label');
+    const filterSelect = el('select');
+    filterSelect.dataset.userReportsFilter = 'true';
+    filterSelect.setAttribute('aria-label', 'Filtrar reportes por estado');
+    for (const [val, txt] of [['all', 'Todos'], ['review', 'Por revisar'], ['active', 'Activos'], ['resolved', 'Resueltos']]) {
+      const opt = el('option', txt);
+      opt.value = val;
+      filterSelect.appendChild(opt);
+    }
+    filterSelect.addEventListener('change', () => {
+      if (typeof window.setWorkspaceReportsFilter === 'function') window.setWorkspaceReportsFilter(filterSelect.value);
+    });
+    filterLabel.appendChild(filterSelect);
+    const refreshBtn = button('↻ Actualizar', () => {
+      if (typeof window.loadWorkspaceReports === 'function') window.loadWorkspaceReports();
+    }, 'Actualizar lista de reportes del Workspace');
+    refreshBtn.className = 'workspace-reports-refresh-btn';
+    bar.append(brushBtn, filterLabel, refreshBtn);
+    return bar;
+  }
+  function hydrateReportsSection(section, isClassic) {
+    if (!section || section.dataset.wlHydrated === 'true') return section;
+    section.dataset.wlHydrated = 'true';
+    const listId = isClassic ? 'classic-user-reports-list' : 'user-reports-list';
+    const statusId = isClassic ? 'classic-user-reports-status' : 'user-reports-status';
+    let listNode = section.querySelector('#' + listId) || section.querySelector('[data-user-reports-list]');
+    let statusNode = section.querySelector('#' + statusId) || section.querySelector('[data-user-reports-status]');
+    if (!section.querySelector('[data-workspace-reports-toolbar]')) {
+      const bar = buildReportsToolbarElement();
+      if (listNode) listNode.before(bar);
+      else section.appendChild(bar);
+    }
+    if (!listNode) {
+      listNode = el('div');
+      listNode.id = listId;
+      const empty = el('span', 'Aún no hay reportes de componentes.', 'empty-hint');
+      listNode.appendChild(empty);
+      section.appendChild(listNode);
+    }
+    listNode.dataset.userReportsList = 'true';
+    if (!statusNode) {
+      statusNode = el('div', undefined, 'project-docs-note');
+      statusNode.id = statusId;
+      statusNode.setAttribute('role', 'status');
+      section.appendChild(statusNode);
+    }
+    statusNode.dataset.userReportsStatus = 'true';
+    return section;
+  }
+  function buildLogsSectionContent(container, isClassic) {
+    if (!container || container.dataset.wlHydrated === 'true') return container;
+    container.dataset.wlHydrated = 'true';
+    const bar = el('div', undefined, 'workspace-logs-toolbar');
+    bar.dataset.workspaceLogsToolbar = 'true';
+    const sourceLabel = el('label', 'Fuente ', 'workspace-logs-filter-label');
+    const sourceSelect = el('select');
+    sourceSelect.dataset.workspaceLogsSource = 'true';
+    sourceSelect.setAttribute('aria-label', 'Filtrar logs por fuente');
+    for (const [val, txt] of [
+      ['all', 'Todas las fuentes'],
+      ['mcp', 'MCP / Herramientas'],
+      ['webui', 'WebUI / Coordinación'],
+      ['relay', 'Web Relay / Extensión'],
+      ['orchestrator', 'Orquestador / Pool'],
+      ['antigravity', 'Local / Antigravity'],
+      ['sentinel', 'Sentinel']
+    ]) {
+      const opt = el('option', txt); opt.value = val; sourceSelect.appendChild(opt);
+    }
+    sourceSelect.addEventListener('change', () => {
+      if (typeof window.setWorkspaceLogsSourceFilter === 'function') window.setWorkspaceLogsSourceFilter(sourceSelect.value);
+    });
+    sourceLabel.appendChild(sourceSelect);
+    const sevLabel = el('label', 'Nivel ', 'workspace-logs-filter-label');
+    const sevSelect = el('select');
+    sevSelect.dataset.workspaceLogsSeverity = 'true';
+    sevSelect.setAttribute('aria-label', 'Filtrar logs por nivel');
+    for (const [val, txt] of [
+      ['all', 'Todos los niveles'],
+      ['errors', 'Errores y alertas'],
+      ['error', 'Solo errores'],
+      ['warn', 'Advertencias'],
+      ['info', 'Info / Operaciones']
+    ]) {
+      const opt = el('option', txt); opt.value = val; sevSelect.appendChild(opt);
+    }
+    sevSelect.addEventListener('change', () => {
+      if (typeof window.setWorkspaceLogsSeverityFilter === 'function') window.setWorkspaceLogsSeverityFilter(sevSelect.value);
+    });
+    sevLabel.appendChild(sevSelect);
+    const entLabel = el('label', 'Entidad ', 'workspace-logs-filter-label');
+    const entSelect = el('select');
+    entSelect.dataset.workspaceLogsEntity = 'true';
+    entSelect.setAttribute('aria-label', 'Filtrar logs por entidad vinculada');
+    const allEnt = el('option', 'Todas las entidades');
+    allEnt.value = 'all';
+    entSelect.appendChild(allEnt);
+    entSelect.addEventListener('change', () => {
+      if (typeof window.setWorkspaceLogsEntityFilter === 'function') window.setWorkspaceLogsEntityFilter(entSelect.value);
+    });
+    entLabel.appendChild(entSelect);
+    const searchInput = el('input');
+    searchInput.type = 'search';
+    searchInput.dataset.workspaceLogsSearch = 'true';
+    searchInput.setAttribute('aria-label', 'Buscar en logs del Workspace');
+    searchInput.placeholder = 'Buscar mensaje, instancia, herramienta o ID…';
+    searchInput.addEventListener('input', () => {
+      if (typeof window.setWorkspaceLogsSearchFilter === 'function') window.setWorkspaceLogsSearchFilter(searchInput.value);
+    });
+    const refreshBtn = button('↻ Actualizar', () => {
+      if (typeof window.loadWorkspaceUnifiedLogs === 'function') window.loadWorkspaceUnifiedLogs(true);
+    }, 'Actualizar logs del Workspace');
+    refreshBtn.className = 'workspace-logs-refresh-btn';
+    bar.append(sourceLabel, sevLabel, entLabel, searchInput, refreshBtn);
+    const note = el('div', 'Cada registro está vinculado inteligentemente a su fuente o entidad (instancia local, worker Web Relay, sesión Master, ejecución de herramienta o componente) y permite despachar su atención a cualquier instancia.', 'project-docs-note');
+    const statusNode = el('div', undefined, 'project-docs-note');
+    statusNode.id = isClassic ? 'classic-workspace-logs-status' : 'workspace-logs-status';
+    statusNode.dataset.workspaceLogsStatus = 'true';
+    statusNode.setAttribute('role', 'status');
+    const listNode = el('div', undefined, 'workspace-logs-list');
+    listNode.id = isClassic ? 'classic-workspace-logs-list' : 'workspace-logs-list';
+    listNode.dataset.workspaceLogsList = 'true';
+    listNode.appendChild(el('span', 'Cargando registros del Workspace…', 'empty-hint'));
+    container.append(bar, note, statusNode, listNode);
+    return container;
+  }
+  function registerComponentSpec(spec) {
+    if (!spec || !spec.id) return;
+    componentSpecs.set(spec.id, spec);
+    if (typeof spec.mount === 'function') spec.mount();
+  }
+  registerComponentSpec({
+    id: 'workspace-reports',
+    title: 'Reportes del Workspace',
+    description: 'Informes creados con el modo Reportar y su estado de revisión o atención.',
+    mount() {
+      const canvasSec = document.getElementById('sec-user-reports');
+      if (canvasSec) hydrateReportsSection(canvasSec, false);
+      const classicInstances = document.getElementById('classic-instances');
+      if (classicInstances && !document.getElementById('classic-user-reports')) {
+        const panel = el('div', undefined, 'panel');
+        panel.id = 'classic-user-reports';
+        const header = el('div', undefined, 'panel-header');
+        header.append(el('span', '🖌 Reportes del Workspace', 'panel-name'), el('span', 'ACTIVO', 'panel-status ok'));
+        const body = el('div', undefined, 'panel-body');
+        body.id = 'classic-b-user-reports';
+        const note = el('div', 'Usa el pincel (🖌 Reportar) para señalar cualquier elemento o sección visual y registrar el reporte. Puedes atenderlo desde cualquier instancia.', 'project-docs-note');
+        body.appendChild(note);
+        hydrateReportsSection(body, true);
+        panel.append(header, body);
+        classicInstances.appendChild(panel);
+      }
+    }
+  });
+  registerComponentSpec({
+    id: 'workspace-logs',
+    title: 'Logs del Workspace',
+    description: 'Registro inteligente de eventos, operaciones e incidencias vinculado a su fuente o entidad.',
+    mount() {
+      const canvasContent = document.getElementById('canvas-content');
+      if (canvasContent && !document.getElementById('sec-workspace-logs')) {
+        const sec = el('div', undefined, 'canvas-section');
+        sec.id = 'sec-workspace-logs';
+        sec.appendChild(el('h3', '📜 Logs del Workspace'));
+        buildLogsSectionContent(sec, false);
+        const reportsSec = document.getElementById('sec-user-reports');
+        if (reportsSec && reportsSec.parentElement === canvasContent) reportsSec.after(sec);
+        else canvasContent.appendChild(sec);
+      } else if (document.getElementById('sec-workspace-logs')) {
+        buildLogsSectionContent(document.getElementById('sec-workspace-logs'), false);
+      }
+      const classicInstances = document.getElementById('classic-instances');
+      if (classicInstances && !document.getElementById('classic-workspace-logs')) {
+        const panel = el('div', undefined, 'panel');
+        panel.id = 'classic-workspace-logs';
+        const header = el('div', undefined, 'panel-header');
+        header.append(el('span', '📜 Logs del Workspace', 'panel-name'), el('span', 'VINCULADO', 'panel-status ok'));
+        const body = el('div', undefined, 'panel-body');
+        body.id = 'classic-b-workspace-logs';
+        buildLogsSectionContent(body, true);
+        panel.append(header, body);
+        classicInstances.appendChild(panel);
+      }
+    }
+  });
   const dual = !!document.getElementById('view-classic');
   const roots = dual ? [['classic',document.getElementById('view-classic')],['canvas',document.getElementById('view-canvas')]] : [['canvas',document.getElementById('main')]];
   for (const [group,root] of roots) {
@@ -335,7 +538,7 @@
   if (input) input.before(auxiliary);
   groups.set('shared',auxiliary);
   for (const [id,title,description] of [
-    ['instance-roster','Instancias','Muestra Relays y Masters registrados y sus controles. La disponibilidad depende de su estado real.'],
+    ['instance-roster','Instancias','Muestra Relays y Masters registrados y sus controles. Al abrir una Master, aparece automáticamente salvo que ocultes este componente.'],
     ['workspace-task-board','Tareas IDE','Asignaciones recientes a IDEs y sus respuestas. Se conservan en memoria del proceso; no son todavía pendientes persistentes.'],
     ['workspace-roster','Participantes IDE','Permite seleccionar IDEs conectadas como destino individual o de colaboración.']
   ]) {
@@ -359,14 +562,52 @@
     }
     dialog.showModal();
   }
+  const layoutPresets = new Map([
+    ['conversation', {
+      title: 'Conversación',
+      show(entry, group) { return entry.id === group + '-conversation' || /(^|-)p-sentinel$/.test(entry.id); },
+      size(entry) { return entry.id.endsWith('-conversation') ? 'wide' : null; }
+    }],
+    ['work', {
+      title: 'Trabajo',
+      show(entry) { return !entry.id.endsWith('-guide'); },
+      size() { return null; }
+    }],
+    ['diagnostics', {
+      title: 'Diagnóstico',
+      show(entry, group) {
+        return entry.id === group + '-conversation'
+          || /(^|-)p-sentinel$/.test(entry.id)
+          || /(^|-)user-reports$/.test(entry.id)
+          || /(^|-)workspace-logs$/.test(entry.id)
+          || /(^|-)findings$/.test(entry.id);
+      },
+      size(entry) {
+        if (/(^|-)user-reports$/.test(entry.id) || /(^|-)workspace-logs$/.test(entry.id)) return 'wide';
+        if (entry.id.endsWith('-conversation')) return 'wide';
+        return null;
+      }
+    }],
+    ['compact', {
+      title: 'Compacto',
+      show(entry) { return !entry.id.endsWith('-guide'); },
+      size() { return 'compact'; }
+    }]
+  ]);
+  function registerLayoutPreset(id, config) {
+    if (!id || !config || typeof config.show !== 'function') return;
+    layoutPresets.set(id, { title: id, size: () => null, ...config });
+  }
   function preset(mode) {
-    currentPreset=mode;
-    saved.__preset=mode;
-    const group=activeGroup();
-    for(const entry of entries.values()) {
-      if(entry.group!==group && entry.group!=='shared') continue;
-      entry.wrapper.hidden=mode==='conversation' ? (entry.id!==group+'-conversation' && !/(^|-)p-sentinel$/.test(entry.id)) : entry.id.endsWith('-guide');
-      if(entry.id===group+'-conversation') {entry.wrapper.dataset.size='wide';entry.size.value='wide';}
+    currentPreset = mode;
+    saved.__preset = mode;
+    const group = activeGroup();
+    const config = layoutPresets.get(mode) || layoutPresets.get('conversation');
+    for (const entry of entries.values()) {
+      if (entry.group !== group && entry.group !== 'shared') continue;
+      entry.wrapper.hidden = !config.show(entry, group, entries);
+      const size = typeof config.size === 'function' ? config.size(entry, group, entries) : null;
+      if (size) { entry.wrapper.dataset.size = size; entry.size.value = size; }
       remember(entry);
     }
   }
@@ -380,7 +621,31 @@
   }, 'Activar el modo para reportar un componente del Workspace');
   reportToggle.className = 'wl-report-toggle';
   reportToggle.setAttribute('aria-pressed', 'false');
-  toolbar.append(button('Componentes',picker),button('Conversación',()=>preset('conversation')),button('Trabajo',()=>preset('work')),button('Cómo funciona',()=>{
+  function activateReportMode(enabled) {
+    const next = typeof enabled === 'boolean' ? enabled : reportToggle.getAttribute('aria-pressed') !== 'true';
+    reportToggle.setAttribute('aria-pressed', String(next));
+    document.body.classList.toggle('wl-report-mode', next);
+    status.textContent = next
+      ? 'Pasa el puntero sobre cualquier elemento para señalarlo y haz clic para reportarlo. Pulsa Escape para salir.'
+      : 'Modo de reporte desactivado.';
+    return next;
+  }
+  const layoutPresetSelect = el('select');
+  layoutPresetSelect.className = 'wl-preset-select';
+  layoutPresetSelect.setAttribute('aria-label', 'Modo de interfaz del Workspace');
+  function refreshLayoutPresetSelect() {
+    const previous = layoutPresetSelect.value || currentPreset;
+    layoutPresetSelect.replaceChildren();
+    for (const [id, config] of layoutPresets) {
+      const opt = el('option', config.title || id);
+      opt.value = id;
+      layoutPresetSelect.appendChild(opt);
+    }
+    layoutPresetSelect.value = layoutPresets.has(previous) ? previous : 'conversation';
+  }
+  refreshLayoutPresetSelect();
+  layoutPresetSelect.addEventListener('change', () => preset(layoutPresetSelect.value));
+  toolbar.append(button('Componentes',picker),button('Conversación',()=>preset('conversation')),button('Trabajo',()=>preset('work')),button('Diagnóstico',()=>preset('diagnostics')),button('Cómo funciona',()=>{
     const entry=entries.get(activeGroup()+'-guide');
     if(entry){entry.wrapper.hidden=false;remember(entry);entry.wrapper.scrollIntoView({block:'nearest'});}
   }),button('Restaurar distribución',()=>{
@@ -388,7 +653,7 @@
     currentPreset='conversation';
     for(const entry of entries.values()) {apply(entry,{});if(entry.id.endsWith('-guide')) entry.wrapper.hidden=true;}
     persist();
-  }),reportToggle,status);
+  }),layoutPresetSelect,reportToggle,status);
   document.getElementById('header')?.after(toolbar);
   status.textContent=storageAvailable?'Elige un destino y escribe. En Componentes puedes mostrar los demás apartados.':'La distribución no se está guardando.';
   const reportDialog=el('dialog',undefined,'wl-report-dialog');
@@ -439,7 +704,7 @@
     if(!wrapper||wrapper.hidden)return null;
     const entry=[...entries.values()].find(item=>item.wrapper===wrapper);
     if(!entry)return null;
-    const semantic=target.closest('.canvas-section,.orchestrator-launch-log-item,.orchestrator-run,.workspace-instance,.msg,.panel-header,.panel-body,[role="alert"],[role="status"],button,input,select,textarea,summary,h1,h2,h3,label');
+    const semantic=target.closest('.canvas-section,.workspace-log-item,[data-workspace-report-id],.project-blocker-card,.orchestrator-launch-log-item,.orchestrator-run,.workspace-instance,.msg,.panel-header,.panel-body,[role="alert"],[role="status"],button,input,select,textarea,summary,h1,h2,h3,label');
     const node=target===entry.node?entry.node:semantic&&entry.node.contains(semantic)?semantic:target;
     return {entry,node,componentId:reportComponentId(node,entry)};
   }
@@ -464,7 +729,7 @@
   }
   function describeElement(node, entry){
     if(node===entry.node)return 'componente completo';
-    const semantic=node.closest('.orchestrator-launch-log-item,.orchestrator-run,.workspace-instance,.msg,.panel-header,.panel-body,[role="alert"],[role="status"],button,input,select,textarea,summary,h1,h2,h3,label');
+    const semantic=node.closest('.workspace-log-item,[data-workspace-report-id],.project-blocker-card,.orchestrator-launch-log-item,.orchestrator-run,.workspace-instance,.msg,.panel-header,.panel-body,[role="alert"],[role="status"],button,input,select,textarea,summary,h1,h2,h3,label');
     const target=semantic&&entry.node.contains(semantic)?semantic:node;
     if(target===entry.node)return 'componente completo';
     if(target.matches('.msg')){
@@ -473,6 +738,9 @@
       const index=container?[...container.children].filter(child=>child.classList.contains('msg')).indexOf(target)+1:0;
       return `mensaje de Conversación (${role}${index>0?`, elemento ${index}`:''})`;
     }
+    if(target.matches('.workspace-log-item'))return 'entrada de logs del Workspace';
+    if(target.matches('[data-workspace-report-id]'))return 'reporte del Workspace';
+    if(target.matches('.project-blocker-card'))return 'bloqueante del proyecto';
     if(target.matches('.orchestrator-launch-log-item'))return 'entrada de logs del orquestador';
     if(target.matches('.orchestrator-run'))return 'ejecución del orquestador';
     if(target.matches('.workspace-instance'))return 'elemento del inventario de instancias';
@@ -607,6 +875,53 @@
     setOrchestratorLogs(panel,true);
     return true;
   }
+  function focusComponent(targetOrId) {
+    if (!targetOrId) return false;
+    const keyStr = String(targetOrId).trim();
+    if (!keyStr) return false;
+    const group = activeGroup();
+    const comp = canvasComponents.find(c => c.id === keyStr || c.target === keyStr || (Array.isArray(c.alternateTargets) && c.alternateTargets.includes(keyStr)));
+    const candidateIds = new Set([keyStr]);
+    if (comp) {
+      if (comp.target) candidateIds.add(comp.target);
+      if (Array.isArray(comp.alternateTargets)) for (const alt of comp.alternateTargets) candidateIds.add(alt);
+    }
+    if (keyStr.startsWith('project-')) {
+      const tabName = keyStr.slice('project-'.length);
+      const tabBtn = document.querySelector(`[data-project-document-view="${CSS.escape(tabName)}"]`);
+      if (tabBtn) tabBtn.click();
+    }
+    let targetNode = null;
+    for (const cid of candidateIds) {
+      if (cid.startsWith('[') || cid.startsWith('.') || cid.startsWith('#')) {
+        const matches = [...document.querySelectorAll(cid)];
+        targetNode = matches.find(m => m.closest('#view-' + group)) || matches[0];
+      } else {
+        targetNode = document.getElementById(cid);
+      }
+      if (targetNode) break;
+    }
+    if (!targetNode) {
+      const entryById = entries.get(keyStr) || entries.get(group + '-' + keyStr);
+      if (entryById) targetNode = entryById.node;
+    }
+    if (!targetNode) return false;
+    const section = targetNode.closest('.canvas-section');
+    if (section && section.style.display === 'none') section.style.display = 'block';
+    const wrapper = targetNode.closest('.wl-component');
+    if (wrapper) {
+      const entry = [...entries.values()].find(item => item.wrapper === wrapper);
+      if (entry && entry.wrapper.hidden) {
+        entry.wrapper.hidden = false;
+        remember(entry);
+      }
+    }
+    const flashNode = section || wrapper || targetNode;
+    flashNode.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    flashNode.classList.add('wl-focus-flash');
+    window.setTimeout(() => flashNode.classList.remove('wl-focus-flash'), 1800);
+    return true;
+  }
   window.workspaceLayout={
     openComponents:picker,
     preset,
@@ -615,5 +930,9 @@
     setOrchestratorLogs,
     setCanvasComponents,
     setReportStates,
+    activateReportMode,
+    focusComponent,
+    registerComponentSpec,
+    registerLayoutPreset:(id,cfg)=>{registerLayoutPreset(id,cfg);refreshLayoutPresetSelect();},
   };
 })();

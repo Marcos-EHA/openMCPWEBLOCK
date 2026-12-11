@@ -184,6 +184,14 @@ describe('INV 19: scope is platform-aware and degrades explicitly, never fakes s
     expect(S.hasStableConversationScope()).toBe(false);
   });
 
+  test('Arena /c/<uuid> route produces a stable conversation scope', () => {
+    LOC.hostname = 'arena.ai';
+    LOC.pathname = '/c/01a1bca4-371b-7740-8d6f-63824b7ff43f';
+    LOC.search = '';
+    expect(S.getScopeKey()).toBe('arena:c:01a1bca4-371b-7740-8d6f-63824b7ff43f');
+    expect(S.hasStableConversationScope()).toBe(true);
+  });
+
   test('findDraftClaim uses the current platform, not a hardcoded chatgpt prefix', async () => {
     LOC.hostname = 'claude.ai';
     LOC.pathname = '/chat/9f2e-uuid';

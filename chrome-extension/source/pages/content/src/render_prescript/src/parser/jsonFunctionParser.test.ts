@@ -5,7 +5,11 @@ import { describe, expect, test } from 'bun:test';
 };
 
 const { CONFIG } = await import('../core/config');
-const { extractJSONFunctionInfo, extractJSONParameters } = await import('./jsonFunctionParser');
+const {
+  containsJSONFunctionCalls,
+  extractJSONFunctionInfo,
+  extractJSONParameters,
+} = await import('./jsonFunctionParser');
 
 describe('ChatGPT function block selectors', () => {
   test('observes code elements as well as pre elements', () => {
@@ -28,6 +32,53 @@ describe('extractJSONFunctionInfo', () => {
       description: 'Consultar las pestañas abiertas de Chrome para comprobar la conexión con SuperAssistant.',
     });
     expect(extractJSONParameters(content)).toEqual({});
+  });
+});
+
+describe('containsJSONFunctionCalls', () => {
+  const parse = (content: string) =>
+    containsJSONFunctionCalls({
+      closest: () => null,
+      getAttribute: () => null,
+      hasAttribute: () => false,
+      id: '',
+      querySelector: () => null,
+      textContent: content,
+    } as unknown as HTMLElement);
+
+  test('does not complete a call when the end identifier differs from the start', () => {
+    const content = [
+      '{"type":"function_call_start","name":"Bash","call_id":"call-1"}',
+      '{"type":"function_call_end","call_id":"call-2"}',
+    ].join('\n');
+
+    const info = parse(content);
+
+    expect(info.hasFunctionCalls).toBe(true);
+    expect(info.hasClosingTags).toBe(false);
+    expect(info.isComplete).toBe(false);
+  });
+
+  test('completes a call when the start and end identifiers match', () => {
+    const content = [
+      '{"type":"function_call_start","name":"Bash","call_id":"call-1"}',
+      '{"type":"function_call_end","call_id":"call-1"}',
+    ].join('\n');
+
+    expect(parse(content).isComplete).toBe(true);
+  });
+
+  test('ignores normal TypeScript code blocks mentioning type: and unquoted parameter', () => {
+    const tsCode = [
+      'interface Config {',
+      '  type: string;',
+      '  // optional parameter for timeout',
+      '}',
+    ].join('\n');
+
+    const info = parse(tsCode);
+    expect(info.hasFunctionCalls).toBe(false);
+    expect(info.isComplete).toBe(false);
   });
 });
 
@@ -54,5 +105,19 @@ describe('extractJSONParameters', () => {
       command: 'Get-Location',
       cwd: 'C:\\project',
     });
+  });
+  test('preserves parameters containing braces in both multi-line and single-line streams', () => {
+    const singleLine = [
+      JSON.stringify({ type: 'function_call_start', name: 'Bash', call_id: 99 }),
+      JSON.stringify({ type: 'description', text: 'Test braces' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'node -e if(true){console.log(1)}' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 99 }),
+    ].join(' ');
+    const info = extractJSONFunctionInfo(singleLine);
+    const params = extractJSONParameters(singleLine);
+    expect(info.functionName).toBe('Bash');
+    expect(info.callId).toBe('99');
+    expect(info.description).toBe('Test braces');
+    expect(params.command).toBe('node -e if(true){console.log(1)}');
   });
 });

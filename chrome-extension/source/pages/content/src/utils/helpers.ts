@@ -5,16 +5,42 @@
  * You can add your utility functions here as needed.
  */
 
-/**
- * Example utility function
- * @param message The message to log
- */
 import { createLogger } from '@extension/shared/lib/logger';
+import { pushSidebarLog } from '@extension/shared/lib/execution-diagnostics';
 
 const logger = createLogger('logMessage');
 
 export const logMessage = (message: string): void => {
   logger.debug(`: ${message}`);
+
+  const lower = message.toLowerCase();
+  if (lower.includes('error') || lower.includes('failed') || lower.includes('cannot ')) {
+    pushSidebarLog({
+      level: 'error',
+      category: message.includes('[McpClient]') ? 'connection' : 'system',
+      event: 'CONTENT_ERROR',
+      summary: message,
+    });
+  } else if (lower.includes('warn') || lower.includes('timeout') || lower.includes('conflict') || lower.includes('reconnecting')) {
+    pushSidebarLog({
+      level: 'warn',
+      category: message.includes('[McpClient]') ? 'connection' : 'system',
+      event: 'CONTENT_WARNING',
+      summary: message,
+    });
+  } else if (
+    message.includes('[McpClient] Connection status changed') ||
+    message.includes('[McpClient] Execution update:') ||
+    message.includes('[McpClient] Initial connection status:') ||
+    message.includes('[McpClient] Server config updated')
+  ) {
+    pushSidebarLog({
+      level: 'info',
+      category: 'connection',
+      event: 'BRIDGE_STATUS',
+      summary: message,
+    });
+  }
 };
 
 /**

@@ -24,7 +24,9 @@ export class FreshTurnPolicy {
   observe(key: string, scope: string, provenNewResponse: boolean): number | null {
     const previous = this.seen.get(key);
     if (this.scope !== scope || !provenNewResponse || (previous !== undefined && previous !== this.generation)) {
-      if (previous === undefined) this.seen.set(key, -1);
+      if (previous === undefined && this.scope !== scope) {
+        this.seen.set(key, -1);
+      }
       return null;
     }
     this.seen.set(key, this.generation);

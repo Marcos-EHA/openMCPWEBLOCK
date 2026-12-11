@@ -971,10 +971,10 @@ export async function healInstanceBridge(selector?: BridgeTargetSelector): Promi
     }
   }
 
-  const [{ getCdpTargets }, { getWebPlatformById }, { ensureSAConfigured }] = await Promise.all([
+  const [{ getCdpTargets }, { getWebPlatformById }, { verifySAAutomationControls }] = await Promise.all([
     import('../webRelay/ChromeCDP.js'),
     import('../../utils/webPlatforms.js'),
-    import('../webRelay/SAHealthCheck.js'),
+    import('../webRelay/WebRelayProvider.js'),
   ])
   const platform = getWebPlatformById(target.platformId)
   const hostname = platform ? new URL(platform.url).hostname : ''
@@ -1078,6 +1078,29 @@ export async function healInstanceBridge(selector?: BridgeTargetSelector): Promi
         }
         return steps;
       })()`)
+      if (saContext) {
+        try {
+          await verifySAAutomationControls(socket, target.platformId, saContext.id, true, 12_000)
+          actions.push({
+            action: 'ensure_sa_configured',
+            applied: true,
+            detail: 'Verificados y reaplicados los controles de automatización de SuperAssistant desde la interfaz de la página.',
+          })
+        } catch (err) {
+          actions.push({
+            action: 'ensure_sa_configured',
+            applied: false,
+            detail: err instanceof Error ? err.message : String(err),
+          })
+        }
+      } else {
+        actions.push({
+          action: 'ensure_sa_configured',
+          applied: false,
+          detail: 'No se encontró el contexto de la extensión SuperAssistant en la página; no se pudieron verificar sus controles. Recarga la pestaña o reinicia la instancia.',
+        })
+      }
+
       if (Array.isArray(domHeal)) {
         for (const step of domHeal) {
           actions.push(step)
@@ -1087,22 +1110,6 @@ export async function healInstanceBridge(selector?: BridgeTargetSelector): Promi
       socket.off('message', onContext)
       socket.close()
     }
-  }
-
-  // También asegurar la configuración de SuperAssistant vía ensureSAConfigured si las monturas UI faltaban
-  try {
-    await ensureSAConfigured(target.debugPort, target.platformId, target.saExtensionId ?? undefined)
-    actions.push({
-      action: 'ensure_sa_configured',
-      applied: true,
-      detail: 'Verificados y reaplicados los ajustes de automatización y montaje de SuperAssistant vía CDP.',
-    })
-  } catch (err) {
-    actions.push({
-      action: 'ensure_sa_configured',
-      applied: false,
-      detail: err instanceof Error ? err.message : String(err),
-    })
   }
 
   const after = await inspectInstanceBridgeHealth(selector)
@@ -1210,7 +1217,7 @@ export function getBridgeDiagnosticsMCPTools(): ToolDefinition[] {
             const extId = target.saExtensionId ?? swTarget?.url?.match(/^chrome-extension:\/\/([^/]+)/)?.[1]
             if (extId) {
               const rawEvents = await readRecentExecutionDiagnostics(target.debugPort, extId, limit)
-              events = (rawEvents ?? []) as Array<Record<string, unknown>>
+              events = (rawEvents ?? []).map(ev => ({ ...ev }))
             }
           } catch {
             // Ignore and fall back to health component trace

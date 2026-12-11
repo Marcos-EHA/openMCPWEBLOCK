@@ -156,6 +156,32 @@ export interface PreflightProbes {
   launchHistory(instanceId: string, limit: number): Promise<PreflightLaunchEvent[]>
   /** Opcional: ids de cuentas con un lanzamiento en curso ahora mismo. */
   sourcesBeingLaunched?(): Promise<string[]>
+  /**
+   * Opcional: conectividad antes de abrir nada (servidor MCP local y páginas de las plataformas).
+   * Si el sensor no existe, la revisión de red simplemente no se hace.
+   */
+  network?(query: PreflightNetworkQuery): Promise<PreflightNetworkState>
+}
+
+/** Resultado de comprobar si se puede llegar a un destino concreto. */
+export interface PreflightReachability {
+  /** reachable: respondió · unreachable: no se pudo llegar · unknown: no se pudo comprobar con fiabilidad. */
+  state: 'reachable' | 'unreachable' | 'unknown'
+  latencyMs?: number
+  /** Motivo técnico breve. Nunca debe incluir rutas, parámetros ni credenciales. */
+  detail?: string
+}
+
+export interface PreflightNetworkQuery {
+  /** Páginas de plataforma que se abrirían. Solo importa su origen (esquema + dominio). */
+  platformUrls: string[]
+}
+
+export interface PreflightNetworkState {
+  /** Servidor MCP local (127.0.0.1) al que se conectará la extensión. */
+  mcpServer: PreflightReachability
+  /** Una entrada por origen de plataforma consultado. */
+  platforms: Array<PreflightReachability & { origin: string }>
 }
 
 export interface PreflightOptions {
@@ -612,6 +638,8 @@ interface RunEnv {
 interface SourceOutcome {
   summary: PreflightSourceSummary
   checks: PreflightCheck[]
+  /** Solo uso interno (no sale en el informe): plataforma de la cuenta, para la revisión de red. */
+  platformId?: string
 }
 
 function verdictOf(checks: readonly PreflightCheck[]): PreflightVerdict {
@@ -713,6 +741,7 @@ async function checkMasterSource(sourceId: string, env: RunEnv): Promise<SourceO
   return {
     summary: { id: source.id, name: source.name, verdict: verdictOf(checks), willOpenNewChrome },
     checks,
+    platformId: source.platformId,
   }
 }
 
@@ -739,6 +768,113 @@ async function checkMasterSourceSafely(sourceId: string, env: RunEnv): Promise<S
 
 // ─── Motor ───────────────────────────────────────────────────────────────────
 
+// ─── Revisión de red (opcional: solo si existe el sensor `network`) ──────────
+
+/** Por encima de este tiempo de respuesta, la plataforma se considera lenta. */
+const SLOW_PLATFORM_MS = 3_000
+
+/** Solo esquema + dominio: nunca rutas, parámetros ni credenciales. */
+export function originOfUrl(url: string | undefined): string | null {
+  if (!url) return null
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.origin : null
+  } catch {
+    return null
+  }
+}
+
+export function uniqueOrigins(urls: readonly (string | undefined)[]): string[] {
+  const seen = new Set<string>()
+  for (const url of urls) {
+    const origin = originOfUrl(url)
+    if (origin) seen.add(origin)
+  }
+  return [...seen]
+}
+
+function hostOfOrigin(origin: string): string {
+  try {
+    return new URL(origin).host
+  } catch {
+    return origin
+  }
+}
+
+function reachabilityTechnical(item: PreflightReachability): string {
+  const parts: string[] = [item.state]
+  if (typeof item.latencyMs === 'number' && Number.isFinite(item.latencyMs)) parts.push(`${Math.round(item.latencyMs)} ms`)
+  if (item.detail) parts.push(item.detail)
+  return parts.join(' · ')
+}
+
+function mcpServerCheck(item: PreflightReachability): PreflightCheck {
+  const id = 'general.network.mcp'
+  switch (item?.state) {
+    case 'reachable':
+      return makeCheck('ok', id, 'general', 'El servidor MCP local responde', 'La extensión podrá conectarse para ejecutar herramientas.', {
+        technical: reachabilityTechnical(item),
+      })
+    case 'unreachable':
+      return makeCheck(
+        'warning',
+        id,
+        'general',
+        'El servidor MCP local no responde',
+        'La extensión SuperAssistant se conecta a este servidor para ejecutar herramientas. Si no responde, la ventana se abrirá pero no podrá usar las herramientas MCP.',
+        { action: 'Comprueba que openMCP siga en marcha y vuelve a revisar.', technical: reachabilityTechnical(item) },
+      )
+    default:
+      return couldNotCheck(id, 'general', 'el servidor MCP local', item?.detail ?? 'sin respuesta fiable del sensor')
+  }
+}
+
+function platformReachabilityCheck(item: PreflightReachability & { origin: string }): PreflightCheck {
+  const id = 'general.network.platform'
+  const host = hostOfOrigin(String(item?.origin ?? ''))
+  switch (item?.state) {
+    case 'reachable': {
+      const slow = typeof item.latencyMs === 'number' && item.latencyMs > SLOW_PLATFORM_MS
+      if (slow) {
+        return makeCheck(
+          'warning',
+          id,
+          'general',
+          `Conexión lenta con ${host}`,
+          `La plataforma respondió, pero tardó más de ${Math.round(SLOW_PLATFORM_MS / 1000)} s. La página puede cargar muy despacio o la sesión tardar en estar lista.`,
+          { action: 'Si la ventana no carga, revisa tu conexión (Wi-Fi, VPN o proxy).', technical: reachabilityTechnical(item) },
+        )
+      }
+      return makeCheck('ok', id, 'general', `${host} responde`, 'Desde este equipo se puede llegar a la plataforma.', {
+        technical: reachabilityTechnical(item),
+      })
+    }
+    case 'unreachable':
+      return makeCheck(
+        'warning',
+        id,
+        'general',
+        `No llego a ${host}`,
+        'Desde este equipo no se pudo conectar con la plataforma. La ventana se abrirá, pero es probable que la página no cargue. No lo doy por error seguro: una VPN o un proxy pueden bloquear esta comprobación.',
+        { action: 'Revisa tu conexión a Internet, la VPN o el proxy y vuelve a revisar.', technical: reachabilityTechnical(item) },
+      )
+    default:
+      return couldNotCheck(id, 'general', `la conexión con ${host}`, item?.detail ?? 'sin respuesta fiable del sensor')
+  }
+}
+
+/** Convierte la respuesta del sensor de red en revisiones. Nunca lanza. */
+export function networkChecks(network: Guarded<PreflightNetworkState>): PreflightCheck[] {
+  if (!network.ok) {
+    return [couldNotCheck('general.network', 'general', 'la conexión a Internet y al servidor MCP local', network.reason)]
+  }
+  const state = network.value
+  const checks: PreflightCheck[] = [mcpServerCheck(state?.mcpServer)]
+  const platforms = Array.isArray(state?.platforms) ? state.platforms : []
+  for (const item of platforms) checks.push(platformReachabilityCheck(item))
+  return checks
+}
+
 function scopeNote(text: string): PreflightCheck {
   return makeCheck('ok', 'general.scope', 'general', 'Alcance de esta revisión', text)
 }
@@ -763,6 +899,8 @@ async function collectChecks(
   const sources: PreflightSourceSummary[] = []
   let newChromeCount = 0
   let memoryApplies = false
+  /** Plataformas que abriría este lanzamiento (para la revisión de red opcional). */
+  const platformIds: string[] = []
 
   const usesChrome = request.target === 'master' || request.target === 'relay' || request.target === 'profile-master'
   const [chrome, ranges] = await Promise.all([
@@ -797,6 +935,7 @@ async function collectChecks(
       for (const outcome of outcomes) {
         checks.push(...outcome.checks)
         sources.push(outcome.summary)
+        if (outcome.platformId) platformIds.push(outcome.platformId)
       }
       newChromeCount = sources.filter(item => item.willOpenNewChrome).length
       memoryApplies = true
@@ -804,6 +943,7 @@ async function collectChecks(
   } else if (request.target === 'relay') {
     newChromeCount = positiveInteger(request.instanceCount) ?? 1
     memoryApplies = true
+    if (typeof request.platformId === 'string' && request.platformId.trim()) platformIds.push(request.platformId.trim())
     if (prepareSuperAssistant) {
       const extension = await guarded(() => probes.extension({ platformId: request.platformId }), timeoutMs)
       checks.push(extensionCheck('relay.extension', 'general', request.platformId, extension, false))
@@ -815,6 +955,21 @@ async function collectChecks(
     checks.push(scopeNote('Para el Perfil Maestro de navegador solo reviso Chrome y la memoria.'))
   } else {
     checks.push(scopeNote('Todavía no reviso este tipo de lanzamiento: solo las cuentas Master y los Relay.'))
+  }
+
+  if (memoryApplies && typeof probes.network === 'function') {
+    const runNetwork = probes.network.bind(probes)
+    const platformUrls = uniqueOrigins(
+      platformIds.map(id => {
+        try {
+          return probes.platformUrl(id)
+        } catch {
+          return undefined
+        }
+      }),
+    )
+    const network = await guarded(() => runNetwork({ platformUrls }), timeoutMs)
+    checks.push(...networkChecks(network))
   }
 
   if (memoryApplies) checks.push(memoryCheck(probes, newChromeCount))

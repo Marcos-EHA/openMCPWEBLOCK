@@ -28,7 +28,8 @@ export class SSEPlugin implements ITransportPlugin {
     this.config = {
       keepAlive: true,
       connectionTimeout: 5000,
-      readTimeout: 30000,
+      readTimeout: 60000,
+      maxTotalTimeout: 600000,
       ...config,
     } as SSEPluginConfig;
 
@@ -119,7 +120,8 @@ export class SSEPlugin implements ITransportPlugin {
     return {
       keepAlive: true,
       connectionTimeout: 5000,
-      readTimeout: 30000,
+      readTimeout: 60000,
+      maxTotalTimeout: 600000,
       headers: {
         Accept: 'text/event-stream',
         'Cache-Control': 'no-cache',
@@ -150,7 +152,20 @@ export class SSEPlugin implements ITransportPlugin {
     logger.debug(`Calling tool: ${toolName}`);
 
     try {
-      const result = await client.callTool({ name: toolName, arguments: args });
+      const timeout = Number(this.config.readTimeout) > 0 ? Number(this.config.readTimeout) : 60000;
+      const maxTotalTimeout = Number(this.config.maxTotalTimeout) > 0 ? Number(this.config.maxTotalTimeout) : 600000;
+      const result = await client.callTool(
+        { name: toolName, arguments: args },
+        undefined,
+        {
+          timeout,
+          maxTotalTimeout,
+          resetTimeoutOnProgress: true,
+          onprogress: (progress) => {
+            logger.debug(`[SSEPlugin] Tool progress for ${toolName}:`, progress);
+          },
+        },
+      );
       logger.debug(`Tool call completed: ${toolName}`);
       return result;
     } catch (error) {

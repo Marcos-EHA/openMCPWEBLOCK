@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import type { SAConfigurationSnapshot } from './SAHealthCheck.js'
 
 const cdpControl = {
   tabs: [
@@ -22,13 +23,14 @@ const cdpControl = {
     pluginRegistry: null,
     pageVisibility: 'hidden',
     pageHasFocus: false,
-  } as unknown,
+  } as SAConfigurationSnapshot,
   pluginRegistry: {
     isInitialized: true,
     activePlugin: 'ChatGPTAdapter',
     plugins: ['remote-config-plugin', 'sidebar-plugin', 'ChatGPTAdapter'],
     factories: [
       'gemini-adapter', 'github-copilot-adapter', 'claude-adapter',
+      'useai-adapter',
       'arena-adapter', 'deepseek-adapter', 'chathub-adapter', 'grok-adapter',
       'perplexity-adapter', 'aistudio-adapter', 'openrouter-adapter', 't3chat-adapter',
       'mistralchat-adapter', 'kimi-adapter', 'z-adapter', 'qwen-adapter',
@@ -39,7 +41,6 @@ const cdpControl = {
   closed: false,
   failEvaluation: false,
   expression: '',
-  expressions: [] as string[],
   expressions: [] as string[],
 }
 
@@ -160,6 +161,7 @@ describe('inspectSAConfiguration', () => {
       ['qwen', 'qwen-adapter', 'QwenAdapter'],
       ['chathub', 'chathub-adapter', 'ChatHubAdapter'],
       ['claude', 'claude-adapter', 'ClaudeAdapter'],
+      ['useai', 'useai-adapter', 'UseAIAdapter'],
       ['arena', 'arena-adapter', 'ArenaAdapter'],
       ['zai', 'z-adapter', 'ZAdapter'],
       ['aistudio', 'aistudio-adapter', 'AIStudioAdapter'],
@@ -199,18 +201,29 @@ describe('inspectSAConfiguration', () => {
     })
   })
 
-  test('detects compact buttons by their shared accessible label on Z.ai', async () => {
+  test('detects compact buttons by their shared accessible label on Z.ai and checks light DOM first on Arena', async () => {
     cdpControl.tabs = [
       { id: 'zai-tab', url: 'https://chat.z.ai/', title: 'Z.ai', webSocketDebuggerUrl: 'ws://debug/zai', type: 'page' },
+      { id: 'arena-tab', url: 'https://arena.ai/c/01a19f96-b51e-7597-be8f-906e14e71461', title: 'Arena', webSocketDebuggerUrl: 'ws://debug/arena', type: 'page' },
     ]
 
     const result = await inspectSAConfiguration(9402, 'zai')
 
     expect(cdpControl.connectedTabId).toBe('zai-tab')
-    expect(cdpControl.expressions.join('\n')).toContain(
+    const expressions = cdpControl.expressions.join('\n')
+    expect(expressions).toContain(
       '#mcp-popover-container button[aria-label^="MCP Settings"]',
     )
+    expect(expressions).toContain(
+      'button[aria-label^="Ajustes MCP"]',
+    )
+    expect(expressions).toContain(
+      'document.querySelectorAll(buttonSelector)',
+    )
     expect(result?.compactButtonVisible).toBe(true)
+
+    await inspectSAConfiguration(9426, 'arena')
+    expect(cdpControl.connectedTabId).toBe('arena-tab')
   })
 
   test('inspects the ChatX page and its adapter registry', async () => {
@@ -268,7 +281,7 @@ describe('inspectSAConfiguration', () => {
   })
 
   test('rejects malformed preference data and still closes CDP', async () => {
-    cdpControl.snapshot = { mcpEnabled: 'yes' }
+    cdpControl.snapshot = { mcpEnabled: 'yes' } as unknown as SAConfigurationSnapshot
 
     await expect(inspectSAConfiguration(9222, 'chatgpt')).rejects.toThrow(
       'SuperAssistant preferences are missing or have an unsupported shape.',

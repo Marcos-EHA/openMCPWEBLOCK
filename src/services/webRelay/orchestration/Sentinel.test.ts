@@ -45,7 +45,7 @@ const mockConversationFlowSurface = {
     renderedFunctionCallCount: 0,
     executableFunctionCallCount: 0,
     unrenderedFunctionCallCount: 0,
-    candidateTags: [],
+    candidateTags: [] as string[],
   },
 }
 
@@ -62,6 +62,15 @@ const mockConversation = {
   calls: [] as Array<{ agentId: string; debugPort: number; platformId: string }>,
 }
 
+const mockPassiveSnapshot = {
+  snapshot: null as null | {
+    conversationUrl: string
+    pageTitle: string
+    messages: Array<{ role: 'user' | 'assistant'; text: string }>
+  },
+  calls: [] as Array<{ debugPort: number; platformId: string }>,
+}
+
 const mockSAControl = {
   pluginRegistry: {
     initialized: true,
@@ -72,7 +81,7 @@ const mockSAControl = {
       'arena-adapter', 'deepseek-adapter', 'chathub-adapter', 'grok-adapter',
       'perplexity-adapter', 'aistudio-adapter', 'openrouter-adapter', 't3chat-adapter',
       'mistralchat-adapter', 'kimi-adapter', 'z-adapter', 'qwen-adapter',
-      'chatx-adapter',
+      'chatx-adapter', 'useai-adapter',
     ],
   },
   snapshot: {
@@ -292,7 +301,7 @@ beforeEach(() => {
     sidebarCollapsed: true,
     sidebarWidth: 56,
     pluginRegistry: mockSAControl.pluginRegistry,
-    pageVisibility: 'hidden',
+    pageVisibility: 'hidden' as const,
     pageHasFocus: false,
   }
   mockSAControl.error = null
@@ -326,6 +335,36 @@ describe('Sentinel conversation snapshot', () => {
     )
     expect(mockConversation.calls).toHaveLength(0)
   })
+
+  test('uses bounded passive fallback for unsupported platforms (Arena) without overloading Sentinel', async () => {
+    createAgent({ agentId: 'agent-arena', platformId: 'arena' })
+    await startAgent('agent-arena')
+    mockConversation.snapshot = {
+      agentId: 'agent-arena',
+      available: false,
+      unavailableReason: 'unsupported-platform',
+      messages: [],
+      truncated: false,
+    }
+    const manyMessages = Array.from({ length: 15 }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      text: i === 14 ? 'x'.repeat(800) : `Mensaje ${i}`,
+    }))
+    const passiveReader = (async (_debugPort: number, _platformId: string) => ({
+      conversationUrl: 'https://arena.ai/c/01a19f96-b51e-7597-be8f-906e14e71461',
+      pageTitle: 'Arena test',
+      messages: manyMessages,
+    }) as any)
+    const result = await readAgentConversation('agent-arena', passiveReader)
+    expect(result.available).toBe(true)
+    expect(result.url).toBe('https://arena.ai/c/01a19f96-b51e-7597-be8f-906e14e71461')
+    expect(result.title).toBe('Arena test')
+    expect(result.messages).toHaveLength(12)
+    expect(result.truncated).toBe(true)
+    const last = result.messages[result.messages.length - 1]!
+    expect(last.text.length).toBeLessThanOrEqual(610)
+    expect(last.text).toContain('acotado')
+  })
 })
 
 afterEach(() => {
@@ -355,7 +394,7 @@ describe('Sentinel execution activity', () => {
       callId: 'call-1',
       toolName: 'Read',
       success: true,
-      pageVisibility: 'hidden',
+      pageVisibility: 'hidden' as const,
       pageHasFocus: false,
     }]
     mockExecutionDiagnostics.events = activity

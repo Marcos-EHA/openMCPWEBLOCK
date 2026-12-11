@@ -15,7 +15,7 @@ import {
   getPreviousExecution,
   getPreviousExecutionLegacy,
   generateContentSignature,
-  getScopeKey,
+  getScopeKey, hasStableConversationScope,
   buildLogicalCallKey,
   getExecutionClaim,
   claimExecutionAtomic,
@@ -25,6 +25,7 @@ import {
 } from '../mcpexecute/storage';
 import { extractJSONFunctionInfo, extractJSONParameters } from '../parser/jsonFunctionParser';
 import { findAutoExecutionTarget } from './autoExecutionTarget';
+import { recoverExecutionId } from './executionIdentity';
 import { createLogger } from '@extension/shared/lib/logger';
 import { recordExecutionDiagnostic } from '@extension/shared/lib/execution-diagnostics';
 
@@ -293,7 +294,7 @@ const PerformanceUtils = {
 
     if (!rafScheduled) {
       rafScheduled = true;
-      requestAnimationFrame(() => {
+      setTimeout(() => {
         pendingDOMUpdates.forEach(operations => {
           operations.forEach(op => op());
         });
@@ -312,7 +313,7 @@ const PerformanceUtils = {
     streamingDebouncers.set(
       paramId,
       window.setTimeout(() => {
-        requestAnimationFrame(() => {
+        setTimeout(() => {
           operation();
           streamingDebouncers.delete(paramId);
         });
@@ -382,7 +383,7 @@ const ScrollUtils = {
   },
 
   performOptimizedScroll: (paramValueElement: HTMLElement, forceScroll: boolean = false): void => {
-    requestAnimationFrame(() => {
+    setTimeout(() => {
       // Auto-scroll the parameter value container
       if (paramValueElement.scrollHeight > paramValueElement.clientHeight) {
         const shouldAutoScroll = forceScroll || !(paramValueElement as any)._userHasScrolled;
@@ -428,15 +429,15 @@ const ScrollUtils = {
 
   // Enhanced scroll function specifically for streaming content
   performStreamingScroll: (paramValueElement: HTMLElement): void => {
-    // Reset user scroll tracking during active streaming
-    (paramValueElement as any)._userHasScrolled = false;
+    if ((paramValueElement as any)._userHasScrolled) return;
     const preElement = paramValueElement.querySelector('pre');
-    if (preElement) {
-      (preElement as any)._userHasScrolled = false;
+    if (preElement && (preElement as any)._userHasScrolled) return;
+    if (paramValueElement.scrollHeight > paramValueElement.clientHeight) {
+      paramValueElement.scrollTop = paramValueElement.scrollHeight - paramValueElement.clientHeight;
     }
-    
-    // Force scroll to bottom for streaming content
-    ScrollUtils.performOptimizedScroll(paramValueElement, true);
+    if (preElement && preElement.scrollHeight > preElement.clientHeight) {
+      preElement.scrollTop = preElement.scrollHeight - preElement.clientHeight;
+    }
   },
 };
 
@@ -477,6 +478,7 @@ const injectStreamingStyles = (() => {
 
     const style = DOMUtils.createElement<HTMLStyleElement>('style');
     style.textContent = `
+      .function-block, .function-results-panel, .expandable-content { overflow-anchor: none !important; }
       .streaming-param-name {
         position: relative;
       }
@@ -609,7 +611,7 @@ export const executionTracker: ExecutionTracker = {
     }
 
     // Check ambiguous draft conflict in conversations
-    if (scopeKey.startsWith('chatgpt:c:')) {
+    if (hasStableConversationScope(scopeKey)) {
       const draftClaim = findDraftClaim(effectiveName, callId, contentSignature);
       if (draftClaim) {
         logger.debug(`isFunctionExecuted: Draft conflict detected for ${logicalCallKey}, blocking auto-execution.`);
@@ -687,15 +689,14 @@ const AutoExpandUtils = {
       
       const targetHeight = expandableContent.scrollHeight + 24;
       
-      requestAnimationFrame(() => {
+      setTimeout(() => {
         DOMUtils.applyStyles(expandableContent, {
-          maxHeight: targetHeight + 'px',
+          maxHeight: 'none',
           opacity: '1',
           paddingTop: '12px',
           paddingBottom: '12px',
-          transition: 'all 0.4s cubic-bezier(0.25, 0.46, 0.45, 0.94)',
+          transition: 'opacity 0.2s ease',
         });
-        
         const expandIcon = expandButton.querySelector('svg path');
         if (expandIcon) {
           expandIcon.setAttribute('d', 'M16 14l-4-4-4 4');
@@ -730,7 +731,7 @@ const AutoExpandUtils = {
       expandableContent.style.maxHeight = currentHeight + 'px';
       expandableContent.offsetHeight; // Force reflow
       
-      requestAnimationFrame(() => {
+      setTimeout(() => {
         DOMUtils.applyStyles(expandableContent, {
           maxHeight: '0px',
           opacity: '0',
@@ -874,7 +875,7 @@ const BlockElementUtils = {
         expandableContent.style.maxHeight = currentHeight + 'px';
         expandableContent.offsetHeight; // Force reflow
 
-        requestAnimationFrame(() => {
+        setTimeout(() => {
           DOMUtils.applyStyles(expandableContent, {
             maxHeight: '0px',
             opacity: '0',
@@ -910,7 +911,7 @@ const BlockElementUtils = {
         // Calculate target height with padding
         const targetHeight = expandableContent.scrollHeight + 24; // 12px top + 12px bottom padding
 
-        requestAnimationFrame(() => {
+        setTimeout(() => {
           DOMUtils.applyStyles(expandableContent, {
             maxHeight: targetHeight + 'px',
             opacity: '1',
@@ -1162,12 +1163,15 @@ const AutoExecutionUtils = {
             return;
           }
 
-          if (!isFreshAutoExecutionAllowed(functionDetails.freshToken) || !getAutomationState().autoExecute) {
+          const freshTurnAllowed = isFreshAutoExecutionAllowed(functionDetails.freshToken);
+          const autoExecuteEnabled = getAutomationState().autoExecute;
+          if (!freshTurnAllowed || !autoExecuteEnabled) {
             recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
               callId: String(functionDetails.callId),
               instanceId: getScopeKey(),
               toolName: functionDetails.functionName,
-              reason: 'fresh_turn_ended_before_dispatch',
+              // Name the guard that stopped the call: the two causes need very different fixes.
+              reason: !autoExecuteEnabled ? 'auto_execute_disabled_at_dispatch' : 'fresh_turn_ended_before_dispatch',
             });
             executionTracker.cleanupBlock(blockId);
             return;
@@ -1196,7 +1200,7 @@ const AutoExecutionUtils = {
           }
 
           // 2. Check draft conflict if inside a conversation
-          if (scopeKey.startsWith('chatgpt:c:')) {
+          if (hasStableConversationScope(scopeKey)) {
             const draftClaim = findDraftClaim(
               functionDetails.functionName,
               functionDetails.callId,
@@ -1252,7 +1256,8 @@ const AutoExecutionUtils = {
                   success: Boolean(persistentExecution),
                   executionStatus: persistentExecution?.status,
                 });
-                if (persistentExecution && (persistentExecution.status === 'success' || persistentExecution.status === 'running')) {
+                const matchingPersistentId = persistentExecution ? recoverExecutionId(persistentExecution, { executionKey: persistentExecution.executionKey ?? deterministicAddress, callId: String(functionDetails.callId), functionName: functionDetails.functionName, contentSignature: functionDetails.contentSignature }) : null;
+                if (persistentExecution && matchingPersistentId && (persistentExecution.status === 'success' || persistentExecution.status === 'running')) {
                   recordExecutionDiagnostic('AUTO_EXECUTION_SKIPPED', {
                     callId: String(functionDetails.callId),
                     instanceId: scopeKey,
@@ -1305,13 +1310,16 @@ const AutoExecutionUtils = {
               return;
             }
 
+            if (!currentBlock?.isConnected || !executeButton.isConnected) {
+              currentBlock = AutoExecutionUtils.findExecutableBlock(functionDetails, document.querySelector<HTMLDivElement>(`.function-block[data-block-id="${blockId}"]`)) || currentBlock;
+            }
+            const targetButton = (!executeButton.isConnected && currentBlock) ? (currentBlock.querySelector<HTMLButtonElement>('.execute-button') || executeButton) : executeButton;
             const buttonStillExecutable =
               isFreshAutoExecutionAllowed(functionDetails.freshToken) &&
               getAutomationState().autoExecute === true &&
-              executeButton.isConnected &&
-              !executeButton.disabled &&
-              currentBlock.getBoundingClientRect().width > 0 &&
-              currentBlock.getBoundingClientRect().height > 0;
+              targetButton.isConnected &&
+              !targetButton.disabled &&
+              Boolean(currentBlock?.isConnected);
             if (!buttonStillExecutable) {
               const claim = claimResult.claim;
               const released =
@@ -1344,7 +1352,10 @@ const AutoExecutionUtils = {
               toolName: functionDetails.functionName,
             });
             logger.debug(`Auto-execute: Executing function ${functionDetails.functionName}`);
-            executeButton.click();
+            if (functionDetails.contentSignature) {
+              executionTracker.markFunctionExecuted(functionDetails.callId, functionDetails.contentSignature, functionDetails.functionName);
+            }
+            targetButton.click();
             executionTracker.cleanupBlock(blockId);
           })();
         },
@@ -1415,14 +1426,7 @@ const AutoExecutionUtils = {
       callId: block.querySelector('.call-id')?.textContent?.trim() || null,
       contentSignature: block.dataset.contentSignature || null,
       hasExecuteButton: Boolean(block.querySelector<HTMLButtonElement>('.execute-button')?.isConnected),
-      isVisible: (() => {
-        const bounds = block.getBoundingClientRect();
-        const style = getComputedStyle(block);
-        return bounds.width > 0 &&
-          bounds.height > 0 &&
-          style.display !== 'none' &&
-          style.visibility !== 'hidden';
-      })(),
+      isVisible: (() => { const style = getComputedStyle(block); return block.isConnected && style.display !== 'none' && style.visibility !== 'hidden' && !block.parentElement?.closest('pre, code'); })(),
       executeButtonEnabled: (() => {
         const button = block.querySelector<HTMLButtonElement>('.execute-button');
         return Boolean(button?.isConnected && !button.disabled);
@@ -1463,7 +1467,8 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   // Early exit checks
   if (!functionInfo.hasFunctionCalls || block.closest('.function-block')) {
     if (CONFIG.debug && !functionInfo.hasFunctionCalls) {
-      const textContent = block.textContent?.trim() || '';
+      const initialCodeChild = block.tagName.toLowerCase() === 'pre' ? block.querySelector('code:not(.function-block code)') : null;
+  const textContent = (initialCodeChild?.textContent || block.textContent || '').trim();
       if (textContent.length === 0) {
         logger.debug('[Render] Skipping empty block - waiting for content');
       } else if (textContent.length < 10) {
@@ -1483,8 +1488,8 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
     return false;
   }
 
-  const blockId =
-    block.getAttribute('data-block-id') || `block-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+  const existingBlockId = block.getAttribute('data-block-id');
+  const blockId = existingBlockId || `block-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 
   // Skip if resyncing or already complete and stable
   if ((window as any).resyncingBlocks?.has(blockId)) {
@@ -1492,10 +1497,38 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
     return false;
   }
 
-  const existingFunctionBlock = document.querySelector(`.function-block[data-block-id="${blockId}"]`);
+  let existingDiv = existingBlockId ? renderedFunctionBlocks.get(blockId) : undefined;
+  if (existingDiv && !existingDiv.isConnected) {
+    existingDiv = undefined;
+  }
+
+  // Handle existing div lookup and caching (including when React replaces the pre element)
+  if (!existingDiv && existingBlockId) {
+    const prev = block.previousElementSibling;
+    if (
+      prev instanceof HTMLDivElement &&
+      prev.classList.contains('function-block') &&
+      prev.getAttribute('data-block-id') === blockId
+    ) {
+      existingDiv = prev;
+      renderedFunctionBlocks.set(blockId, existingDiv);
+    } else {
+      const allMatching = Array.from(document.querySelectorAll<HTMLDivElement>(`.function-block[data-block-id="${blockId}"]`));
+      existingDiv = allMatching[0] || undefined;
+      if (allMatching.length > 1) {
+        allMatching.slice(1).forEach(dup => dup.remove());
+      }
+      if (existingDiv) {
+        renderedFunctionBlocks.set(blockId, existingDiv);
+      } else {
+        processedElements.delete(block);
+      }
+    }
+  }
+
   if (
-    existingFunctionBlock?.classList.contains('function-complete') &&
-    existingFunctionBlock.querySelector('.execute-button')
+    existingDiv?.classList.contains('function-complete') &&
+    existingDiv.querySelector('.execute-button')
   ) {
     if (CONFIG.debug) logger.debug(`Skipping render for completed block ${blockId}`);
     return false;
@@ -1504,20 +1537,12 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   const preExistingIncompleteBlocks = (window as any).preExistingIncompleteBlocks || new Set<string>();
   const isPreExistingIncomplete = preExistingIncompleteBlocks.has(blockId);
 
-  let existingDiv = renderedFunctionBlocks.get(blockId);
   let isNewRender = false;
   let previousCompletionStatus: boolean | null = null;
-
-  // Handle existing div lookup and caching
-  if (processedElements.has(block)) {
-    if (!existingDiv) {
-      existingDiv = document.querySelector<HTMLDivElement>(`.function-block[data-block-id="${blockId}"]`) || undefined;
-      if (existingDiv) {
-        renderedFunctionBlocks.set(blockId, existingDiv);
-      } else {
-        processedElements.delete(block);
-      }
-    }
+  if (existingDiv) {
+    processedElements.add(block);
+    block.setAttribute('data-block-id', blockId);
+    block.style.display = 'none';
   }
 
   if (!existingDiv) {
@@ -1532,7 +1557,8 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
     previousCompletionStatus = existingDiv.classList.contains('function-complete');
   }
 
-  const rawContent = block.textContent?.trim() || '';
+  const codeChildForRaw = block.tagName.toLowerCase() === 'pre' ? block.querySelector('code:not(.function-block code)') : null;
+  const rawContent = (codeChildForRaw?.textContent || block.textContent || '').trim();
   const { tag, content } = extractLanguageTag(rawContent);
 
   // Determine if JSON or XML format
@@ -1584,11 +1610,12 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
     // This prevents re-rendering loops caused by temporary parsing issues
     const justBecameIncomplete = previousCompletionStatus === true && !functionInfo.isComplete;
 
-    if (justCompleted) {
-      blockDiv.classList.remove('function-loading');
+    if (justCompleted || functionInfo.isComplete) {
+      blockDiv.classList.remove('function-loading', 'function-stalled');
       blockDiv.classList.add('function-complete');
       const spinner = blockDiv.querySelector('.spinner');
       if (spinner) spinner.remove();
+      blockDiv.querySelectorAll('.stalled-indicator').forEach(ind => ind.remove());
     } else if (justBecameIncomplete && !blockDiv.classList.contains('function-complete')) {
       // Only transition to incomplete if the block wasn't already marked as complete
       // This prevents flickering from temporary state changes
@@ -1598,6 +1625,8 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   } else {
     if (!functionInfo.isComplete && !isPreExistingIncomplete) {
       blockDiv.classList.add('function-loading');
+    } else if (functionInfo.isComplete) {
+      blockDiv.classList.add('function-complete');
     }
 
     if (tag || functionInfo.languageTag) {
@@ -1726,9 +1755,13 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
     }
 
     const paramId = `${blockId}-${paramName}`;
-    PerformanceUtils.batchStreamingUpdate(paramId, () => {
-      createOrUpdateParamElement(paramsContainer!, paramName, extractedValue, blockId, isNewRender, isParamStreaming);
-    });
+    if (!isParamStreaming) {
+      createOrUpdateParamElement(paramsContainer!, paramName, extractedValue, blockId, isNewRender, false);
+    } else {
+      PerformanceUtils.batchStreamingUpdate(paramId, () => {
+        createOrUpdateParamElement(paramsContainer!, paramName, extractedValue, blockId, isNewRender, true);
+      });
+    }
   });
 
   // Handle completion and auto-execution
@@ -1758,7 +1791,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
       block.parentNode.insertBefore(blockDiv, block);
       block.style.display = 'none';
     } else {
-      if (CONFIG.debug) logger.warn('Function call block has no parent element, cannot insert rendered block');
+      processedElements.delete(block); renderedFunctionBlocks.delete(blockId); if (CONFIG.debug) logger.warn('Function call block has no parent element, cannot insert rendered block');
       return false;
     }
   }
@@ -1836,8 +1869,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
           });
           return true;
         }
-        executionTracker.markFunctionExecuted(callId, contentSignature, functionName);
-        executionTracker.markBlockExecuted(blockId); // Fresh current-turn call only.
+        executionTracker.markBlockExecuted(blockId); // Mark function executed only on actual click
         recordExecutionDiagnostic('AUTO_EXECUTION_SCHEDULED', {
           callId: String(callId),
           instanceId: getScopeKey(),
@@ -1939,7 +1971,7 @@ export const createOrUpdateParamElement = (
     };
 
     if (isStreaming) {
-      requestAnimationFrame(() => {
+      setTimeout(() => {
         updateContent();
         // Enhanced scroll for streaming content
         ScrollUtils.performStreamingScroll(paramValueElement);

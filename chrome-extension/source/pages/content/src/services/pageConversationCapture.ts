@@ -1,10 +1,11 @@
 import { mcpClient } from '../core/mcp-client'
+import { useConnectionStore } from '../stores/connection.store'
 import { logMessage } from '../utils/helpers'
 
 type MessageRole = 'user' | 'assistant'
 
-const CAPTURE_STATUS_INTERVAL_MS = 15_000
-const CONVERSATION_CHECK_INTERVAL_MS = 1_000
+const CAPTURE_STATUS_INTERVAL_MS = 60_000
+const CONVERSATION_CHECK_INTERVAL_MS = 2_000
 const USER_SETTLE_DELAY_MS = 700
 const ASSISTANT_SETTLE_DELAY_MS = 1_800
 
@@ -35,31 +36,82 @@ let stopped = true
 const pendingMessages = new Map<Element, PendingMessage>()
 const capturedSignatures = new Set<string>()
 const reviewedSignatures = new Set<string>()
+const cachedMessageText = new WeakMap<Element, string>()
+const dirtyMessageElements = new WeakSet<Element>()
+const CAPTURE_IGNORE_MUTATION_SELECTOR =
+  'textarea, input, form, [contenteditable="true"], .ProseMirror, [role="textbox"], #mcp-sidebar-shadow-host, #mcp-popover-container'
+const COMBINED_MESSAGE_SELECTOR = MESSAGE_SELECTORS.map(item => item.selector).join(', ')
+
+function handleCaptureMutations(mutations: MutationRecord[]): void {
+  let hasRelevantMutation = false
+  for (const mutation of mutations) {
+    const targetEl =
+      mutation.target.nodeType === Node.ELEMENT_NODE
+        ? (mutation.target as Element)
+        : mutation.target.parentElement
+    if (targetEl?.closest(CAPTURE_IGNORE_MUTATION_SELECTOR)) {
+      continue
+    }
+    const ancestorMessage = targetEl?.closest(COMBINED_MESSAGE_SELECTOR)
+    if (ancestorMessage) {
+      dirtyMessageElements.add(ancestorMessage)
+      cachedMessageText.delete(ancestorMessage)
+    }
+    hasRelevantMutation = true
+  }
+  if (hasRelevantMutation) {
+    scheduleScan()
+  }
+}
+
+function syncObserverState(): void {
+  const shouldObserve = !stopped && (captureEnabled || sentinelReviewEnabled)
+  if (shouldObserve && !observer) {
+    observer = new MutationObserver(handleCaptureMutations)
+    observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true })
+  } else if (!shouldObserve && observer) {
+    observer.disconnect()
+    observer = undefined
+  }
+}
 
 function getVisibleMessageNodes(): Array<{ element: Element; role: MessageRole }> {
   const found = new Map<Element, MessageRole>()
+  let matchedSelectorGroups = 0
   for (const { selector, role } of MESSAGE_SELECTORS) {
-    for (const element of Array.from(document.querySelectorAll(selector))) {
+    const nodes = document.querySelectorAll(selector)
+    if (nodes.length > 0) matchedSelectorGroups++
+    for (let i = 0; i < nodes.length; i++) {
+      const element = nodes[i]!
       if (element.closest('textarea, input, [contenteditable="true"]')) continue
       const style = getComputedStyle(element)
       if (style.display === 'none' || style.visibility === 'hidden' || element.getClientRects().length === 0) continue
       found.set(element, role)
     }
   }
-  return [...found.entries()]
-    .map(([element, role]) => ({ element, role }))
-    .sort((left, right) => {
-      const relation = left.element.compareDocumentPosition(right.element)
-      if (relation & Node.DOCUMENT_POSITION_FOLLOWING) return -1
-      if (relation & Node.DOCUMENT_POSITION_PRECEDING) return 1
-      return 0
-    })
+  const entries = [...found.entries()].map(([element, role]) => ({ element, role }))
+  if (matchedSelectorGroups <= 1) {
+    return entries
+  }
+  return entries.sort((left, right) => {
+    const relation = left.element.compareDocumentPosition(right.element)
+    if (relation & Node.DOCUMENT_POSITION_FOLLOWING) return -1
+    if (relation & Node.DOCUMENT_POSITION_PRECEDING) return 1
+    return 0
+  })
 }
 
-function getMessageText(element: Element): string {
+function getMessageText(element: Element, isRecent = true): string {
+  if (!isRecent && !dirtyMessageElements.has(element) && !hasBusyAncestor(element)) {
+    const cached = cachedMessageText.get(element)
+    if (cached !== undefined) return cached
+  }
   const copy = element.cloneNode(true) as Element
   copy.querySelectorAll('button, svg, input, textarea, [aria-hidden="true"]').forEach(node => node.remove())
-  return (copy as HTMLElement).innerText?.trim() || copy.textContent?.trim() || ''
+  const text = (copy as HTMLElement).innerText?.trim() || copy.textContent?.trim() || ''
+  cachedMessageText.set(element, text)
+  dirtyMessageElements.delete(element)
+  return text
 }
 
 function hashMessage(role: MessageRole, position: number, text: string): string {
@@ -116,10 +168,17 @@ function scheduleCapture(element: Element, role: MessageRole, text: string, posi
         platformId: location.hostname,
         conversationId: lastConversationId,
       }).then(response => {
-        if (response.isError) throw new Error(response.content?.map(item => item.text ?? '').join('\n') || 'MCP capture tool returned an error.')
+        if (!response || response.isError) {
+          capturedSignatures.delete(signature)
+          return
+        }
         const result = parseToolResponse(response)
+        if (!result) return
         if (result.omitted === true && result.reason === 'sensitive-content-omitted') return
-        if (result.stored !== true) captureEnabled = false
+        if (result.stored !== true) {
+          captureEnabled = false
+          syncObserverState()
+        }
       }) })
     }
     if (reviewThisMessage) {
@@ -131,10 +190,14 @@ function scheduleCapture(element: Element, role: MessageRole, text: string, posi
         platformId: location.hostname,
         conversationId: lastConversationId,
       }).then(response => {
-        if (response.isError) throw new Error(response.content?.map(item => item.text ?? '').join('\n') || 'Sentinel review returned an error.')
+        if (!response || response.isError) {
+          reviewedSignatures.delete(signature)
+          return
+        }
         const result = parseToolResponse(response)
-        if (result.reason === 'instance-not-authorized') {
+        if (result?.reason === 'instance-not-authorized') {
           sentinelReviewEnabled = false
+          syncObserverState()
         }
       }) })
     }
@@ -155,10 +218,21 @@ function scheduleCapture(element: Element, role: MessageRole, text: string, posi
   pendingMessages.set(element, pending)
 }
 
+let scanTimer: ReturnType<typeof setTimeout> | undefined
+function scheduleScan(): void {
+  if ((!captureEnabled && !sentinelReviewEnabled) || stopped || scanTimer) return
+  scanTimer = setTimeout(() => {
+    scanTimer = undefined
+    scanMessages()
+  }, 1_500)
+}
+
 function scanMessages(): void {
   if ((!captureEnabled && !sentinelReviewEnabled) || stopped) return
-  getVisibleMessageNodes().forEach(({ element, role }, position) => {
-    const text = getMessageText(element)
+  const nodes = getVisibleMessageNodes()
+  const total = nodes.length
+  nodes.forEach(({ element, role }, position) => {
+    const text = getMessageText(element, position >= total - 3)
     if (text) scheduleCapture(element, role, text, position)
   })
 }
@@ -178,29 +252,36 @@ function checkConversation(): void {
   scanMessages()
 }
 
-function parseToolResponse(response: unknown): Record<string, unknown> {
-  if (typeof response === 'string') {
-    const parsed: unknown = JSON.parse(response)
-    if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>
-  }
-  if (response && typeof response === 'object') {
-    const object = response as Record<string, unknown>
-    if (typeof object.result === 'string') return parseToolResponse(object.result)
-    if (Array.isArray(object.content)) {
-      const text = object.content.find((item): item is { text: string } =>
-        Boolean(item && typeof item === 'object' && typeof (item as Record<string, unknown>).text === 'string'),
-      )?.text
-      if (text) return parseToolResponse(text)
+function parseToolResponse(response: unknown): Record<string, unknown> | null {
+  try {
+    if (typeof response === 'string') {
+      const parsed: unknown = JSON.parse(response)
+      if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>
+      return null
     }
-    return object
+    if (response && typeof response === 'object') {
+      const object = response as Record<string, unknown>
+      if (typeof object.result === 'string') return parseToolResponse(object.result)
+      if (Array.isArray(object.content)) {
+        const text = object.content.find((item): item is { text: string } =>
+          Boolean(item && typeof item === 'object' && typeof (item as Record<string, unknown>).text === 'string'),
+        )?.text
+        if (text) return parseToolResponse(text)
+      }
+      return object
+    }
+  } catch {
+    return null
   }
-  throw new Error('Workspace capture status returned an unsupported MCP response.')
+  return null
 }
 
 function reportError(error: unknown): void {
   const message = error instanceof Error ? error.message : String(error)
-  if (message !== lastReportedError) logMessage(`[PageConversationCapture] ${message}`)
-  lastReportedError = message
+  if (message && message !== lastReportedError) {
+    logMessage(`[PageConversationCapture] ${message}`)
+    lastReportedError = message
+  }
 }
 
 async function refreshCaptureStatus(): Promise<void> {
@@ -210,23 +291,44 @@ async function refreshCaptureStatus(): Promise<void> {
       lastConversationId = conversationId
       cancelPendingCaptures()
     }
+    if (useConnectionStore.getState().status !== 'connected') {
+      captureEnabled = false
+      sentinelReviewEnabled = false
+      syncObserverState()
+      cancelPendingCaptures()
+      return
+    }
     const response = await mcpClient.sendWorkspaceContextCapture({ action: 'status' })
-    if (response.isError) throw new Error(response.content?.map(item => item.text ?? '').join('\n') || 'MCP status tool returned an error.')
+    if (!response || response.isError) {
+      captureEnabled = false
+      sentinelReviewEnabled = false
+      syncObserverState()
+      cancelPendingCaptures()
+      return
+    }
     const status = parseToolResponse(response)
+    if (!status) {
+      captureEnabled = false
+      sentinelReviewEnabled = false
+      syncObserverState()
+      cancelPendingCaptures()
+      return
+    }
     const captureWasEnabled = captureEnabled
     const reviewWasEnabled = sentinelReviewEnabled
     captureEnabled = status.captureEnabled === true ||
       (status.captureEnabled === undefined && status.enabled === true)
     sentinelReviewEnabled = status.sentinelReviewEnabled === true
+    syncObserverState()
     if (sentinelReviewEnabled && !reviewWasEnabled) baselineVisibleMessagesForSentinel()
     lastReportedError = ''
     if (!captureEnabled && !sentinelReviewEnabled) cancelPendingCaptures()
     if ((captureEnabled && !captureWasEnabled) || (sentinelReviewEnabled && !reviewWasEnabled)) scanMessages()
-  } catch (error) {
+  } catch {
     captureEnabled = false
     sentinelReviewEnabled = false
+    syncObserverState()
     cancelPendingCaptures()
-    reportError(error)
   }
 }
 
@@ -234,8 +336,6 @@ export function startPageConversationCapture(): void {
   if (!stopped) return
   stopped = false
   lastConversationId = location.pathname
-  observer = new MutationObserver(scanMessages)
-  observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true })
   void refreshCaptureStatus()
   statusTimer = setInterval(() => void refreshCaptureStatus(), CAPTURE_STATUS_INTERVAL_MS)
   conversationTimer = setInterval(checkConversation, CONVERSATION_CHECK_INTERVAL_MS)
@@ -246,8 +346,7 @@ export function stopPageConversationCapture(): void {
   captureEnabled = false
   sentinelReviewEnabled = false
   cancelPendingCaptures()
-  observer?.disconnect()
-  observer = undefined
+  syncObserverState()
   if (statusTimer) clearInterval(statusTimer)
   statusTimer = undefined
   if (conversationTimer) clearInterval(conversationTimer)

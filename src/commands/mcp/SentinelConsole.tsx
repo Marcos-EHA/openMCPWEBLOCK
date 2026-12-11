@@ -390,7 +390,7 @@ export function SentinelConsole({
               { label: 'Gemini 2.5 Pro', value: 'gemini-2.5-pro', description: 'Modelo más capaz; puede consumir más cuota.' },
               { label: 'Modelo desde GEMINI_MODEL', value: '__environment__', description: `Usar el modelo configurado actualmente: ${process.env.GEMINI_MODEL || 'gemini-3.8-flash'}.` },
             ]}
-            onChange={value => {
+            onChange={(value: string) => {
               saveCurrentProjectConfig(current => ({
                 ...current,
                 sentinelModel: value === '__environment__' ? undefined : value,
@@ -490,7 +490,7 @@ export function SentinelConsole({
               label: `${index + 1} invitado(s) guest · ${platform?.name ?? platformId}`,
               value: String(index + 1),
             }))}
-            onChange={value => { void runOperation(() => launchGuests(Number(value))) }}
+            onChange={(value: string) => { void runOperation(() => launchGuests(Number(value))) }}
             onCancel={() => setStep('menu')}
           />
           <Text dimColor>Enter para confirmar · Esc para volver</Text>
@@ -511,7 +511,7 @@ export function SentinelConsole({
                   })),
                 { label: 'Volver', value: '__back' },
               ]}
-              onChange={value => {
+              onChange={(value: string) => {
                 if (value === '__back') setStep('menu')
                 else void readRelayActivity(value)
               }}
@@ -538,7 +538,7 @@ export function SentinelConsole({
               { label: 'Elegir otro Relay', value: 'another' },
               { label: 'Volver a Sentinel', value: 'back' },
             ]}
-            onChange={value => setStep(value === 'another' ? 'activity-agent' : 'menu')}
+            onChange={(value: string) => setStep(value === 'another' ? 'activity-agent' : 'menu')}
             onCancel={() => setStep('menu')}
           />
           <Text dimColor>Esta vista no muestra el texto de mensajes, argumentos ni respuestas.</Text>
@@ -561,7 +561,7 @@ export function SentinelConsole({
                 })),
               { label: 'Volver', value: '__back' },
             ]}
-            onChange={agentId => {
+            onChange={(agentId: string) => {
               if (agentId === '__back') {
                 setStep('menu')
               } else {
@@ -587,7 +587,7 @@ export function SentinelConsole({
               { label: 'Autorizar y mostrar snapshot', value: 'authorize' },
               { label: 'Cancelar', value: 'cancel' },
             ]}
-            onChange={value => {
+            onChange={(value: string) => {
               if (value === 'authorize') void readConversationSnapshot()
               else {
                 setConversationAgentId(null)
@@ -632,7 +632,7 @@ export function SentinelConsole({
               { label: 'Actualizar snapshot', value: 'refresh' },
               { label: 'Borrar de la vista y volver', value: 'clear' },
             ]}
-            onChange={value => {
+            onChange={(value: string) => {
               if (value === 'refresh') void readConversationSnapshot()
               else {
                 setConversationSnapshot(null)
@@ -656,7 +656,7 @@ export function SentinelConsole({
               { label: 'Guest / clean', value: 'clean', description: 'Sin sesión autenticada; pueden entrar al pool de agentes Web Relay.' },
               { label: 'Autenticada', value: 'authenticated', description: 'Perfil con sesión iniciada; se registra separado y no entra al pool guest.' },
             ]}
-            onChange={value => {
+            onChange={(value: string) => {
               if (value === 'clean' || value === 'authenticated') {
                 void runOperation(() => recoverInstances(value))
               }
@@ -675,7 +675,7 @@ export function SentinelConsole({
               { label: 'Modo agente', value: 'agent', description: 'Perfiles clean se añaden al pool para tareas Web Relay.' },
               { label: 'Modo usuario / manual', value: 'user', description: 'Ventanas independientes; OpenMCPWEBLOCK no les enviará tareas.' },
             ]}
-            onChange={value => {
+            onChange={(value: string) => {
               if (value === 'agent' || value === 'user' || value === 'infer') {
                 setRecoveryPurpose(value)
                 setStep('recover-mode')
@@ -700,7 +700,7 @@ export function SentinelConsole({
               { label: 'Configurar modelo de Sentinel', value: 'model', description: 'Elegir Gemini 2.5 Flash recomendado, 2.5 Pro o el modelo del entorno.' },
               { label: 'Cerrar consola', value: 'exit' },
             ]}
-            onChange={value => {
+            onChange={(value: string) => {
               if (value === 'scan') {
                 void runOperation(async () => appendMessage(reportScan(await actions.scanSentinel())))
               } else if (value === 'activity') {

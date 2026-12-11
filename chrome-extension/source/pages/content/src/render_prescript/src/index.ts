@@ -17,9 +17,11 @@ import {
   checkStalledStreams,
   detectPreExistingIncompleteBlocks,
   startStalledStreamDetection,
+  startResourceGC,
   updateStalledStreamTimeoutConfig,
 } from './observer/index';
 import { renderFunctionCall, renderedFunctionBlocks } from './renderer/index';
+import { pruneExecutionStorage } from './mcpexecute/storage';
 import { createLogger } from '@extension/shared/lib/logger';
 // Import the website-specific components
 // import { initPerplexityComponents } from './websites_components/perplexity';
@@ -28,6 +30,16 @@ import { createLogger } from '@extension/shared/lib/logger';
 // Ensure styles are injected only once
 
 const logger = createLogger('RenderPrescript');
+
+// localStorage belongs to the host site and execution claims are written on every tool call.
+// Every write path enforces its own budget; this applies the age/count retention to what is
+// already stored, once per page load (initializeRenderer can run again on SPA navigation).
+let executionStoragePruned = false;
+const pruneExecutionStorageOnce = () => {
+  if (executionStoragePruned) return;
+  executionStoragePruned = true;
+  pruneExecutionStorage().catch(error => logger.debug('Execution storage prune skipped:', error));
+};
 
 let stylesInjected = false;
 const injectStyles = () => {
@@ -47,6 +59,7 @@ const injectCodeMirrorAccessor = () => {
   // Prevent multiple injection attempts
   if (codeMirrorScriptInjected || injectionAttempted) return;
   if (typeof document === 'undefined') return; // Guard against non-browser env
+  if (typeof chrome === 'undefined' || !chrome.runtime?.id) return;
 
   injectionAttempted = true;
 
@@ -238,29 +251,12 @@ const initializeRenderer = () => {
     injectCodeMirrorAccessor();
   }
 
-  processFunctionCalls(); // Initial processing of existing blocks
-
-  // Process function results if selectors are configured
-  if (CONFIG.function_result_selector && CONFIG.function_result_selector.length > 0) {
-    processFunctionResults(); // Initial processing of existing function results
+  if (!CONFIG.enableDirectMonitoring) {
+    processFunctionCalls(); // Initial processing when direct monitoring is disabled
   }
 
-  // Register the global event listener for function call rendering before starting the observer
-  // document.addEventListener('render-function-call', (event: Event) => {
-  //     const customEvent = event as CustomEvent;
-  //     if (customEvent.detail && customEvent.detail.element) {
-  //         if (CONFIG.debug) {
-  //             logger.debug('Custom render event triggered', customEvent.detail);
-  //         }
-
-  //         // Attempt to render this function call
-  //         renderFunctionCall(customEvent.detail.element, { current: false });
-  //     }
-  // });
-
-  // Initialize the mutation observer
-  initializeObserver(); // Start the main MutationObserver
-  startDirectMonitoring(); // Start direct monitoring if enabled
+  // Initialize the mutation observer (also starts direct monitoring and runs the initial pass)
+  initializeObserver();
 
   // Initialize the function result observer if selectors are configured
   if (CONFIG.function_result_selector && CONFIG.function_result_selector.length > 0) {
@@ -269,6 +265,12 @@ const initializeRenderer = () => {
 
   // Make sure stalled stream detection is explicitly started
   startStalledStreamDetection();
+
+  // Start periodic garbage collection of completed blocks
+  startResourceGC();
+
+  // Reclaim stale execution claims and key mappings from localStorage
+  pruneExecutionStorageOnce();
 
   // // Initialize website-specific components
   // // Check if we're on Perplexity website

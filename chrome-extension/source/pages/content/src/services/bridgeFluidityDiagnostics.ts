@@ -164,6 +164,8 @@ export interface BridgeFluidityReport {
   bottlenecks: FluidityBottleneckCode[];
   rootCauses: FluidityRootCauseHypothesis[];
   progression: ProgressiveDegradationAnalysis;
+  /** Cost/health of the diagnostics themselves (numbers only). Lets readers tell "nothing wrong" apart from "scan paused by the circuit breaker". */
+  diagnosticsCost: ReturnType<typeof getDomScanCostStats>;
   privacyGuaranteed: true;
 }
 
@@ -247,10 +249,33 @@ let domMutationObserver: MutationObserver | null = null;
 let monitoringStarted = false;
 
 // Live turn tracking timestamps
-const callClosedTimestamps = new Map<string, number>();
-const cardStreamingEndTimestamps = new Map<string, number>();
-const resultReadyTimestamps = new Map<string, number>();
-const composerInsertedTimestamps = new Map<string, number>();
+// PERFORMANCE/MEMORY: these maps are keyed by call/execution id and only cleaned when a turn
+// completes cleanly. A session running for days (or turns that never finish) would grow them
+// forever, so they are capped. Map keeps insertion order: the oldest entry is evicted first, and
+// re-setting a key refreshes it so an in-flight measurement is never the one dropped.
+const MAX_TIMESTAMP_ENTRIES = 200;
+
+// Unique per loaded copy of this module. Lets startBridgeFluidityMonitoring() tell its own
+// window registration apart from one left by an older copy (hot reload / duplicate bundle).
+const FLUIDITY_INSTANCE_TOKEN = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+class BoundedTimestampMap extends Map<string, number> {
+  override set(key: string, value: number): this {
+    if (this.has(key)) this.delete(key);
+    super.set(key, value);
+    while (this.size > MAX_TIMESTAMP_ENTRIES) {
+      const oldest = this.keys().next();
+      if (oldest.done) break;
+      this.delete(oldest.value);
+    }
+    return this;
+  }
+}
+
+const callClosedTimestamps = new BoundedTimestampMap();
+const cardStreamingEndTimestamps = new BoundedTimestampMap();
+const resultReadyTimestamps = new BoundedTimestampMap();
+const composerInsertedTimestamps = new BoundedTimestampMap();
 const observedClosedPreElements = new WeakMap<Element, number>();
 const observedRenderedCards = new WeakSet<Element>();
 const observedCompletedCards = new WeakMap<Element, number>();
@@ -406,6 +431,8 @@ export function resetBridgeFluidityState(): void {
   cardStreamingEndTimestamps.clear();
   resultReadyTimestamps.clear();
   composerInsertedTimestamps.clear();
+  visibleElementCache.clear();
+  resetDomScanGuard();
 }
 
 function isElementVisible(el: Element | null): el is HTMLElement {
@@ -423,12 +450,28 @@ function isElementVisible(el: Element | null): el is HTMLElement {
   return true;
 }
 
+// PERFORMANCE: bounded candidate evaluation + reuse of the last known-good element.
+// isElementVisible() forces style/layout reads, so we never evaluate more than a few nodes
+// and we skip the document-wide query entirely while the previous match is still attached.
+const VISIBLE_ELEMENT_MAX_CANDIDATES = 6;
+const visibleElementCache = new Map<string, HTMLElement>();
+
 function findVisibleElement(selectors: string): HTMLElement | null {
   if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return null;
   try {
-    const nodes = Array.from(document.querySelectorAll(selectors));
-    for (const node of nodes) {
-      if (isElementVisible(node)) return node;
+    const cached = visibleElementCache.get(selectors);
+    if (cached) {
+      if (cached.isConnected && isElementVisible(cached)) return cached;
+      visibleElementCache.delete(selectors);
+    }
+    const nodes = document.querySelectorAll(selectors);
+    const limit = Math.min(nodes.length, VISIBLE_ELEMENT_MAX_CANDIDATES);
+    for (let i = 0; i < limit; i++) {
+      const node = nodes[i];
+      if (node && isElementVisible(node)) {
+        visibleElementCache.set(selectors, node);
+        return node;
+      }
     }
   } catch {
     // Ignore invalid selector in unusual host DOMs
@@ -516,7 +559,7 @@ function syncFromSidebarDiagnosticLogs(): void {
  * 2. Completed .function-block cards -> measures cardToAutoExecuteMs and detects zombie streaming states.
  * 3. Composer text vs Send button state -> measures sendButtonEnableDelayMs, node replacement races, and ProseMirror/React state desync.
  */
-function inspectLiveDomTransitions(): {
+function inspectLiveDomTransitionsUncached(): {
   unclosedCodeBlockCount: number;
   zombieStreamingCardCount: number;
   missedAutoExecuteCardCount: number;
@@ -538,9 +581,27 @@ function inspectLiveDomTransitions(): {
   const stopButtonVisible = Boolean(stopBtn);
 
   // 1. Inspect code/pre blocks for closed calls or unclosed stagnant streams
-  const codeBlocks = Array.from(document.querySelectorAll('pre, code'));
+  // PERFORMANCE: never materialize every node of a long conversation. Live collections
+  // are cached by the browser; we only index the last few items from the end.
+  const tailOf = (tag: string, count: number): Element[] => {
+    try {
+      if (typeof document.getElementsByTagName === 'function') {
+        const live = document.getElementsByTagName(tag);
+        const out: Element[] = [];
+        for (let i = Math.max(0, live.length - count); i < live.length; i++) {
+          const el = live[i];
+          if (el) out.push(el);
+        }
+        return out;
+      }
+    } catch {
+      // fall through to the selector-based fallback
+    }
+    return Array.from(document.querySelectorAll(tag)).slice(-count);
+  };
   let unclosedCodeBlockCount = 0;
-  const tailBlocks = codeBlocks.slice(-15);
+  // Function calls live in <pre>; standalone inline <code> is rare, so only a short tail is checked.
+  const tailBlocks = [...tailOf('pre', 15), ...tailOf('code', 6)];
 
   for (const block of tailBlocks) {
     if (block.tagName?.toLowerCase() === 'code' && block.closest?.('pre')) continue;
@@ -587,7 +648,23 @@ function inspectLiveDomTransitions(): {
   }
 
   // 2. Inspect rendered .function-block cards for zombie streaming or missed auto-execution
-  const visualCards = Array.from(document.querySelectorAll('.function-block'));
+  // PERFORMANCE: only the last few cards matter; read them from the end of a live collection.
+  const visualCards: Element[] = (() => {
+    try {
+      if (typeof document.getElementsByClassName === 'function') {
+        const live = document.getElementsByClassName('function-block');
+        const out: Element[] = [];
+        for (let i = Math.max(0, live.length - 8); i < live.length; i++) {
+          const el = live[i];
+          if (el) out.push(el);
+        }
+        return out;
+      }
+    } catch {
+      // fall through to selector fallback
+    }
+    return Array.from(document.querySelectorAll('.function-block')).slice(-8);
+  })();
   let zombieStreamingCardCount = 0;
   let missedAutoExecuteCardCount = 0;
   const automationState = typeof window !== 'undefined' ? (window as any).__mcpAutomationState : undefined;
@@ -684,6 +761,182 @@ function inspectLiveDomTransitions(): {
     sendButtonStuckDisabled,
     composerStateDesyncSuspected,
   };
+}
+
+/* ------------------------------------------------------------------ *
+ * Performance guard for the live DOM scan.
+ *
+ * The raw scan touches the DOM (querySelectorAll, getComputedStyle,
+ * getBoundingClientRect) and its cost grows with conversation length.
+ * It must never run per-mutation or per-caller, so every access goes
+ * through this wrapper which provides:
+ *  - a result cache with an adaptive minimum interval,
+ *  - a self-measured cost budget (target duty cycle ~2% of main thread),
+ *  - no scanning while the tab is hidden,
+ *  - exponential-ish backoff when a scan is expensive.
+ * ------------------------------------------------------------------ */
+type LiveDomFriction = ReturnType<typeof inspectLiveDomTransitionsUncached>;
+
+const DOM_SCAN_MIN_INTERVAL_MS = 2000;
+const DOM_SCAN_MAX_INTERVAL_MS = 30_000;
+const DOM_SCAN_DUTY_FACTOR = 50; // interval >= cost * 50  => <= 2% duty cycle
+const DOM_SCAN_SLOW_COST_MS = 12;
+
+let lastDomScanAt = 0;
+let lastDomScanResult: LiveDomFriction | null = null;
+let domScanIntervalMs = DOM_SCAN_MIN_INTERVAL_MS;
+let domScanLastCostMs = 0;
+let domScanAvgCostMs = 0;
+let domScanMaxCostMs = 0;
+let domScanRunCount = 0;
+let domScanSkippedCount = 0;
+let domScanSlowCount = 0;
+
+function perfNow(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+}
+
+function emptyDomFriction(): LiveDomFriction {
+  return {
+    unclosedCodeBlockCount: 0,
+    zombieStreamingCardCount: 0,
+    missedAutoExecuteCardCount: 0,
+    sendButtonStuckDisabled: false,
+    composerStateDesyncSuspected: false,
+  };
+}
+
+function resetDomScanGuard(): void {
+  lastDomScanAt = 0;
+  lastDomScanResult = null;
+  domScanIntervalMs = DOM_SCAN_MIN_INTERVAL_MS;
+  domScanLastCostMs = 0;
+  domScanAvgCostMs = 0;
+  domScanMaxCostMs = 0;
+  domScanRunCount = 0;
+  domScanSkippedCount = 0;
+  domScanSlowCount = 0;
+  domScanBreakerStrikes = 0;
+  domScanBreakerOpenUntil = 0;
+  domScanBreakerTripCount = 0;
+  lastForcedDomScanAt = 0;
+}
+
+/** Cost telemetry of the diagnostics themselves (numbers only, no content). */
+function getDomScanCostStats(): {
+  runs: number;
+  skipped: number;
+  slowRuns: number;
+  lastCostMs: number;
+  avgCostMs: number;
+  maxCostMs: number;
+  currentIntervalMs: number;
+  breakerOpen: boolean;
+  breakerTrips: number;
+  breakerReopensInMs: number;
+} {
+  const nowMs = Date.now();
+  return {
+    breakerOpen: domScanBreakerOpenUntil > nowMs,
+    breakerTrips: domScanBreakerTripCount,
+    breakerReopensInMs: Math.max(0, domScanBreakerOpenUntil - nowMs),
+    runs: domScanRunCount,
+    skipped: domScanSkippedCount,
+    slowRuns: domScanSlowCount,
+    lastCostMs: Number(domScanLastCostMs.toFixed(2)),
+    avgCostMs: Number(domScanAvgCostMs.toFixed(2)),
+    maxCostMs: Number(domScanMaxCostMs.toFixed(2)),
+    currentIntervalMs: domScanIntervalMs,
+  };
+}
+
+/**
+ * Rate-limited, cost-budgeted entry point for the DOM scan.
+ * `force` is reserved for explicit user-initiated healing, never for timers/observers.
+ */
+const DOM_SCAN_FORCED_MIN_INTERVAL_MS = 400;
+let lastForcedDomScanAt = 0;
+
+// Circuit breaker: if scans keep being expensive (several frames each), the diagnostics switch
+// the DOM scan off for a cooldown instead of making the host page worse. Timer-based and
+// state-based signals (recordPhase, longtask, drift) keep working while the breaker is open.
+const DOM_SCAN_BREAKER_COST_MS = 40;
+const DOM_SCAN_BREAKER_STRIKES = 3;
+const DOM_SCAN_BREAKER_COOLDOWN_MS = 5 * 60_000;
+let domScanBreakerStrikes = 0;
+let domScanBreakerOpenUntil = 0;
+let domScanBreakerTripCount = 0;
+
+function isDomScanBreakerOpen(now: number): boolean {
+  if (domScanBreakerOpenUntil === 0) return false;
+  if (now < domScanBreakerOpenUntil) return true;
+  // Cooldown elapsed: half-open. One probe scan is allowed; if it is slow again it re-trips at once.
+  domScanBreakerOpenUntil = 0;
+  domScanBreakerStrikes = DOM_SCAN_BREAKER_STRIKES - 1;
+  return false;
+}
+
+function inspectLiveDomTransitions(force = false, afterMutation = false): LiveDomFriction {
+  const now = Date.now();
+
+  if (isDomScanBreakerOpen(now)) {
+    domScanSkippedCount++;
+    return lastDomScanResult ?? emptyDomFriction();
+  }
+
+  if (lastDomScanResult) {
+    if (force) {
+      // Forced scans are still rate-limited so a looping heal can never become a load source.
+      // The only exception is the read taken right after healing changed the DOM, which must be fresh.
+      if (!afterMutation && now - lastForcedDomScanAt < DOM_SCAN_FORCED_MIN_INTERVAL_MS) {
+        domScanSkippedCount++;
+        return lastDomScanResult;
+      }
+    } else {
+      const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      if (hidden || now - lastDomScanAt < domScanIntervalMs) {
+        domScanSkippedCount++;
+        return lastDomScanResult;
+      }
+    }
+  }
+  if (force) lastForcedDomScanAt = now;
+
+  const startedAt = perfNow();
+  let result: LiveDomFriction;
+  try {
+    result = inspectLiveDomTransitionsUncached();
+  } catch {
+    result = lastDomScanResult ?? emptyDomFriction();
+  }
+  const cost = Math.max(0, perfNow() - startedAt);
+
+  domScanRunCount++;
+  domScanLastCostMs = cost;
+  domScanMaxCostMs = Math.max(domScanMaxCostMs, cost);
+  domScanAvgCostMs = domScanRunCount === 1 ? cost : domScanAvgCostMs * 0.8 + cost * 0.2;
+  if (cost > DOM_SCAN_SLOW_COST_MS) domScanSlowCount++;
+
+  // Circuit breaker accounting: consecutive very expensive scans open the breaker; a cheap scan
+  // clears the strikes so isolated spikes (e.g. a GC pause) never switch the diagnostics off.
+  if (cost > DOM_SCAN_BREAKER_COST_MS) {
+    domScanBreakerStrikes++;
+    if (domScanBreakerStrikes >= DOM_SCAN_BREAKER_STRIKES) {
+      domScanBreakerOpenUntil = Date.now() + DOM_SCAN_BREAKER_COOLDOWN_MS;
+      domScanBreakerTripCount++;
+      domScanBreakerStrikes = 0;
+    }
+  } else {
+    domScanBreakerStrikes = 0;
+  }
+
+  // Adaptive spacing: the more expensive the scan, the less often it may run.
+  const targetInterval = Math.round(Math.max(domScanAvgCostMs, cost) * DOM_SCAN_DUTY_FACTOR);
+  domScanIntervalMs = Math.min(DOM_SCAN_MAX_INTERVAL_MS, Math.max(DOM_SCAN_MIN_INTERVAL_MS, targetInterval));
+
+  lastDomScanAt = Date.now();
+  lastDomScanResult = result;
+  return result;
 }
 
 function summarizePhaseLatency(phase: TurnPhaseName): PhaseLatencySummary {
@@ -794,11 +1047,16 @@ function analyzeProgressiveTurnDegradation(): ProgressiveDegradationAnalysis {
  * Builds the live Bridge Fluidity Report with root-cause inference, score (0..100),
  * status ('ok' | 'warning' | 'critical'), and Spanish narrative (zero private content).
  */
-export function getBridgeFluidityReport(): BridgeFluidityReport {
+export function getBridgeFluidityReport(options?: { force?: boolean; afterMutation?: boolean }): BridgeFluidityReport {
+  // `force` is only honoured for explicit healing flows. Timers, sidebars and watchdogs
+  // call this without arguments and therefore always benefit from the scan cache.
+  const afterMutationScan = options !== null && typeof options === 'object' && options.afterMutation === true;
+  const forceFreshScan =
+    afterMutationScan || (options !== null && typeof options === 'object' && options.force === true);
   syncFromSidebarDiagnosticLogs();
 
   const now = Date.now();
-  const domFriction = inspectLiveDomTransitions();
+  const domFriction = inspectLiveDomTransitions(forceFreshScan, afterMutationScan);
 
   // Prune old longtask samples outside the 60s rolling window
   while (longTaskSamples.length > 0 && now - longTaskSamples[0]!.recordedAt > LONGTASK_WINDOW_MS) {
@@ -1165,6 +1423,7 @@ export function getBridgeFluidityReport(): BridgeFluidityReport {
     bottlenecks,
     rootCauses,
     progression,
+    diagnosticsCost: getDomScanCostStats(),
     privacyGuaranteed: true,
   };
 }
@@ -1177,8 +1436,11 @@ export function getBridgeFluidityReport(): BridgeFluidityReport {
  * - Clears orphan zombie loading states on completed .function-block cards and triggers missed scans.
  */
 export function mitigateBridgeFluidityFriction(): FluidityMitigationResult {
-  const reportBefore = getBridgeFluidityReport();
+  const reportBefore = getBridgeFluidityReport({ force: true });
   const actionsTaken: string[] = [];
+  // Only a heal that really changed the DOM justifies a fresh (uncached) after-read; otherwise a
+  // looping heal would cost one full scan per pass for no new information.
+  let domMutatedByHeal = false;
 
   try {
     // 1. Mitigate composer state desync if text is present and no Stop button is active
@@ -1188,6 +1450,7 @@ export function mitigateBridgeFluidityFriction(): FluidityMitigationResult {
       if (!stopBtn && composer) {
         composer.dispatchEvent(new Event('input', { bubbles: true }));
         composer.dispatchEvent(new Event('change', { bubbles: true }));
+        domMutatedByHeal = true;
         actionsTaken.push(
           'Sincronizado estado de entrada del compositor (ProseMirror/React) mediante eventos no destructivos',
         );
@@ -1206,6 +1469,7 @@ export function mitigateBridgeFluidityFriction(): FluidityMitigationResult {
           cleaned++;
         }
         if (cleaned > 0) {
+          domMutatedByHeal = true;
           actionsTaken.push(`Liberadas ${cleaned} tarjeta(s) .function-block en estado de carga huérfano`);
         }
       }
@@ -1218,24 +1482,20 @@ export function mitigateBridgeFluidityFriction(): FluidityMitigationResult {
     ) {
       startDirectMonitoring();
       const rendered = processFunctionCalls();
+      // Re-processing may render new cards, so the after-read must be fresh.
+      domMutatedByHeal = true;
       actionsTaken.push(
         `Re-escaneo no destructivo del observador de llamadas ejecutado (${rendered} bloque(s) procesados)`,
       );
     }
 
-    // 4. Recover missed Auto-Execute on ready visual card when tab is visible
-    if (
-      reportBefore.friction.missedAutoExecuteCardCount > 0 &&
-      typeof document !== 'undefined' &&
-      document.visibilityState === 'visible'
-    ) {
-      const allCards = Array.from(document.querySelectorAll('.function-block'));
-      const lastCard = allCards.at(-1) as HTMLElement | undefined;
-      const executeBtn = lastCard?.querySelector('.execute-button') as HTMLButtonElement | null;
-      if (lastCard && executeBtn && !executeBtn.disabled) {
-        executeBtn.click();
-        actionsTaken.push('Disparada autoejecución pendiente en la última tarjeta .function-block lista');
-      }
+    // 4. Missed Auto-Execute: REPORT ONLY. The diagnostics must never click the host/bridge
+    // execute button: it has side effects (duplicate tool execution) and the bridge already owns
+    // the auto-execute claim/identity logic. We only surface the condition.
+    if (reportBefore.friction.missedAutoExecuteCardCount > 0) {
+      actionsTaken.push(
+        'Detectada tarjeta .function-block lista sin autoejecutar; no se ejecuta automáticamente desde el diagnóstico (ejecución manual o reintento del flujo normal)',
+      );
     }
   } catch (err) {
     actionsTaken.push(`Mitigación parcial con aviso: ${err instanceof Error ? err.message : String(err)}`);
@@ -1245,7 +1505,7 @@ export function mitigateBridgeFluidityFriction(): FluidityMitigationResult {
     actionsTaken.push('Inspección de fluidez completada sin requerir intervención sobre el DOM');
   }
 
-  const reportAfter = getBridgeFluidityReport();
+  const reportAfter = getBridgeFluidityReport(domMutatedByHeal ? { afterMutation: true } : undefined);
   pushSidebarLog({
     level: reportAfter.status === 'critical' ? 'error' : reportAfter.status === 'warning' ? 'warn' : 'info',
     category: 'system',
@@ -1272,8 +1532,14 @@ export function mitigateBridgeFluidityFriction(): FluidityMitigationResult {
   };
 }
 
+// Listeners are attached once per loaded copy of the module. stop()/start() cycles must never
+// stack duplicates (each result and visibility change would otherwise be processed twice).
+let lifecycleListenersAttached = false;
+
 function attachDocumentLifecycleListeners(): void {
   if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  if (lifecycleListenersAttached) return;
+  lifecycleListenersAttached = true;
 
   document.addEventListener('mcp:tool-execution-complete', (ev: Event) => {
     const detail = (ev as CustomEvent)?.detail || {};
@@ -1317,9 +1583,14 @@ function attachDocumentLifecycleListeners(): void {
     visibilityTransitionsCount++;
     if (document.visibilityState === 'hidden') {
       hiddenSinceAt = now;
-    } else if (hiddenSinceAt !== null) {
-      accumulatedHiddenMs += Math.max(0, now - hiddenSinceAt);
-      hiddenSinceAt = null;
+      stopDriftTimer();
+    } else {
+      if (hiddenSinceAt !== null) {
+        accumulatedHiddenMs += Math.max(0, now - hiddenSinceAt);
+        hiddenSinceAt = null;
+      }
+      // Only resume while monitoring is active; startDriftTimer resets the time reference.
+      if (monitoringStarted) startDriftTimer();
     }
   });
 }
@@ -1353,28 +1624,54 @@ function startMainThreadProbes(): void {
     longTaskSupported = false;
   }
 
-  // 2. Lightweight timer drift detector
-  if (driftIntervalId === null) {
-    lastDriftTickAt = Date.now();
-    driftIntervalId = setInterval(() => {
-      const now = Date.now();
-      const elapsed = now - lastDriftTickAt;
-      lastDriftTickAt = now;
-      const driftMs = Math.max(0, elapsed - TIMER_DRIFT_EXPECTED_MS);
-      const hidden = typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false;
-      timerDriftSamples.push({ driftMs, hidden, recordedAt: now });
-      if (timerDriftSamples.length > MAX_DRIFT_SAMPLES) {
-        timerDriftSamples.shift();
-      }
-    }, TIMER_DRIFT_EXPECTED_MS);
+  // 2. Lightweight timer drift detector (paused while the tab is hidden)
+  startDriftTimer();
+}
+
+// PERFORMANCE: the drift clock is pointless in a hidden tab (browsers throttle timers there
+// and the background-tab signal is already derived from accumulated hidden time). It is
+// stopped on hide and restarted on show with a fresh time reference, so the first tick after
+// returning never counts the hidden period as main-thread drift (no false positives).
+function startDriftTimer(): void {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  if (driftIntervalId !== null) return;
+  lastDriftTickAt = Date.now();
+  driftIntervalId = setInterval(() => {
+    const now = Date.now();
+    const elapsed = now - lastDriftTickAt;
+    lastDriftTickAt = now;
+    const driftMs = Math.max(0, elapsed - TIMER_DRIFT_EXPECTED_MS);
+    timerDriftSamples.push({ driftMs, hidden: false, recordedAt: now });
+    if (timerDriftSamples.length > MAX_DRIFT_SAMPLES) {
+      timerDriftSamples.shift();
+    }
+  }, TIMER_DRIFT_EXPECTED_MS);
+}
+
+function stopDriftTimer(): void {
+  if (driftIntervalId !== null) {
+    clearInterval(driftIntervalId);
+    driftIntervalId = null;
   }
 }
 
 export function startBridgeFluidityMonitoring(): void {
   if (typeof window === 'undefined') return;
 
+  // If a previous copy of this module is still registered (e.g. hot reload or a second bundle),
+  // stop it first so two drift clocks / PerformanceObservers never run side by side.
+  const previous = (window as any).__openmcpFluidityDiagnostics;
+  if (previous && previous.__instanceToken !== FLUIDITY_INSTANCE_TOKEN && typeof previous.stop === 'function') {
+    try {
+      previous.stop();
+    } catch {
+      // A broken previous instance must never block this one
+    }
+  }
+
   // Expose the live diagnostic contract on window.__openmcpFluidityDiagnostics
   (window as any).__openmcpFluidityDiagnostics = {
+    __instanceToken: FLUIDITY_INSTANCE_TOKEN,
     inspect: getBridgeFluidityReport,
     recordPhase: recordTurnPhaseMetric,
     recordInsertionAttempt: recordComposerInsertionAttempt,
@@ -1382,6 +1679,8 @@ export function startBridgeFluidityMonitoring(): void {
     mitigate: mitigateBridgeFluidityFriction,
     reset: resetBridgeFluidityState,
     getPhaseHistory: getTurnPhaseMetricsHistory,
+    getCostStats: getDomScanCostStats,
+    stop: stopBridgeFluidityMonitoring,
   };
 
   if (monitoringStarted) return;
@@ -1394,19 +1693,12 @@ export function startBridgeFluidityMonitoring(): void {
   attachDocumentLifecycleListeners();
   startMainThreadProbes();
 
-  if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.body) {
-    domMutationObserver = new MutationObserver(() => {
-      try {
-        inspectLiveDomTransitions();
-      } catch {
-        // Ignore DOM observation errors
-      }
-    });
-    domMutationObserver.observe(document.body, {
-      childList: true,
-      subtree: true,
-    });
-  }
+  // PERFORMANCE: intentionally NO MutationObserver on document.body (subtree).
+  // During streaming the host mutates the DOM continuously; observing the whole
+  // subtree makes the browser allocate and queue mutation records on every token,
+  // and that cost grows with conversation length. Live DOM state is instead pulled
+  // on demand through the rate-limited, cost-budgeted inspectLiveDomTransitions().
+  // Precise phase timings should arrive via recordPhase() from instrumented code.
 }
 
 export function stopBridgeFluidityMonitoring(): void {

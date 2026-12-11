@@ -1,6 +1,7 @@
 import type { FunctionInfo } from '../core/types';
 import { extractLanguageTag } from './languageParser';
 import { containsJSONFunctionCalls, extractJSONFunctionInfo } from './jsonFunctionParser';
+import { isQuotedProtocolBlock } from './protocolGuard';
 
 /**
  * Analyzes content to determine if it contains function calls
@@ -11,6 +12,24 @@ import { containsJSONFunctionCalls, extractJSONFunctionInfo } from './jsonFuncti
  */
 export const containsFunctionCalls = (block: HTMLElement): FunctionInfo => {
   const content = block.textContent?.trim() || '';
+  // Ignore calls rendered inside user messages / result containers, and result wrappers or historical
+  // replays that merely quote a call. A LIVE call that only mentions those markers inside its parameter
+  // values (e.g. an edit_file call patching this very guard) must still be recognised.
+  if (
+    block.closest('[data-message-author-role="user"], [data-testid="user-message"], [data-test-id="user-query"], user-query, [data-author="user"], [data-turn-role="User"], [aria-label="Your message"], [data-role="user"], .function-result') ||
+    isQuotedProtocolBlock(content)
+  ) {
+    return {
+      hasFunctionCalls: false,
+      isComplete: false,
+      hasInvoke: false,
+      hasParameters: false,
+      hasClosingTags: false,
+      languageTag: null,
+      detectedBlockType: null,
+      partialTagDetected: false,
+    };
+  }
   const result: FunctionInfo = {
     hasFunctionCalls: false,
     isComplete: false,

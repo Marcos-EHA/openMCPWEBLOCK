@@ -1,4 +1,4 @@
-﻿/**
+/**
  * WebToolBridge â€” Enables web AI platforms to use openclaude's tools.
  *
  * How it works:
@@ -137,10 +137,12 @@ export function formatSuperAssistantPrompt(
     name: string
     description?: string
     inputSchema?: {
+      type?: string
       properties?: Record<string, { type?: string; description?: string }>
       required?: string[]
     }
     input_schema?: {
+      type?: string
       properties?: Record<string, { type?: string; description?: string }>
       required?: string[]
     }

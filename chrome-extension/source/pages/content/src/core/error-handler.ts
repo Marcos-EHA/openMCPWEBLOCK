@@ -65,7 +65,12 @@ class GlobalErrorHandler {
   private setupGlobalHandlers(): void {
     // Handle uncaught exceptions
     window.addEventListener('error', (event) => {
-      this.handleError(event.error || new Error(event.message), {
+      const err = event.error || new Error(event.message);
+      if (err?.message?.includes('Extension context invalidated')) {
+        event.preventDefault();
+        return;
+      }
+      this.handleError(err, {
         component: 'window',
         operation: 'global-error',
         metadata: {
@@ -79,6 +84,10 @@ class GlobalErrorHandler {
     // Handle unhandled promise rejections
     window.addEventListener('unhandledrejection', (event) => {
       const error = event.reason instanceof Error ? event.reason : new Error(String(event.reason));
+      if (error?.message?.includes('Extension context invalidated')) {
+        event.preventDefault();
+        return;
+      }
       this.handleError(error, {
         component: 'window',
         operation: 'unhandled-promise-rejection',
@@ -134,6 +143,10 @@ class GlobalErrorHandler {
    * Handle an error with context
    */
   handleError(error: Error, context: ErrorContext = {}, severity: ErrorReport['severity'] = 'medium'): void {
+    if (error?.message?.includes('Extension context invalidated')) {
+      logger.debug('[GlobalErrorHandler] Extension context invalidated (extension reloaded)');
+      return;
+    }
     const errorId = this.generateErrorId();
     const report: ErrorReport = {
       error,

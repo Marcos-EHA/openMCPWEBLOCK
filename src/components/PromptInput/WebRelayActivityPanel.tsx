@@ -5,14 +5,14 @@ import {
   subscribeToWebRelayActivity,
 } from '../../services/webRelay/WebRelayActivityStore.js'
 
-const ACTIVE_BORDER_COLORS = ['cyan', 'blue', 'magenta'] as const
+const ACTIVE_BORDER_COLORS = ['ansi:cyan', 'ansi:blue', 'ansi:magenta'] as const
 
 function statusColor(status: string) {
   if (status === 'complete') return 'success'
   if (status === 'error' || status === 'failed') return 'error'
   if (status === 'partial') return 'warning'
-  if (status === 'working' || status === 'running') return 'cyan'
-  return 'dim'
+  if (status === 'working' || status === 'running') return 'ansi:cyan'
+  return 'inactive'
 }
 
 function oneLine(text: string | undefined): string | undefined {
@@ -85,7 +85,7 @@ export function WebRelayActivityPanel(): React.ReactNode {
       })}
       <Box flexDirection="row" gap={1}>
         <Text
-          color={selectedTaskIndex < activities.length - 1 ? 'cyan' : 'dim'}
+          color={selectedTaskIndex < activities.length - 1 ? 'ansi:cyan' : 'inactive'}
           onClick={() => {
             const previous = activities[selectedTaskIndex + 1]
             if (previous) setSelectedTaskId(previous.taskId)
@@ -95,7 +95,7 @@ export function WebRelayActivityPanel(): React.ReactNode {
         </Text>
         <Text dimColor>{selectedTaskIndex + 1}/{activities.length} · {selectedTask.startedAt ? new Date(selectedTask.startedAt).toLocaleTimeString() : ''}</Text>
         <Text
-          color={selectedTaskIndex > 0 ? 'cyan' : 'dim'}
+          color={selectedTaskIndex > 0 ? 'ansi:cyan' : 'inactive'}
           onClick={() => {
             const next = activities[selectedTaskIndex - 1]
             if (next) setSelectedTaskId(next.taskId)

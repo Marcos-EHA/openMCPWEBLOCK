@@ -40,6 +40,7 @@ const streamNodeBlockIds = new WeakMap<HTMLElement, Set<string>>();
 let nextStreamNodeId = 0;
 let nextStreamIntervalId = 0;
 let activeStreamIntervals = 0;
+const MAX_STREAM_INTERVALS = 15; // Cap to prevent runaway interval accumulation
 
 export const getActiveStreamIntervalCount = (): number => activeStreamIntervals;
 
@@ -130,6 +131,7 @@ const PATTERN_CACHE = {
 };
 
 // Fast content analysis cache to avoid repeated parsing
+const MAX_CONTENT_ANALYSIS_CACHE_SIZE = 50;
 const contentAnalysisCache = new Map<
   string,
   {
@@ -138,6 +140,22 @@ const contentAnalysisCache = new Map<
     timestamp: number;
   }
 >();
+
+const setContentAnalysisCacheEntry = (
+  content: string,
+  entry: { hasFunction: boolean; isComplete: boolean; timestamp: number },
+): void => {
+  // Don't cache huge content strings - they waste memory as Map keys
+  if (content.length > 10000) return;
+
+  if (contentAnalysisCache.size >= MAX_CONTENT_ANALYSIS_CACHE_SIZE) {
+    const oldestKey = contentAnalysisCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      contentAnalysisCache.delete(oldestKey);
+    }
+  }
+  contentAnalysisCache.set(content, entry);
+};
 
 // Debounced rendering to prevent rapid-fire updates
 const renderingDebouncer = new Map<string, ReturnType<typeof setTimeout>>();
@@ -310,7 +328,7 @@ const processChunkImmediate = (
   if (!chunkInfo.hasNewChunk || !chunkInfo.isSignificant) return;
 
   // Find target element immediately
-  const target = document.querySelector(`div[data-block-id="${blockId}"]`) as HTMLElement;
+  const target = document.querySelector(`pre[data-block-id="${blockId}"], code[data-block-id="${blockId}"], div[data-block-id="${blockId}"]:not(.function-block), [data-monitored-node="${blockId}"]`) as HTMLElement;
   if (!target) return;
 
   // Skip if already processing or complete
@@ -387,7 +405,7 @@ const analyzeFunctionContent = (
     };
 
     if (useCache) {
-      contentAnalysisCache.set(content, { ...result, timestamp: Date.now() });
+      setContentAnalysisCacheEntry(content, { ...result, timestamp: Date.now() });
     }
 
     return result;
@@ -411,7 +429,7 @@ const analyzeFunctionContent = (
   if (!hasFunction) {
     const result = { hasFunction: false, isComplete: false, functionCallPattern: false };
     if (useCache) {
-      contentAnalysisCache.set(content, { ...result, timestamp: Date.now() });
+      setContentAnalysisCacheEntry(content, { ...result, timestamp: Date.now() });
     }
     return result;
   }
@@ -437,7 +455,7 @@ const analyzeFunctionContent = (
   const result = { hasFunction, isComplete, functionCallPattern: hasFunction };
 
   if (useCache) {
-    contentAnalysisCache.set(content, { ...result, timestamp: Date.now() });
+    setContentAnalysisCacheEntry(content, { ...result, timestamp: Date.now() });
   }
 
   return result;
@@ -529,11 +547,35 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
   let completionLogged = false;
   let intervalId = 0;
 
+  const cleanupBlockStreamingState = (): void => {
+    const activeObserver = streamingObservers.get(blockId);
+    if (activeObserver) {
+      activeObserver.disconnect?.();
+      streamingObservers.delete(blockId);
+    }
+    const pendingTimer = renderingDebouncer.get(blockId);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      renderingDebouncer.delete(blockId);
+    }
+    previousContentCache.delete(blockId);
+    parameterContentCache.delete(blockId);
+    completionStabilityTracker.delete(blockId);
+    streamingLastUpdated.delete(blockId);
+  };
+
+  // Guard: skip if too many intervals are already active
+  if (activeStreamIntervals >= MAX_STREAM_INTERVALS) {
+    if (CONFIG.debug) logger.debug(`Skipping periodic checker for ${blockId}: too many active intervals (${activeStreamIntervals})`);
+    return;
+  }
+
   // Setup a periodic checker for this node that can detect abrupt endings
   const periodicChecker = setInterval(() => {
     // If node is no longer in the DOM, clean up
     if (!document.body.contains(node)) {
       removeStreamInterval(intervalKey, 'node_detached');
+      cleanupBlockStreamingState();
       return;
     }
 
@@ -565,6 +607,8 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
         activeStreamIntervals,
       });
       removeStreamInterval(intervalKey, 'stream_completed');
+      if (typeof document !== 'undefined' && typeof document.createElement === 'function') { try { renderFunctionCall(node as HTMLPreElement, { current: false }); } catch (_err) {} }
+      cleanupBlockStreamingState();
     }
 
     // Detect incomplete tags (XML or JSON)
@@ -615,7 +659,7 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
 
   const observer = new MutationObserver(mutations => {
     const isProcessingFlag = window._isProcessing !== undefined ? window._isProcessing : isProcessing;
-    if (isProcessingFlag) return;
+    if (isProcessingFlag) { scheduleOptimizedRender(blockId, node); return; }
 
     // Skip if this block is already complete to prevent thrashing
     if (completedStreams.has(blockId)) return;
@@ -725,12 +769,9 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
   observer.observe(node, {
     childList: true,
     characterData: true,
-    characterDataOldValue: true, // Track old values for better change detection
     subtree: true,
     // Optimize by focusing only on critical attributes that indicate streaming state
     attributes: false, // Disable general attribute watching for performance
-    // Only watch specific attributes if needed
-    // attributeFilter: ['class', 'data-status'],
   });
 
   // Store the observer for later cleanup
@@ -744,23 +785,13 @@ export const checkStreamingUpdates = (): void => {
   if (CONFIG.debug) {
     logger.debug('Checking streaming updates...');
   }
-  const targetContainers = [];
-  for (const selector of CONFIG.streamingContainerSelectors) {
-    const containers = document.querySelectorAll<HTMLElement>(selector);
-    targetContainers.push(...Array.from(containers));
-  }
+  const trackedElements = document.querySelectorAll<HTMLElement>('pre[data-block-id], code[data-block-id]');
+  for (const element of Array.from(trackedElements)) {
+    if (element.tagName.toLowerCase() === 'code' && element.closest('pre')) continue;
+    const blockId = element.getAttribute('data-block-id');
+    if (!blockId || completedStreams.has(blockId)) continue;
 
-  // Find all elements in these containers
-  for (const container of targetContainers) {
-    for (const selector of CONFIG.targetSelectors) {
-      const elements = Array.from(container.querySelectorAll<HTMLElement>(selector));
-      for (const element of elements) {
-        const blockId = element.getAttribute('data-block-id');
-        if (!blockId) continue;
-
-        renderFunctionCall(element as HTMLPreElement, { current: false });
-      }
-    }
+    renderFunctionCall(element as HTMLPreElement, { current: false });
   }
 };
 
@@ -800,9 +831,9 @@ const performSeamlessCompletion = (blockId: string, finalContent: string): void 
   // Mark as transitioning to prevent duplicate completion attempts
   functionBlock.setAttribute('data-completing', 'true');
 
-  // Use multiple requestAnimationFrame calls for ultra-smooth transition
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
+  // Use multiple setTimeout calls for ultra-smooth transition
+  setTimeout(() => {
+    setTimeout(() => {
       // Remove loading state and add complete state
       functionBlock.classList.remove('function-loading');
       functionBlock.classList.add('function-complete');
@@ -816,8 +847,22 @@ const performSeamlessCompletion = (blockId: string, finalContent: string): void 
       // Remove data-completing attribute
       functionBlock.removeAttribute('data-completing');
 
-      // Mark as completed
+      // Mark as completed and release per-block observer/caches
       completedStreams.set(blockId, true);
+      const obs = streamingObservers.get(blockId);
+      if (obs) {
+        obs.disconnect();
+        streamingObservers.delete(blockId);
+      }
+      const debouncerTimer = renderingDebouncer.get(blockId);
+      if (debouncerTimer) {
+        clearTimeout(debouncerTimer);
+        renderingDebouncer.delete(blockId);
+      }
+      previousContentCache.delete(blockId);
+      parameterContentCache.delete(blockId);
+      completionStabilityTracker.delete(blockId);
+      streamingLastUpdated.delete(blockId);
     });
   });
 };
@@ -846,7 +891,7 @@ export const resyncWithOriginalContent = (blockId: string): void => {
   resyncingBlocks.add(blockId);
 
   // Find the original pre element
-  const originalPre = document.querySelector(`div[data-block-id="${blockId}"]`);
+  const originalPre = document.querySelector(`pre[data-block-id="${blockId}"], code[data-block-id="${blockId}"], div[data-block-id="${blockId}"]:not(.function-block), [data-monitored-node="${blockId}"]`);
   if (!originalPre || !originalPre.textContent) {
     if (CONFIG.debug) {
       logger.debug(`Original pre element not found for block ${blockId}`);
@@ -866,8 +911,9 @@ export const resyncWithOriginalContent = (blockId: string): void => {
   }
 
   // Extract final parameters from the original content
-  const originalContent = originalPre.textContent.trim();
-  const originalParams = extractParameters(originalContent);
+  const codeChild = originalPre.tagName.toLowerCase() === 'pre' ? originalPre.querySelector('code:not(.function-block code)') : null;
+  const originalContent = (codeChild?.textContent || originalPre.textContent || '').trim();
+  const originalParams = originalContent.includes('"type"') ? Object.entries(extractJSONParameters(originalContent)).map(([name, value]) => ({ name, value: String(value ?? '') })) : extractParameters(originalContent);
 
   // Get cached parameter content to ensure we don't lose any streaming content
   const cachedParams = getCachedParameterContent(blockId);
@@ -911,8 +957,8 @@ export const resyncWithOriginalContent = (blockId: string): void => {
   const isAlreadyComplete = functionBlock.classList.contains('function-complete');
   const isCurrentlyLoading = functionBlock.classList.contains('function-loading');
 
-  // Use a single requestAnimationFrame to batch all updates
-  requestAnimationFrame(() => {
+  // Use a single setTimeout to batch all updates
+  setTimeout(() => {
     // Only update function name if it's actually different and won't cause jitter
     if (originalFunctionName && !isAlreadyComplete) {
       const functionNameElement = functionBlock.querySelector('.function-name-text');
@@ -979,19 +1025,20 @@ export const resyncWithOriginalContent = (blockId: string): void => {
       }
     }
 
-    // Only transition to complete state if there were actual content changes, terminal claim, or we're ready
-    if ((isClaimTerminal || hasContentChanges) && isCurrentlyLoading && !isAlreadyComplete) {
-      // Use the seamless completion function
-      performSeamlessCompletion(blockId, originalContent);
-    } else if (isAlreadyComplete || !isCurrentlyLoading) {
-      // Already in a stable state, just clean up
-      completedStreams.set(blockId, true);
-    }
+    const isStreamActuallyComplete =
+      (originalContent.includes('"type"') && originalContent.includes('function_call_end')) ||
+      originalContent.includes('</function_calls>');
 
-    // Always clean up the resync state quickly
-    setTimeout(() => {
-      resyncingBlocks.delete(blockId);
-    }, 150);
+    resyncingBlocks.delete(blockId);
+
+    if ((isClaimTerminal || isStreamActuallyComplete) && !isAlreadyComplete) {
+      renderFunctionCall(originalPre as HTMLPreElement, { current: false });
+      performSeamlessCompletion(blockId, originalContent);
+    } else if (isAlreadyComplete && functionBlock.querySelector('.execute-button')) {
+      completedStreams.set(blockId, true);
+    } else if (hasContentChanges || isStreamActuallyComplete) {
+      renderFunctionCall(originalPre as HTMLPreElement, { current: false });
+    }
   });
 };
 

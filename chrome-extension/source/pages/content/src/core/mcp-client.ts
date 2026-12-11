@@ -95,6 +95,7 @@ class McpClient {
       try {
         logMessage(`[McpClient] Requesting initial state from background (attempt ${retryCount + 1}/${maxRetries})...`);
         
+        let statusWasConnected = false;
         // First, get current connection status with timeout
         try {
           const statusResponse = await this.getCurrentConnectionStatus();
@@ -102,6 +103,7 @@ class McpClient {
             logMessage(`[McpClient] Initial connection status: ${statusResponse.status} (isConnected: ${statusResponse.isConnected})`);
             // Cast status to ConnectionStatus type since background returns a string
             const connectionStatus = statusResponse.status as ConnectionStatus;
+            statusWasConnected = connectionStatus === 'connected';
             this.handleConnectionStatusChange(connectionStatus, undefined);
           }
         } catch (statusError) {
@@ -126,13 +128,15 @@ class McpClient {
           });
         }
 
-        // Get available tools to populate initial state (force refresh to ensure fresh data)
-        try {
-          const tools = await this.getAvailableTools(true);
-          logMessage(`[McpClient] Initial tools loaded: ${tools.length} tools`);
-        } catch (toolsError) {
-          logMessage(`[McpClient] Failed to get initial tools: ${toolsError instanceof Error ? toolsError.message : String(toolsError)}`);
-          // Continue without tools - they can be loaded later
+        // Get available tools to populate initial state if not already triggered by connected status
+        if (!statusWasConnected) {
+          try {
+            const tools = await this.getAvailableTools(false);
+            logMessage(`[McpClient] Initial tools loaded: ${tools.length} tools`);
+          } catch (toolsError) {
+            logMessage(`[McpClient] Failed to get initial tools: ${toolsError instanceof Error ? toolsError.message : String(toolsError)}`);
+            // Continue without tools - they can be loaded later
+          }
         }
         
         logMessage('[McpClient] Initial state request completed successfully');
@@ -270,8 +274,8 @@ class McpClient {
         eventBus.emit('connection:status-changed', { status, error: undefined });
         logMessage(`[McpClient] Emitted connected status to event bus`);
         
-        // Automatically fetch tools when connected
-        this.getAvailableTools(true).then(tools => {
+        // Automatically fetch tools when connected (reuse background cache when valid)
+        this.getAvailableTools(false).then(tools => {
           logMessage(`[McpClient] Auto-fetched ${tools.length} tools after connection`);
         }).catch(error => {
           logMessage(`[McpClient] Failed to auto-fetch tools after connection: ${error instanceof Error ? error.message : String(error)}`);
@@ -436,7 +440,7 @@ class McpClient {
           instanceId: options.instanceId,
           contentSignature: options.contentSignature,
         },
-        { timeout: 30_000 }
+        { timeout: 300_000 }
       );
 
       executionActivity.forget(executionId);

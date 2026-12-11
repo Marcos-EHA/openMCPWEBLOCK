@@ -29,8 +29,12 @@ import { USEAI_COMPACT_EXTENSION_MARKER } from './ChromeCDP.js'
 import {
   classifyMasterPortError,
   formatAgo,
+  originOfUrl,
   parseExcludedPortRanges,
   runLaunchPreflight,
+  type PreflightNetworkQuery,
+  type PreflightNetworkState,
+  type PreflightReachability,
   type LaunchPreflightReport,
   type LaunchPreflightRequest,
   type PortRange,
@@ -55,6 +59,7 @@ import {
   type MasterSessionSource,
 } from './session/MasterSessionRegistry.js'
 import { findActiveMasterPort, findChromePath } from './session/SessionBroker.js'
+import { getMCPPort } from '../mcpServer/mcpPort.js'
 
 const execFileAsync = promisify(execFile)
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -493,6 +498,101 @@ export async function confirmPortInUse(
   return info ? { inUse: true, owner: info.text, firm: info.firm } : { inUse: true, firm: false }
 }
 
+// ─── Red ─────────────────────────────────────────────────────────────────────
+
+export interface NetworkProbeDeps {
+  fetchImpl(url: string, init: RequestInit): Promise<Response>
+  /** Puerto del servidor MCP local. Puede lanzar si MCP_PORT es inválido: se convierte en «no comprobado». */
+  mcpPort(): number
+  /** Tiempo máximo por destino. */
+  timeoutMs: number
+}
+
+const DEFAULT_NETWORK_PROBE_TIMEOUT_MS = 5_000
+/** Tope de destinos por revisión: nunca se lanzan decenas de peticiones. */
+const MAX_NETWORK_ORIGINS = 8
+
+const DEFAULT_NETWORK_PROBE_DEPS: NetworkProbeDeps = {
+  fetchImpl: (url, init) => fetch(url, init),
+  mcpPort: () => getMCPPort(),
+  timeoutMs: DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
+}
+
+/** Motivo breve y seguro: un código de error o una frase fija. Nunca la URL ni el mensaje original. */
+function describeFetchFailure(error: unknown): string {
+  const name = error instanceof Error ? error.name : ''
+  if (name === 'AbortError' || name === 'TimeoutError') return 'tiempo de espera agotado'
+  const direct = (error as { code?: unknown } | null)?.code
+  const nested = (error as { cause?: { code?: unknown } } | null)?.cause?.code
+  const code = typeof direct === 'string' ? direct : nested
+  return typeof code === 'string' && /^[A-Z0-9_]{3,40}$/.test(code) ? code : 'fallo de red'
+}
+
+/** Pide la URL con tiempo máximo. Nunca lanza: devuelve el estado y el tiempo de respuesta. */
+async function requestWithin(
+  url: string,
+  method: 'GET' | 'HEAD',
+  deps: NetworkProbeDeps,
+): Promise<{ status: number } | { failure: string }> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), deps.timeoutMs)
+  try {
+    const response = await deps.fetchImpl(url, { method, redirect: 'manual', signal: controller.signal })
+    return { status: response.status }
+  } catch (error) {
+    return { failure: describeFetchFailure(error) }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function probeLocalMcpServer(deps: NetworkProbeDeps): Promise<PreflightReachability> {
+  let port: number
+  try {
+    port = deps.mcpPort()
+  } catch {
+    return { state: 'unknown', detail: 'la variable MCP_PORT no es válida' }
+  }
+  const startedAt = performance.now()
+  const result = await requestWithin(`http://127.0.0.1:${port}/status`, 'GET', deps)
+  const latencyMs = Math.round(performance.now() - startedAt)
+  if ('failure' in result) return { state: 'unreachable', latencyMs, detail: `puerto ${port}: ${result.failure}` }
+  if (result.status >= 200 && result.status < 300) return { state: 'reachable', latencyMs, detail: `puerto ${port}` }
+  // Algo responde en ese puerto pero no como el servidor esperado: no es una prueba firme de caída.
+  return { state: 'unknown', latencyMs, detail: `puerto ${port}: HTTP ${result.status}` }
+}
+
+async function probePlatformOrigin(origin: string, deps: NetworkProbeDeps): Promise<PreflightReachability & { origin: string }> {
+  const startedAt = performance.now()
+  const result = await requestWithin(`${origin}/`, 'HEAD', deps)
+  const latencyMs = Math.round(performance.now() - startedAt)
+  // Cualquier respuesta HTTP (aunque sea 403, 404 o una redirección) prueba que hay camino hasta el sitio.
+  if ('failure' in result) return { origin, state: 'unreachable', latencyMs, detail: result.failure }
+  return { origin, state: 'reachable', latencyMs, detail: `HTTP ${result.status}` }
+}
+
+/**
+ * Sensor de red previo al lanzamiento: ¿responde el servidor MCP local y se llega a las plataformas?
+ * Solo hace peticiones de lectura (GET /status local y HEAD a cada origen). Nunca lanza.
+ */
+export async function probeNetworkReachability(
+  query: PreflightNetworkQuery,
+  deps: NetworkProbeDeps = DEFAULT_NETWORK_PROBE_DEPS,
+): Promise<PreflightNetworkState> {
+  const rawUrls = Array.isArray(query?.platformUrls) ? query.platformUrls : []
+  const origins: string[] = []
+  for (const url of rawUrls) {
+    const origin = originOfUrl(typeof url === 'string' ? url : undefined)
+    if (origin && !origins.includes(origin)) origins.push(origin)
+    if (origins.length >= MAX_NETWORK_ORIGINS) break
+  }
+  const [mcpServer, platforms] = await Promise.all([
+    probeLocalMcpServer(deps),
+    Promise.all(origins.map(origin => probePlatformOrigin(origin, deps))),
+  ])
+  return { mcpServer, platforms }
+}
+
 function toPreflightSource(source: MasterSessionSource): PreflightSource {
   const result: PreflightSource = {
     id: source.id,
@@ -537,6 +637,7 @@ export function createSystemPreflightProbes(options: SystemPreflightOptions = {}
       const events = await historyStore.list(instanceId, limit)
       return events.map(event => ({ status: event.status, detail: event.detail, timestamp: event.timestamp }))
     },
+    network: query => probeNetworkReachability(query),
   }
   if (options.sourcesBeingLaunched) probes.sourcesBeingLaunched = options.sourcesBeingLaunched
   return probes

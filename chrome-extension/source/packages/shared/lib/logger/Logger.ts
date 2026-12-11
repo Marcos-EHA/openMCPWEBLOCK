@@ -1,5 +1,4 @@
-import type { ILogger, ILoggerStorage, LoggerConfig, LogLevelString } from './types.js';
-import { LogLevel } from './types.js';
+import { LogLevel, LogLevelString, ILogger, ILoggerStorage, LoggerConfig } from './types.js';
 import { LoggerStorage } from './storage.js';
 
 /**
@@ -32,11 +31,7 @@ export class Logger implements ILogger {
     const isProduction = this.isProductionEnvironment();
     this.defaultLevel = isProduction ? LogLevel.ERROR : LogLevel.DEBUG;
 
-    // Initialize with default or provided level
-    // this.level = config?.level ?? this.defaultLevel;
-
     // Forcing the default log level to ERROR to reduce verbosity in current setup
-    // this.level = LogLevel.DEBUG;
     this.level = LogLevel.ERROR;
 
     // Set up component levels if provided
@@ -75,8 +70,6 @@ export class Logger implements ILogger {
     if (typeof chrome !== 'undefined' && chrome.runtime) {
       try {
         const url = chrome.runtime.getURL('');
-        // Production builds typically don't have 'dev' in the URL
-        // This is a heuristic, adjust based on your build process
         return !url.includes('dev');
       } catch (e) {
         // If we can't determine, default to production for safety
@@ -108,7 +101,7 @@ export class Logger implements ILogger {
 
       this.isInitialized = true;
     } catch (error) {
-      console.error('[Logger] Failed to initialize from storage:', error);
+      console.debug('[Logger] Failed to initialize from storage:', error);
     }
   }
 
@@ -116,12 +109,9 @@ export class Logger implements ILogger {
    * Get the effective log level for this logger instance
    */
   private getEffectiveLevel(): LogLevel {
-    // Check if there's a component-specific level
     if (this.namespace && this.componentLevels.has(this.namespace)) {
       return this.componentLevels.get(this.namespace)!;
     }
-
-    // Return global level
     return this.level;
   }
 
@@ -170,11 +160,11 @@ export class Logger implements ILogger {
   }
 
   /**
-   * Log an error message
+   * Log an error message (uses console.warn to avoid triggering false extension crash badges in chrome://extensions)
    */
   error(...args: any[]): void {
     if (this.shouldLog(LogLevel.ERROR)) {
-      console.error(...this.formatMessage(...args));
+      console.warn(...this.formatMessage(...args));
     }
   }
 
@@ -184,10 +174,9 @@ export class Logger implements ILogger {
   setLevel(level: LogLevel | LogLevelString): void {
     this.level = parseLogLevel(level);
 
-    // Persist to storage if enabled
     if (this.storage) {
       this.storage.setLevel(this.level).catch(error => {
-        console.error('[Logger] Failed to persist level:', error);
+        console.debug('[Logger] Failed to persist level:', error);
       });
     }
   }
@@ -206,10 +195,9 @@ export class Logger implements ILogger {
     const parsedLevel = parseLogLevel(level);
     this.componentLevels.set(component, parsedLevel);
 
-    // Persist to storage if enabled
     if (this.storage) {
       this.storage.setComponentLevel(component, parsedLevel).catch(error => {
-        console.error('[Logger] Failed to persist component level:', error);
+        console.debug('[Logger] Failed to persist component level:', error);
       });
     }
   }
@@ -228,10 +216,9 @@ export class Logger implements ILogger {
     this.level = this.defaultLevel;
     this.componentLevels.clear();
 
-    // Clear storage if enabled
     if (this.storage) {
       this.storage.clear().catch(error => {
-        console.error('[Logger] Failed to clear storage:', error);
+        console.debug('[Logger] Failed to clear storage:', error);
       });
     }
   }
@@ -243,7 +230,7 @@ export class Logger implements ILogger {
     const childLogger = new Logger(namespace, {
       level: this.level,
       componentLevels: Object.fromEntries(this.componentLevels),
-      persist: false, // Child loggers don't persist independently
+      persist: false,
     });
     return childLogger;
   }
@@ -254,8 +241,7 @@ export class Logger implements ILogger {
   async waitForInitialization(): Promise<void> {
     if (!this.storage) return;
 
-    // Wait for initialization with timeout
-    const timeout = 2000; // 2 seconds
+    const timeout = 2000;
     const startTime = Date.now();
 
     while (!this.isInitialized && Date.now() - startTime < timeout) {

@@ -110,8 +110,17 @@ export const updateHistoryPanel = (
   reExecuteBtn.className = 'function-reexecute-button';
   reExecuteBtn.textContent = 'Re-execute';
 
+  // Params that were not retained (too large, or evicted to free localStorage) cannot be
+  // replayed: calling the tool with `{}` would not be the call that originally ran.
+  const canReExecute = !executionData.paramsOmitted;
+  if (!canReExecute) {
+    reExecuteBtn.disabled = true;
+    reExecuteBtn.title = 'No disponible: los parámetros originales no se conservaron en la caché local.';
+  }
+
   // Handle re-execution with async mcpClient
   reExecuteBtn.onclick = async () => {
+    if (!canReExecute) return;
     // Create results panel if it doesn't exist
     let resultsPanel = historyPanel.parentElement?.querySelector(
       `.function-results-panel[data-call-id="${executionData.callId}"]`,

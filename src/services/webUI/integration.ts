@@ -19,6 +19,7 @@ import {
 } from '../webRelay/session/MasterSessionRegistry.js'
 import { listSAExtensionVersions, SA_VERSION_DEFAULT } from '../webRelay/SAExtensionCatalog.js'
 import { listChromeProfileSources } from '../webRelay/session/ChromeProfileRegistry.js'
+import { runSystemLaunchPreflight } from '../webRelay/launchPreflightSystem.js'
 import { openMasterSessionSource } from '../webRelay/session/MasterSessionController.js'
 import {
   closeMasterSession,
@@ -1978,6 +1979,8 @@ export function initializeWebUI() {
     },
 
     // ── Launch: crea instancias y registra la configuración del proyecto ──
+    onLaunchPreflight: async request => runSystemLaunchPreflight(request),
+
     onLaunch: async (launch: LaunchRequest) => {
       const { target = 'relay', platformId } = launch
       if (launch.allowLowMemoryLaunch !== undefined && typeof launch.allowLowMemoryLaunch !== 'boolean') {

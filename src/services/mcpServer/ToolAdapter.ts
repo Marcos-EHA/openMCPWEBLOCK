@@ -160,8 +160,96 @@ function getToolDescription(tool: Tool): string {
  * Core tools (Read, Write, Bash, etc.) get direct Node.js implementations.
  * Other tools get a descriptive fallback or delegate to the tool's call method.
  */
-function createExecutor(tool: Tool): (args: Record<string, unknown>) => Promise<string> {
-  return async (args: Record<string, unknown>): Promise<string> => {
+const activeFileWriteLeases = new Map<string, string>();
+function normalizeLeasePath(filePath: string): string {
+  try { return require("path").resolve(filePath).toLowerCase(); } catch { return filePath.toLowerCase(); }
+}
+function acquireFileWriteLease(filePath: string, owner: string): string | null {
+  const key = normalizeLeasePath(filePath);
+  const current = activeFileWriteLeases.get(key);
+  if (current && current !== owner) return current;
+  activeFileWriteLeases.set(key, owner);
+  return null;
+}
+function releaseFileWriteLease(filePath: string, owner: string): void {
+  const key = normalizeLeasePath(filePath);
+  if (activeFileWriteLeases.get(key) === owner) activeFileWriteLeases.delete(key);
+}
+
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
+const win1252Decoder = new TextDecoder('windows-1252');
+const CP850_SPANISH_MAP: Record<number, string> = {
+  0x82: 'é', 0x90: 'É', 0xa0: 'á', 0xb5: 'Á', 0xa1: 'í', 0xd6: 'Í',
+  0xa2: 'ó', 0xe0: 'Ó', 0xa3: 'ú', 0xe9: 'Ú', 0xa4: 'ñ', 0xa5: 'Ñ',
+  0x81: 'ü', 0x9a: 'Ü', 0xa8: '¿', 0xad: '¡',
+};
+function isAsciiWordByte(b: number): boolean {
+  return (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a);
+}
+function decodeLegacySpanishOrAnsi(slice: Uint8Array): string {
+  // Check if slice contains OEM CP850 Spanish bytes (e.g. 0xA3='ú', 0xA2='ó') inside ASCII words
+  // while not containing CP1252 lowercase accented vowels (0xE1, 0xE9, 0xED, 0xF3, 0xFA, 0xF1).
+  let hasCp850WordChar = false;
+  let hasCp1252WordChar = false;
+  for (let i = 0; i < slice.length; i++) {
+    const b = slice[i]!;
+    if (b === 0xe1 || b === 0xe9 || b === 0xed || b === 0xf3 || b === 0xfa || b === 0xf1) {
+      hasCp1252WordChar = true;
+    }
+    if (b === 0x82 || b === 0xa0 || b === 0xa1 || b === 0xa2 || b === 0xa3 || b === 0xa4 || b === 0xa5) {
+      const prev = i > 0 ? slice[i - 1]! : 0;
+      const next = i + 1 < slice.length ? slice[i + 1]! : 0;
+      if (isAsciiWordByte(prev) || isAsciiWordByte(next)) hasCp850WordChar = true;
+    }
+  }
+  if (hasCp850WordChar && !hasCp1252WordChar) {
+    let out = '';
+    for (let i = 0; i < slice.length; i++) {
+      const b = slice[i]!;
+      out += b < 0x80 ? String.fromCharCode(b) : (CP850_SPANISH_MAP[b] ?? win1252Decoder.decode(slice.subarray(i, i + 1)));
+    }
+    return out;
+  }
+  return win1252Decoder.decode(slice);
+}
+
+export function decodeProcessOutput(input: Buffer | Uint8Array | string | null | undefined): string {
+  if (!input) return '';
+  if (typeof input === 'string') return input;
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (bytes.byteLength === 0) return '';
+  try {
+    return utf8FatalDecoder.decode(bytes);
+  } catch {
+    // Mixed or legacy Windows-1252/Latin-1 output: decode line-by-line so valid UTF-8
+    // lines stay UTF-8 and legacy ANSI lines fall back to Windows-1252 without U+FFFD.
+    const lines: string[] = [];
+    let start = 0;
+    for (let i = 0; i <= bytes.byteLength; i++) {
+      if (i === bytes.byteLength || bytes[i] === 0x0a) {
+        const slice = bytes.subarray(start, i);
+        try {
+          lines.push(utf8FatalDecoder.decode(slice));
+        } catch {
+          lines.push(decodeLegacySpanishOrAnsi(slice));
+        }
+        start = i + 1;
+      }
+    }
+    return lines.join('\n');
+  }
+}
+
+function buildSubprocessEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    PYTHONUTF8: process.env.PYTHONUTF8 || '1',
+    PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
+  };
+}
+
+function createExecutor(tool: Tool): (args: Record<string, unknown>, context?: { signal?: AbortSignal }) => Promise<string> {
+  return async (args: Record<string, unknown>, context?: { signal?: AbortSignal }): Promise<string> => {
     try {
       // ─── File Read ──────────────────────────────────────────
       if (tool.name === 'Read') {
@@ -169,7 +257,7 @@ function createExecutor(tool: Tool): (args: Record<string, unknown>) => Promise<
         const filePath = String(args.file_path || args.path || '')
         if (!filePath) return 'Error: No file path provided'
         try {
-          const content = readFileSync(filePath, 'utf-8')
+          const content = decodeProcessOutput(readFileSync(filePath))
           if (args.offset || args.limit) {
             const lines = content.split('\n')
             const offset = Number(args.offset) || 0
@@ -251,19 +339,25 @@ function createExecutor(tool: Tool): (args: Record<string, unknown>) => Promise<
         const cmd = String(args.command || '')
         if (!cmd) return 'Error: No command provided'
         try {
-          const { stdout, stderr } = await promisify(exec)(cmd, {
-            timeout: 60000,
-            encoding: 'utf-8',
+          const { stdout: rawStdout, stderr: rawStderr } = await promisify(exec)(cmd, {
+            env: buildSubprocessEnv(),
+            timeout: Number(args.timeout) > 0 ? Number(args.timeout) : 300000,
+            encoding: 'buffer',
             cwd: process.cwd(),
             maxBuffer: 2 * 1024 * 1024,
             shell: tool.name === 'PowerShellTool' ? 'powershell.exe' : undefined,
+            signal: context?.signal,
             windowsHide: true,
           })
+          const stdout = decodeProcessOutput(rawStdout)
+          const stderr = decodeProcessOutput(rawStderr)
           return [stdout, stderr].filter(Boolean).join('\n') || '(no output)'
         } catch (err: any) {
           const status = typeof err.code === 'number' ? `Exit code ${err.code}` : 'Command failed'
-          const reason = err.killed && err.signal ? 'Command terminated (timeout or output limit).' : String(err.message || err)
-          return [status, err.stdout, err.stderr, reason].filter(Boolean).join('\n')
+          const rawMsg = String(err.message || err)
+          const cleanMsg = rawMsg.includes('\n') ? rawMsg.slice(0, rawMsg.indexOf('\n')) : rawMsg
+          const reason = err.killed && err.signal ? 'Command terminated (timeout or output limit).' : cleanMsg
+          return [status, decodeProcessOutput(err.stdout), decodeProcessOutput(err.stderr), reason].filter(Boolean).join('\n')
         }
       }
 
@@ -293,15 +387,16 @@ function createExecutor(tool: Tool): (args: Record<string, unknown>) => Promise<
         try {
           const { stdout } = await promisify(execFile)(
             'rg', ['--no-config', '--color=never', '--no-heading', '--with-filename', '--line-number', '-e', pattern, '--', path],
-            { encoding: 'utf-8', timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true }
+            { encoding: 'buffer', timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true }
           )
-          return stdout || '(no matches)'
+          return decodeProcessOutput(stdout) || '(no matches)'
         } catch (err: any) {
-          if (err.code === 1 && !err.killed && !err.signal && !String(err.stderr || '').trim()) {
+          const stderrText = decodeProcessOutput(err.stderr).trim()
+          if (err.code === 1 && !err.killed && !err.signal && !stderrText) {
             return '(no matches)'
           }
           if (err.code === 'ENOENT') return 'Error searching: ripgrep (rg) is not installed or is not available in PATH.'
-          return `Error searching: ${String(err.stderr || err.message || err).trim()}`
+          return `Error searching: ${stderrText || String(err.message || err).trim()}`
         }
       }
 

@@ -93,6 +93,45 @@ beforeAll(async () => {
         return Response.json({ report }, { status: 201 })
       })
     }
+    if (url.pathname === '/api/workspace/canvas/reports/status' && request.method === 'POST') {
+      return request.json().then(body => {
+        const payload = body as Record<string, unknown>
+        const report = canvasReports.find(item => item.id === payload.reportId)
+        if (!report) return Response.json({ error: 'Report not found.' }, { status: 404 })
+        report.status = payload.status
+        return Response.json({ report })
+      })
+    }
+    if (url.pathname === '/api/workspace/activity' && request.method === 'GET') {
+      return Response.json({
+        events: [
+          {
+            id: 'ACT-101',
+            sequence: 101,
+            timestamp: new Date().toISOString(),
+            source: 'mcp-tool',
+            type: 'tool-error',
+            summary: 'Fallo al ejecutar shell.execute_command en sección de Reportes (#sec-user-reports)',
+            instanceId: 'local-1',
+            details: { reportId: 'B-001', taskId: 'T-001', error: 'Command exited with code 1' },
+          },
+        ],
+      })
+    }
+    if (url.pathname === '/api/workspace/instances/launch-history' && request.method === 'GET') {
+      return Response.json({
+        records: [
+          {
+            id: 'LH-1',
+            title: 'Lanzamiento Master Web Relay',
+            summary: 'Sesión Master lista en puerto 9222',
+            status: 'completed',
+            source: 'master-session',
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+      })
+    }
     if (url.pathname === '/api/workspace/canvas' && request.method === 'GET') {
       return Response.json({ documents: { blockers: { records: canvasReports } } })
     }
@@ -675,6 +714,80 @@ describe('Workspace presentation without live agents',()=>{
       await page.evaluate(()=>Array.from(document.querySelectorAll<HTMLButtonElement>('.wl-toolbar button')).find(button=>button.textContent==='Cómo funciona')!.click())
       const result=await page.evaluate(()=>{const guide=Array.from(document.querySelectorAll<HTMLElement>('.wl-component')).find(node=>node.getAttribute('aria-label')==='Guía del Workspace')!;const box=guide.getBoundingClientRect();return {visible:!guide.hidden,width:box.width,viewport:innerWidth,text:guide.textContent?.includes('Sistema y Sentinel')}})
       expect(result.visible).toBe(true);expect(result.width).toBeLessThanOrEqual(result.viewport);expect(result.text).toBe(true)
+    }finally{await page.close()}
+  })
+  it('declaratively mounts Reports and Unified Logs across views and binds error resolution to the default error-resolver role',async()=>{
+    const page=await open(false)
+    try{
+      await page.addScriptTag({url:`http://127.0.0.1:${server.port}/workspaceCore.js`})
+      await page.addScriptTag({url:`http://127.0.0.1:${server.port}/projectDocs.js`})
+      await page.addScriptTag({url:`http://127.0.0.1:${server.port}/workspaceComponents.js`})
+      const result=await page.evaluate(async()=>{
+        const w=window as any
+        w.configureErrorResolutionRuntime({
+          localInstances:[
+            {id:'local-1',platformName:'Instancia Local errores',platformId:'antigravity',status:'ready',pid:4242},
+          ],
+          relayAgents:[
+            {agentId:'agent-web-1',platformId:'gemini',role:'error-resolver',status:'ready',cdpAlive:true},
+          ],
+          masterSessions:[
+            {id:'master-1',name:'Master Gemini Web',platformId:'gemini',active:true,workspaceWorker:false},
+          ],
+          reports:[
+            {
+              id:'B-001',
+              origin:'workspace-report',
+              title:'Error visual en botón de envío',
+              target:'botón «Enviar» en Reportes del Workspace',
+              status:'review',
+              componentId:'workspace-reports',
+              description:'El botón no responde al primer clic',
+              updatedAt:new Date().toISOString(),
+            },
+          ],
+        })
+        w.renderWorkspaceReports()
+        await w.loadWorkspaceUnifiedLogs()
+        w.workspaceLayout.preset('diagnostics')
+        const reportCard=document.querySelector<HTMLElement>('#user-reports-list [data-workspace-report-id="B-001"]')!
+        const classicReportCard=document.querySelector<HTMLElement>('#classic-user-reports-list [data-workspace-report-id="B-001"]')!
+        const reportSelect=reportCard.querySelector<HTMLSelectElement>('.workspace-error-target-select')!
+        const optionValues=Array.from(reportSelect.options).map(o=>o.value)
+        const logItem=document.querySelector<HTMLElement>('#workspace-logs-list .workspace-log-item')!
+        const classicLogItem=document.querySelector<HTMLElement>('#classic-workspace-logs-list .workspace-log-item')!
+        const logEntityBadges=Array.from(logItem.querySelectorAll<HTMLElement>('.workspace-entity-badge')).map(b=>b.textContent?.trim()||'')
+        const logSelect=logItem.querySelector<HTMLSelectElement>('.workspace-error-target-select')!
+        return {
+          hasCanvasReports:!!reportCard,
+          hasClassicReports:!!classicReportCard,
+          hasCanvasLogs:!!logItem,
+          hasClassicLogs:!!classicLogItem,
+          defaultSelectedTarget:reportSelect.value,
+          defaultOptionLabel:reportSelect.selectedOptions[0]?.textContent||'',
+          hasLocalTarget:optionValues.includes('local:local-1'),
+          hasMasterTarget:optionValues.includes('master:master-1'),
+          hasWebRelayTarget:optionValues.includes('relay:agent-web-1'),
+          hasLaunchErrorResolver:optionValues.includes('launch:error-resolver'),
+          logEntityBadges,
+          logDefaultSelectedTarget:logSelect?.value,
+        }
+      })
+      expect(result.hasCanvasReports).toBe(true)
+      expect(result.hasClassicReports).toBe(true)
+      expect(result.hasCanvasLogs).toBe(true)
+      expect(result.hasClassicLogs).toBe(true)
+      expect(result.defaultSelectedTarget).toBe('role:error-resolver')
+      expect(result.defaultOptionLabel).toContain('Instancia encargada de errores (por defecto)')
+      expect(result.hasLocalTarget).toBe(true)
+      expect(result.hasMasterTarget).toBe(true)
+      expect(result.hasWebRelayTarget).toBe(true)
+      expect(result.hasLaunchErrorResolver).toBe(true)
+      expect(result.logDefaultSelectedTarget).toBe('role:error-resolver')
+      expect(result.logEntityBadges.some(text=>text.includes('Instancia: local-1'))).toBe(true)
+      expect(result.logEntityBadges.some(text=>text.includes('Componente: workspace-reports'))).toBe(true)
+      expect(result.logEntityBadges.some(text=>text.includes('Reporte: B-001'))).toBe(true)
+      expect(result.logEntityBadges.some(text=>text.includes('Tarea: T-001'))).toBe(true)
     }finally{await page.close()}
   })
 })

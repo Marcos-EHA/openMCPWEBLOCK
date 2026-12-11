@@ -3,6 +3,7 @@ import {
   buildIntelligentHandoffPackage,
   buildMessageFidelityBadge,
   detectConversationCompaction,
+  extractCleanSubagentResponse,
   extractReferencedPaths,
   sanitizeTextForCrossModelHandoff,
 } from './WorkspaceContextHandoff'
@@ -166,5 +167,121 @@ describe('WorkspaceContextHandoff', () => {
     expect(pkg.text).toContain('[NO ENVIADO · BLOQUEADO ANTES DE SALIR]')
     expect(pkg.text).toContain('SOLAPAMIENTO DETECTADO')
     expect(pkg.text).not.toContain('<' + 'function_result')
+  })
+
+  test('soporta la firma de dos argumentos (WebUIServer / WebSessionContextAggregator) y respeta límites del Lienzo', () => {
+    const pkg = buildIntelligentHandoffPackage(
+      {
+        instanceId: 'relay-claude-1',
+        platformId: 'claude',
+        platformName: 'worker · claude' + 'X'.repeat(180),
+        role: 'worker',
+        status: 'ready',
+        conversationId: 'conv-abc',
+        liveSnapshot: {
+          conversationUrl: 'https://claude.ai/chat/conv-abc',
+          pageTitle: 'Hilo de prueba',
+          capturedAt: '2026-11-03T02:00:00.000Z',
+          messages: [
+            { role: 'user', text: 'Revisa src/services/webUI/sessionContext.js' },
+            { role: 'assistant', text: 'Listo, revisado en src/services/webUI/sessionContext.js.' },
+          ],
+        },
+        sharedActiveTasks: [
+          {
+            id: 'T-9',
+            title: 'Edición paralela en src/services/webUI/sessionContext.js',
+            status: 'in_progress',
+            updatedBy: 'local-vscode-1',
+          },
+        ],
+      },
+      {
+        mode: 'canvas-brief',
+        targetInstanceId: 'local-vscode-1',
+        targetPlatformName: 'VS Code Local',
+        targetRole: 'local',
+        objective: 'Continuar pruebas de UI sin solapar ediciones',
+      },
+    )
+
+    expect(pkg.charCount).toBe(pkg.text.length)
+    expect(pkg.canvasTitle.length).toBeGreaterThan(0)
+    expect(pkg.canvasTitle.length).toBeLessThanOrEqual(155)
+    expect(pkg.canvasDescription.length).toBeGreaterThan(0)
+    expect(pkg.canvasDescription.length).toBeLessThanOrEqual(2950)
+    expect(pkg.overlappingPaths).toContain('src/services/webUI/sessionContext.js')
+  })
+
+  test('extractCleanSubagentResponse extrae la respuesta limpia eliminando ruido de herramientas y priorizando RESPUESTA LIMPIA', () => {
+    const startMarker = '{"type":"' + 'function_call_' + 'start","name":"Read","call_id":1}'
+    const endMarker = '{"type":"' + 'function_call_' + 'end","call_id":1}'
+    const openTag = '<' + 'function_result call_id="1">'
+    const closeTag = '</' + 'function_result>'
+    const harvest = extractCleanSubagentResponse([
+      { role: 'user', text: 'Investiga src/services/webRelay/orchestration/Sentinel.ts' },
+      {
+        role: 'assistant',
+        text: `Voy a leer el archivo:\n\`\`\`jsonl\n${startMarker}\n${endMarker}\n\`\`\`\n${openTag}\ncontenido\n${closeTag}\n### RESPUESTA LIMPIA\n- Causa: readRelayConversation en src/services/webRelay/ChromeCDP.ts solo admite chatgpt.\n- Solución: usar fallback pasivo en src/services/webRelay/orchestration/Sentinel.ts.`,
+      },
+    ])
+
+    expect(harvest.hasAssistantReply).toBe(true)
+    expect(harvest.cleanReply).toContain('### RESPUESTA LIMPIA')
+    expect(harvest.cleanReply).toContain('readRelayConversation')
+    expect(harvest.cleanReply).not.toContain('historical_call_start')
+    expect(harvest.cleanReply).not.toContain('HISTORIAL_FUNCTION_RESULT')
+    expect(harvest.referencedPaths).toContain('src/services/webRelay/ChromeCDP.ts')
+    expect(harvest.referencedPaths).toContain('src/services/webRelay/orchestration/Sentinel.ts')
+  })
+
+  test('genera subagent-brief de 1 turno (estilo Antigravity), clean-harvest y sentinel-digest ultraligero', () => {
+    const sourceCtx = {
+      instanceId: 'arena-main',
+      platformId: 'arena',
+      platformName: '482arena',
+      role: 'director',
+      status: 'ready',
+      conversationId: '01a19f96-b51e-7597-be8f-906e14e71461',
+      liveSnapshot: {
+        conversationUrl: 'https://arena.ai/c/01a19f96-b51e-7597-be8f-906e14e71461',
+        pageTitle: 'Investigación de Subagentes',
+        capturedAt: '2026-11-03T03:00:00.000Z',
+        messages: [
+          { role: 'user' as const, text: 'Revisa por qué Sentinel no lee Arena.' },
+          {
+            role: 'assistant' as const,
+            text: '### RESPUESTA LIMPIA\nConfirmado en src/services/webRelay/orchestration/Sentinel.ts: readAgentConversation depende de ChromeCDP.readRelayConversation.',
+          },
+        ],
+      },
+    }
+
+    const subagentPkg = buildIntelligentHandoffPackage(sourceCtx, {
+      mode: 'subagent-brief',
+      targetInstanceId: 'arena-worker-2',
+      targetPlatformName: 'marco47arena',
+      targetRole: 'worker',
+      objective: 'Implementa el fallback pasivo en Sentinel.ts y ejecuta Sentinel.test.ts',
+    })
+    expect(subagentPkg.text).toContain('=== MISIÓN DE SUBAGENTE (EJECUCIÓN DIRECTA EN 1 TURNO) ===')
+    expect(subagentPkg.text).toContain('CERO CEREMONIA / AHORRO DE CUOTA')
+    expect(subagentPkg.text).toContain('Implementa el fallback pasivo en Sentinel.ts')
+    expect(subagentPkg.text).toContain('### RESPUESTA LIMPIA')
+    expect(subagentPkg.cleanHarvest?.hasAssistantReply).toBe(true)
+
+    const harvestPkg = buildIntelligentHandoffPackage(sourceCtx, {
+      mode: 'clean-harvest',
+      objective: 'Integrar hallazgo del subagente en la instancia principal',
+    })
+    expect(harvestPkg.text).toContain('=== RESPUESTA LIMPIA DE SUBAGENTE (482arena · arena) ===')
+    expect(harvestPkg.text).toContain('readAgentConversation depende de ChromeCDP.readRelayConversation')
+
+    const sentinelPkg = buildIntelligentHandoffPackage(sourceCtx, {
+      mode: 'sentinel-digest',
+      objective: 'Verificar avance sin saturar contexto',
+    })
+    expect(sentinelPkg.text).toContain('=== DIGEST PASIVO LIGERO PARA SENTINEL (CERO SOBRECARGA DE CONTEXTO) ===')
+    expect(sentinelPkg.text.length).toBeLessThanOrEqual(2200)
   })
 })

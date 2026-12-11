@@ -25,11 +25,26 @@ function appendBrowserSnapshotContext(lines,snapshot,heading,messageLimit,textLi
   })
   return captured.reduce((total,tab)=>total+tab.messages.length,0)
 }
-async function loadWebSessionContext(instanceId,panel){
+function getSelectedCardConversationId(instanceId){
+  if(!instanceId)return ''
+  const chatSections=document.querySelectorAll('.instance-chat[data-instance-chat-id]')
+  for(const sec of chatSections){
+    if(sec.dataset&&sec.dataset.instanceChatId===instanceId){
+      if(sec.dataset.followMode==='pinned'&&sec.dataset.pinnedConversationId){
+        return sec.dataset.pinnedConversationId
+      }
+      if(sec.dataset.conversationId){
+        return sec.dataset.conversationId
+      }
+    }
+  }
+  return ''
+}
+async function loadWebSessionContext(instanceId,panel,forceConversationId){
   const btn=panel.querySelector('.session-context-btn')
   const contextPanel=panel.querySelector('.session-context-panel')
   if(!contextPanel)return
-  if(contextPanel.classList.contains('open')){
+  if(forceConversationId===undefined&&contextPanel.classList.contains('open')){
     contextPanel.classList.remove('open')
     if(btn)btn.textContent='📋 Contexto'
     return
@@ -37,10 +52,14 @@ async function loadWebSessionContext(instanceId,panel){
   if(btn){btn.disabled=true;btn.textContent='Cargando...'}
   try{
     // Choose endpoint based on instance type
+    const selectedConvId=typeof forceConversationId==='string'
+      ?forceConversationId.trim()
+      :getSelectedCardConversationId(instanceId)
+    const convQuery=selectedConvId?'&conversationId='+encodeURIComponent(selectedConvId):''
     const isMaster=instanceId.startsWith('master-session:')
     const url=isMaster
-      ?'/api/workspace/web-session-context?sourceId='+encodeURIComponent(instanceId.slice('master-session:'.length))
-      :'/api/workspace/instance-context?instanceId='+encodeURIComponent(instanceId)
+      ?'/api/workspace/web-session-context?sourceId='+encodeURIComponent(instanceId.slice('master-session:'.length))+convQuery
+      :'/api/workspace/instance-context?instanceId='+encodeURIComponent(instanceId)+convQuery
     const response=await fetch(url)
     const data=await response.json()
     if(!response.ok)throw new Error(data.error||'Error al cargar contexto')
@@ -56,31 +75,51 @@ async function loadWebSessionContext(instanceId,panel){
     if(btn)btn.disabled=false
   }
 }
-function findInstanceCardInput(instanceId){
-  if(!instanceId)return null
-  const panels=document.querySelectorAll('.panel[id*="-p-"]')
+function findAllInstanceCardInputs(instanceId){
+  if(!instanceId)return []
+  const inputs=[]
+  const seen=new Set()
+  const chatSections=document.querySelectorAll('.instance-chat[data-instance-chat-id]')
+  for(const sec of chatSections){
+    if(sec.dataset&&sec.dataset.instanceChatId===instanceId){
+      const inp=sec.querySelector('.instance-chat-input')
+      if(inp&&!seen.has(inp)){
+        seen.add(inp)
+        inputs.push(inp)
+      }
+    }
+  }
+  const panels=document.querySelectorAll('.panel[id^="p-"], .panel[id*="-p-"]')
   for(const p of panels){
     const pid=p.id||''
     const idx=pid.indexOf('-p-')
-    const agentId=idx>=0?pid.slice(idx+3):''
+    const agentId=idx>=0?pid.slice(idx+3):(pid.startsWith('p-')?pid.slice(2):'')
     if(agentId===instanceId){
       const inp=p.querySelector('.instance-chat-input')
-      if(inp)return inp
+      if(inp&&!seen.has(inp)){
+        seen.add(inp)
+        inputs.push(inp)
+      }
     }
   }
-  return null
+  return inputs
+}
+function findInstanceCardInput(instanceId){
+  const inputs=findAllInstanceCardInputs(instanceId)
+  if(!inputs.length)return null
+  const visible=inputs.find(inp=>typeof inp.getClientRects==='function'&&inp.getClientRects().length>0)
+  return visible||inputs[0]
 }
 function discoverWorkspaceHandoffTargets(excludeInstanceId){
   const targets=[]
   const seen=new Set()
-  const panels=document.querySelectorAll('.panel[id*="-p-"]')
+  const panels=document.querySelectorAll('.panel[id^="p-"], .panel[id*="-p-"]')
   for(const p of panels){
     const pid=p.id||''
     const idx=pid.indexOf('-p-')
-    if(idx<0)continue
-    const agentId=pid.slice(idx+3)
+    const agentId=idx>=0?pid.slice(idx+3):(pid.startsWith('p-')?pid.slice(2):'')
     if(!agentId||agentId===excludeInstanceId||seen.has(agentId))continue
-    const inp=p.querySelector('.instance-chat-input')
+    const inp=findInstanceCardInput(agentId)||p.querySelector('.instance-chat-input')
     if(!inp)continue
     seen.add(agentId)
     const titleEl=p.querySelector('.panel-title, h3, strong')
@@ -88,12 +127,15 @@ function discoverWorkspaceHandoffTargets(excludeInstanceId){
     const isLocal=agentId.startsWith('local-')
     const isMaster=agentId.startsWith('master-session:')
     const role=isLocal?'local':(isMaster?'master':'worker')
+    const chatBox=inp.closest?inp.closest('.instance-chat'):null
+    const isBlocked=Boolean(inp.disabled||(chatBox&&chatBox.dataset&&chatBox.dataset.contextReady==='false'))
     targets.push({
       id:agentId,
-      label:(isLocal?'💻 ':'🌐 ')+rawName+' ['+role+']',
+      label:(isLocal?'💻 ':'🌐 ')+rawName+' ['+role+']'+(isBlocked?' (bloqueada)':''),
       platformName:rawName,
       role,
       kind:'card',
+      disabled:isBlocked,
       inputEl:inp,
     })
   }
@@ -101,10 +143,11 @@ function discoverWorkspaceHandoffTargets(excludeInstanceId){
   if(coordInput){
     targets.push({
       id:'local-coordinator',
-      label:'🧭 Coordinador Local [coordinator]',
+      label:'🧭 Coordinador Local [coordinator]'+(coordInput.disabled?' (bloqueada)':''),
       platformName:'Coordinador Local',
       role:'coordinator',
       kind:'coordinator',
+      disabled:Boolean(coordInput.disabled),
       inputEl:coordInput,
     })
   }
@@ -116,37 +159,60 @@ function discoverWorkspaceHandoffTargets(excludeInstanceId){
       platformName:'Sentinel',
       role:'sentinel',
       kind:'sentinel',
+      disabled:Boolean(sentinelInput&&sentinelInput.disabled),
       inputEl:sentinelInput||null,
     })
   }
   const ownInput=findInstanceCardInput(excludeInstanceId)
   if(ownInput){
+    const ownChat=ownInput.closest?ownInput.closest('.instance-chat'):null
+    const ownBlocked=Boolean(ownInput.disabled||(ownChat&&ownChat.dataset&&ownChat.dataset.contextReady==='false'))
     targets.push({
       id:excludeInstanceId,
-      label:'↩ Esta misma tarjeta ('+excludeInstanceId+')',
+      label:'↩ Esta misma tarjeta ('+excludeInstanceId+')'+(ownBlocked?' (bloqueada)':''),
       platformName:excludeInstanceId,
       role:'worker',
       kind:'self',
+      disabled:ownBlocked,
       inputEl:ownInput,
     })
   }
   return targets
 }
 function injectTextIntoTargetBar(target,text){
-  if(!text)return false
-  const el=(target&&target.inputEl)||findInstanceCardInput(target&&target.id)||document.querySelector('[data-local-coordinator-input]')||document.getElementById('prompt')
-  if(!el)return false
+  if(!text)return {ok:false,reason:'empty'}
+  const cardInputs=(target&&target.id&&target.kind!=='coordinator'&&target.kind!=='sentinel')?findAllInstanceCardInputs(target.id):[]
+  const el=(cardInputs.length?findInstanceCardInput(target.id):null)||(target&&target.inputEl)||findInstanceCardInput(target&&target.id)||(target&&target.id==='local-coordinator'?document.querySelector('[data-local-coordinator-input]'):null)||(!target?(document.querySelector('[data-local-coordinator-input]')||document.getElementById('prompt')):null)
+  if(!el)return {ok:false,reason:'missing'}
+  const allInputs=cardInputs.length?cardInputs:[el]
+  for(const item of allInputs){
+    const chatBox=item.closest?item.closest('.instance-chat'):null
+    if(item.disabled||(chatBox&&chatBox.dataset&&chatBox.dataset.contextReady==='false')){
+      return {ok:false,reason:'disabled'}
+    }
+  }
+  for(const item of allInputs){
+    if(item.value&&item.value.trim().length>0&&(!item.dataset||item.dataset.lastHandoffText!==item.value)){
+      return {ok:false,reason:'draft'}
+    }
+  }
   const maxLen=Number(el.getAttribute('maxlength'))||8000
-  el.value=text.slice(0,maxLen)
-  el.dispatchEvent(new Event('input',{bubbles:true}))
+  const sliced=text.slice(0,maxLen)
+  for(const item of allInputs){
+    item.value=sliced
+    if(item.dataset)item.dataset.lastHandoffText=sliced
+    item.dispatchEvent(new Event('input',{bubbles:true}))
+  }
   if(typeof el.scrollIntoView==='function'){
     el.scrollIntoView({behavior:'smooth',block:'center'})
   }
   if(typeof el.focus==='function')el.focus()
-  return true
+  return {ok:true,reason:'injected'}
 }
 async function fetchIntelligentHandoffPackage(instanceId,opts={}){
   const params=new URLSearchParams({instanceId,mode:opts.mode||'compact-bar'})
+  const convId=opts.conversationId||getSelectedCardConversationId(instanceId)
+  if(convId)params.set('conversationId',convId)
   if(opts.targetInstanceId)params.set('targetInstanceId',opts.targetInstanceId)
   if(opts.targetPlatformName)params.set('targetPlatformName',opts.targetPlatformName)
   if(opts.targetRole)params.set('targetRole',opts.targetRole)
@@ -158,14 +224,16 @@ async function fetchIntelligentHandoffPackage(instanceId,opts={}){
 }
 async function copySessionContext(instanceId){
   try{
+    const convId=getSelectedCardConversationId(instanceId)
     try{
-      const pkg=await fetchIntelligentHandoffPackage(instanceId,{mode:'full'})
+      const pkg=await fetchIntelligentHandoffPackage(instanceId,{mode:'full',conversationId:convId})
       if(pkg&&pkg.text){await navigator.clipboard.writeText(pkg.text);return true}
     }catch{}
     const isMaster=instanceId.startsWith('master-session:')
     if(isMaster){
       const sourceId=instanceId.slice('master-session:'.length)
-      const r=await fetch('/api/workspace/web-session-context/copy?sourceId='+encodeURIComponent(sourceId))
+      const convParam=convId?'&conversationId='+encodeURIComponent(convId):''
+      const r=await fetch('/api/workspace/web-session-context/copy?sourceId='+encodeURIComponent(sourceId)+convParam)
       const d=await r.json()
       if(d.text){await navigator.clipboard.writeText(d.text);return true}
     }
@@ -209,6 +277,51 @@ function renderWebSessionContext(container,data,instanceId){
     snapshotError.className='session-context-item error'
     snapshotError.textContent='No se pudo capturar la conversación visible: '+data.snapshotError
     container.appendChild(snapshotError)
+  }
+  if(instanceId&&Array.isArray(data.recognizedConversations)&&data.recognizedConversations.length>0){
+    const convBar=document.createElement('div')
+    convBar.style.cssText='display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap'
+    const convLabel=document.createElement('span')
+    convLabel.style.cssText='font-size:10px;color:#8b949e'
+    convLabel.textContent='🗂 Conversación ('+data.recognizedConversations.length+'):'
+    const convSelect=document.createElement('select')
+    convSelect.setAttribute('data-context-recognized-select','true')
+    convSelect.style.cssText='flex:1;min-width:160px;font-size:10px;padding:2px 6px;border-radius:4px;background:#0d1117;color:#e6edf3;border:1px solid #30363d'
+    const selectedId=data.selectedConversationId||data.conversationId||getSelectedCardConversationId(instanceId)||''
+    for(const item of data.recognizedConversations){
+      if(!item||!item.conversationId)continue
+      const opt=document.createElement('option')
+      opt.value=item.conversationId
+      const isLive=Boolean(item.activeInBrowser||item.isActiveInBrowser||(data.activeConversationId&&item.conversationId===data.activeConversationId))
+      const msgCount=Number(item.capturedMessageCount??item.messageCount??item.workspaceMessageCount??0)
+      const hasMsgs=Boolean(item.hasCapturedMessages||msgCount>0)
+      const isSidebarOnly=item.source==='sidebar-only'||item.source==='sidebar'
+      const badge=isLive?'🟢 ':hasMsgs?'💾 ':'📑 '
+      const suffix=msgCount>0?' ('+msgCount+' msgs)':(isSidebarOnly?' (historial lateral)':'')
+      opt.textContent=badge+(item.title||item.conversationId)+suffix+(isLive?' [en vivo]':'')
+      convSelect.appendChild(opt)
+    }
+    if(selectedId&&Array.from(convSelect.options).some(o=>o.value===selectedId)){
+      convSelect.value=selectedId
+    }
+    convSelect.addEventListener('change',()=>{
+      const chosen=convSelect.value
+      if(!chosen)return
+      const chatSections=document.querySelectorAll('.instance-chat[data-instance-chat-id]')
+      chatSections.forEach(sec=>{
+        if(sec.dataset&&sec.dataset.instanceChatId===instanceId){
+          sec.dataset.followMode=chosen===data.activeConversationId?'live':'pinned'
+          sec.dataset.pinnedConversationId=chosen===data.activeConversationId?'':chosen
+          const cardSelect=sec.querySelector('[data-instance-chat-conv-select]')
+          if(cardSelect&&Array.from(cardSelect.options).some(o=>o.value===chosen))cardSelect.value=chosen
+          if(typeof loadInstanceChatContext==='function')void loadInstanceChatContext(instanceId,sec,false)
+        }
+      })
+      const hostPanel=container.closest('.panel')||container.parentElement
+      if(hostPanel)void loadWebSessionContext(instanceId,hostPanel,chosen)
+    })
+    convBar.append(convLabel,convSelect)
+    container.appendChild(convBar)
   }
   // Action bar: Copy, Save Checkpoint, Handoff
   if(instanceId){
@@ -286,6 +399,106 @@ function renderWebSessionContext(container,data,instanceId){
     tlSection.appendChild(tlBody)
     container.appendChild(tlSection)
   }
+  const switchConvFromContext=(chosen)=>{
+    if(!chosen||!instanceId)return
+    const chatSections=document.querySelectorAll('.instance-chat[data-instance-chat-id]')
+    chatSections.forEach(sec=>{
+      if(sec.dataset&&sec.dataset.instanceChatId===instanceId){
+        sec.dataset.followMode=chosen===data.activeConversationId?'live':'pinned'
+        sec.dataset.pinnedConversationId=chosen===data.activeConversationId?'':chosen
+        const cardSelect=sec.querySelector('[data-instance-chat-conv-select]')
+        if(cardSelect&&Array.from(cardSelect.options).some(o=>o.value===chosen))cardSelect.value=chosen
+        if(typeof loadInstanceChatContext==='function')void loadInstanceChatContext(instanceId,sec,false)
+      }
+    })
+    const hostPanel=container.closest('.panel')||container.parentElement
+    if(hostPanel)void loadWebSessionContext(instanceId,hostPanel,chosen)
+  }
+  const appendExpandableContextMessage=(parent,msg,limit=400,fontSize='')=>{
+    const item=document.createElement('div')
+    item.className='session-context-item '+(msg.role||'')
+    if(fontSize)item.style.fontSize=fontSize
+    const prefix=(msg.role==='user'?'👤 Tú':'🤖 IA')+': '
+    const fullText=String(msg.text||'')
+    if(fullText.length<=limit){
+      item.textContent=prefix+fullText
+      parent.appendChild(item)
+      return
+    }
+    const bodySpan=document.createElement('span')
+    let expanded=false
+    bodySpan.textContent=prefix+fullText.slice(0,limit)+'… '
+    const toggleBtn=document.createElement('button')
+    toggleBtn.type='button'
+    toggleBtn.className='session-context-expand-msg'
+    toggleBtn.style.cssText='background:none;border:none;color:#58a6ff;font-size:9px;cursor:pointer;padding:0 2px;text-decoration:underline'
+    toggleBtn.textContent='[Ver completo · '+fullText.length+' chars]'
+    toggleBtn.addEventListener('click',(ev)=>{
+      ev.stopPropagation()
+      expanded=!expanded
+      bodySpan.textContent=expanded?(prefix+fullText+' '):(prefix+fullText.slice(0,limit)+'… ')
+      toggleBtn.textContent=expanded?'[Contraer]':'[Ver completo · '+fullText.length+' chars]'
+    })
+    item.append(bodySpan,toggleBtn)
+    parent.appendChild(item)
+  }
+  const resolveConvIdFromUrlOrCatalog=(url)=>{
+    if(!url)return ''
+    if(Array.isArray(data.recognizedConversations)){
+      const found=data.recognizedConversations.find(c=>c&&c.url===url&&c.conversationId)
+      if(found)return found.conversationId
+    }
+    const m=String(url).match(/\/(?:c|chat)\/([a-zA-Z0-9_-]{6,})/)
+    return m?m[1]:''
+  }
+  // ── Selected / Active Conversation View (always shown when messages exist) ──
+  if(data.liveSnapshot&&Array.isArray(data.liveSnapshot.messages)&&data.liveSnapshot.messages.length>0){
+    const snapSection=document.createElement('div')
+    snapSection.className='session-context-section'
+    const snapTitle=document.createElement('div')
+    snapTitle.className='session-context-section-title'
+    const selectedConvId=data.selectedConversationId||data.conversationId||''
+    const isSessionActive=Boolean(data.session&&data.session.active)
+    const isPinnedDifferent=Boolean(isSessionActive&&selectedConvId&&data.activeConversationId&&selectedConvId!==data.activeConversationId)
+    const msgLen=data.liveSnapshot.messages.length
+    snapTitle.textContent=!isSessionActive
+      ?'💾 Conversación guardada en disco ('+msgLen+' mensajes)'
+      :isPinnedDifferent
+        ?'📌 Conversación seleccionada en tarjeta ('+msgLen+' mensajes)'
+        :'🔴 Conversación en navegador ('+msgLen+' mensajes)'
+    snapSection.appendChild(snapTitle)
+    if(data.liveSnapshot.pageTitle){
+      const pageInfo=document.createElement('div')
+      pageInfo.style.cssText='color:#8b949e;font-size:9px;margin-bottom:4px'
+      pageInfo.textContent='Página: '+data.liveSnapshot.pageTitle
+      snapSection.appendChild(pageInfo)
+    }
+    const allMsgs=data.liveSnapshot.messages
+    const olderMsgs=allMsgs.length>12?allMsgs.slice(0,-12):[]
+    const recentMsgs=allMsgs.slice(-12)
+    if(olderMsgs.length>0){
+      const olderDetails=document.createElement('details')
+      olderDetails.className='session-context-older-messages'
+      olderDetails.style.cssText='margin:4px 0'
+      const olderSummary=document.createElement('summary')
+      olderSummary.style.cssText='font-size:9px;color:#8b949e;cursor:pointer;margin-bottom:4px'
+      olderSummary.textContent='Ver los '+olderMsgs.length+' mensajes anteriores capturados'
+      olderDetails.appendChild(olderSummary)
+      for(const msg of olderMsgs){
+        appendExpandableContextMessage(olderDetails,msg,400)
+      }
+      snapSection.appendChild(olderDetails)
+    }
+    for(const msg of recentMsgs){
+      appendExpandableContextMessage(snapSection,msg,400)
+    }
+    container.appendChild(snapSection)
+  }else if(data.session&&data.session.active&&(!data.liveSnapshot||!data.liveSnapshot.messages||!data.liveSnapshot.messages.length)){
+    const noSnap=document.createElement('div')
+    noSnap.className='session-context-section'
+    noSnap.textContent='🌐 Navegador activo pero no se detectó conversación visible. Navega a un chat en la plataforma y recarga.'
+    container.appendChild(noSnap)
+  }
   // ── Multi-tab browser view ──
   const tabs=data.liveSnapshot&&data.liveSnapshot.tabs
   if(tabs&&tabs.length>1){
@@ -298,19 +511,29 @@ function renderWebSessionContext(container,data,instanceId){
     for(const tab of tabs){
       const tabDiv=document.createElement('div')
       tabDiv.style.cssText='margin:4px 0;padding:4px 6px;background:#0d1b2a;border-radius:4px;border-left:3px solid '+(tab.messages.length>0?'#58a6ff':'#333')
+      const tabHeadRow=document.createElement('div')
+      tabHeadRow.style.cssText='display:flex;justify-content:space-between;align-items:center;gap:6px'
       const tabHead=document.createElement('div')
-      tabHead.style.cssText='font-size:10px;color:#a3f5d6;font-weight:600;cursor:pointer'
+      tabHead.style.cssText='font-size:10px;color:#a3f5d6;font-weight:600;cursor:pointer;flex:1'
       tabHead.textContent=(tab.messages.length>0?'💬':'📄')+' '+(tab.tabTitle||tab.tabUrl||'Pestaña')+' ('+tab.messages.length+' msgs)'
       let tabOpen=false
       const tabMsgs=document.createElement('div')
       tabMsgs.style.display='none'
       tabHead.onclick=()=>{tabOpen=!tabOpen;tabMsgs.style.display=tabOpen?'block':'none'}
-      tabDiv.appendChild(tabHead)
+      tabHeadRow.appendChild(tabHead)
+      const tabConvId=resolveConvIdFromUrlOrCatalog(tab.tabUrl)
+      if(tabConvId){
+        const openTabBtn=document.createElement('button')
+        openTabBtn.type='button'
+        openTabBtn.className='session-context-select-conv-btn'
+        openTabBtn.style.cssText='font-size:9px;padding:1px 5px;border-radius:3px;background:#163d2c;color:#a3f5d6;border:1px solid #36b37e;cursor:pointer'
+        openTabBtn.textContent='📌 Abrir en tarjeta'
+        openTabBtn.addEventListener('click',(ev)=>{ev.stopPropagation();switchConvFromContext(tabConvId)})
+        tabHeadRow.appendChild(openTabBtn)
+      }
+      tabDiv.appendChild(tabHeadRow)
       for(const msg of tab.messages.slice(-6)){
-        const item=document.createElement('div')
-        item.className='session-context-item '+(msg.role||'')
-        item.textContent=(msg.role==='user'?'👤 Tú':'🤖 IA')+': '+(msg.text||'').slice(0,250)+(msg.text&&msg.text.length>250?'…':'')
-        tabMsgs.appendChild(item)
+        appendExpandableContextMessage(tabMsgs,msg,250)
       }
       if(tab.messages.length>6){
         const more=document.createElement('div')
@@ -322,32 +545,6 @@ function renderWebSessionContext(container,data,instanceId){
       tabSection.appendChild(tabDiv)
     }
     container.appendChild(tabSection)
-  }else if(data.liveSnapshot&&data.liveSnapshot.messages&&data.liveSnapshot.messages.length>0){
-    // Single tab view (backward compat)
-    const snapSection=document.createElement('div')
-    snapSection.className='session-context-section'
-    const snapTitle=document.createElement('div')
-    snapTitle.className='session-context-section-title'
-    snapTitle.textContent='🔴 Conversación en navegador ('+data.liveSnapshot.messages.length+' mensajes)'
-    snapSection.appendChild(snapTitle)
-    if(data.liveSnapshot.pageTitle){
-      const pageInfo=document.createElement('div')
-      pageInfo.style.cssText='color:#8b949e;font-size:9px;margin-bottom:4px'
-      pageInfo.textContent='Página: '+data.liveSnapshot.pageTitle
-      snapSection.appendChild(pageInfo)
-    }
-    for(const msg of data.liveSnapshot.messages.slice(-8)){
-      const item=document.createElement('div')
-      item.className='session-context-item '+(msg.role||'')
-      item.textContent=(msg.role==='user'?'👤 Tú':'🤖 IA')+': '+(msg.text||'').slice(0,300)+(msg.text&&msg.text.length>300?'…':'')
-      snapSection.appendChild(item)
-    }
-    container.appendChild(snapSection)
-  }else if(data.session&&data.session.active&&(!data.liveSnapshot||!data.liveSnapshot.messages||!data.liveSnapshot.messages.length)){
-    const noSnap=document.createElement('div')
-    noSnap.className='session-context-section'
-    noSnap.textContent='🌐 Navegador activo pero no se detectó conversación visible. Navega a un chat en la plataforma y recarga.'
-    container.appendChild(noSnap)
   }
   // ── Accumulated conversations (history) ──
   if(data.allConversations&&data.allConversations.length>0){
@@ -366,19 +563,28 @@ function renderWebSessionContext(container,data,instanceId){
       histBody.style.display='none'
       histTitle.onclick=()=>{histOpen=!histOpen;histBody.style.display=histOpen?'block':'none';histTitle.textContent='💾 Conversaciones previas ('+historic.length+') '+(histOpen?'▾':'▸')}
       histSection.appendChild(histTitle)
-      for(const snap of historic.slice(-5)){
+      for(const snap of historic.slice(-15).reverse()){
         const snapDiv=document.createElement('div')
         snapDiv.style.cssText='margin:3px 0;padding:3px 6px;background:#0d1117;border-radius:3px;border-left:2px solid #d29922'
+        const snapHeadRow=document.createElement('div')
+        snapHeadRow.style.cssText='display:flex;justify-content:space-between;align-items:center;gap:6px'
         const snapHead=document.createElement('div')
-        snapHead.style.cssText='font-size:9px;color:#d29922'
+        snapHead.style.cssText='font-size:9px;color:#d29922;flex:1'
         snapHead.textContent=(snap.pageTitle||snap.conversationUrl||'Conversación')+' · '+new Date(snap.capturedAt).toLocaleString()+' · '+snap.messages.length+' msgs'
-        snapDiv.appendChild(snapHead)
+        snapHeadRow.appendChild(snapHead)
+        const snapConvId=resolveConvIdFromUrlOrCatalog(snap.conversationUrl)
+        if(snapConvId){
+          const openSnapBtn=document.createElement('button')
+          openSnapBtn.type='button'
+          openSnapBtn.className='session-context-select-conv-btn'
+          openSnapBtn.style.cssText='font-size:9px;padding:1px 5px;border-radius:3px;background:#1f2937;color:#f2cc60;border:1px solid #d29922;cursor:pointer'
+          openSnapBtn.textContent='📌 Abrir en tarjeta'
+          openSnapBtn.addEventListener('click',(ev)=>{ev.stopPropagation();switchConvFromContext(snapConvId)})
+          snapHeadRow.appendChild(openSnapBtn)
+        }
+        snapDiv.appendChild(snapHeadRow)
         for(const msg of snap.messages.slice(-3)){
-          const item=document.createElement('div')
-          item.className='session-context-item '+(msg.role||'')
-          item.style.fontSize='9px'
-          item.textContent=(msg.role==='user'?'👤':'🤖')+': '+(msg.text||'').slice(0,150)
-          snapDiv.appendChild(item)
+          appendExpandableContextMessage(snapDiv,msg,180,'9px')
         }
         histBody.appendChild(snapDiv)
       }
@@ -419,6 +625,22 @@ function renderWebSessionContext(container,data,instanceId){
       taskSection.appendChild(item)
     }
     container.appendChild(taskSection)
+  }
+  if(data.sharedActiveTasks&&data.sharedActiveTasks.length>0){
+    const sharedSection=document.createElement('div')
+    sharedSection.className='session-context-section'
+    const sharedTitle=document.createElement('div')
+    sharedTitle.className='session-context-section-title'
+    sharedTitle.textContent='🤝 Alcance activo de otras instancias en Lienzo ('+data.sharedActiveTasks.length+')'
+    sharedSection.appendChild(sharedTitle)
+    for(const task of data.sharedActiveTasks){
+      const item=document.createElement('div')
+      item.className='session-context-item '+(task.status||'in_progress')
+      const owner=task.updatedBy?' ['+task.updatedBy+']':''
+      item.textContent='🔸 '+task.id+owner+': '+task.title
+      sharedSection.appendChild(item)
+    }
+    container.appendChild(sharedSection)
   }
   if(data.lienzoBlockers&&data.lienzoBlockers.length>0){
     const blockerSection=document.createElement('div')
@@ -524,11 +746,27 @@ function renderIntelligentHandoffBar(container,instanceId,data){
   const head=document.createElement('div')
   head.className='session-context-section-title'
   head.style.cssText='font-size:10px;color:#58a6ff;margin-bottom:4px;font-weight:600;'
-  head.textContent='⚡ Relevo Inteligente, Anti-Colisión y Verificación (sin copiar a Word)'
+  head.textContent='⚡ Delegación Subagente (1-turno), Cosecha Limpia y Verificación Ligera'
   box.appendChild(head)
 
   const controls=document.createElement('div')
   controls.style.cssText='display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin-bottom:4px;'
+
+  const modeSelect=document.createElement('select')
+  modeSelect.setAttribute('data-handoff-mode','true')
+  modeSelect.title='Elige cómo empaquetar el contexto hacia la otra instancia o Sentinel'
+  modeSelect.style.cssText='background:#0d1b2a;color:#79c0ff;border:1px solid #1f6feb;border-radius:4px;padding:2px 5px;font-size:10px;max-width:215px;font-weight:600;'
+  ;[
+    {v:'subagent-brief',l:'🚀 Misión Subagente (1-turno · sin ceremonia)'},
+    {v:'clean-harvest',l:'✨ Solo Respuesta Limpia (cosecha)'},
+    {v:'compact-bar',l:'📦 Contexto Verificado Completo'},
+  ].forEach(m=>{
+    const opt=document.createElement('option')
+    opt.value=m.v
+    opt.textContent=m.l
+    modeSelect.appendChild(opt)
+  })
+  controls.appendChild(modeSelect)
 
   const targetSelect=document.createElement('select')
   targetSelect.setAttribute('data-handoff-target','true')
@@ -561,7 +799,7 @@ function renderIntelligentHandoffBar(container,instanceId,data){
   const objInput=document.createElement('input')
   objInput.type='text'
   objInput.setAttribute('data-handoff-objective','true')
-  objInput.placeholder='Objetivo / alcance de archivos para no chocar en paralelo…'
+  objInput.placeholder='Tarea específica para el subagente / alcance de archivos…'
   objInput.style.cssText='flex:1;min-width:150px;background:#0d1b2a;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:2px 6px;font-size:10px;'
   controls.appendChild(objInput)
   box.appendChild(controls)
@@ -575,28 +813,40 @@ function renderIntelligentHandoffBar(container,instanceId,data){
   const injectBtn=document.createElement('button')
   injectBtn.type='button'
   injectBtn.className='session-context-btn'
-  injectBtn.textContent='↪ Inyectar en barra destino'
-  injectBtn.title='Empaqueta el contexto con fidelidad literal y marcadores neutralizados y lo inyecta directo en la barra compacta de la tarjeta elegida'
+  injectBtn.textContent='↪ Delegar / Inyectar en destino'
+  injectBtn.title='Prepara la misión de subagente en 1 turno (con lo ya descubierto y sin ceremonia de identidad) o el paquete elegido y lo inyecta en la barra de la instancia destino'
   injectBtn.onclick=async()=>{
     injectBtn.disabled=true
-    statusMsg.textContent='Generando relevo…'
+    statusMsg.textContent='Generando paquete…'
     try{
       refreshTargets()
       const targets=discoverWorkspaceHandoffTargets(instanceId)
       const chosen=targets.find(t=>t.id===targetSelect.value)||targets[0]
+      const selectedMode=modeSelect.value||'subagent-brief'
+      const effectiveMode=chosen&&chosen.role==='sentinel'
+        ?(selectedMode==='compact-bar'?'sentinel-verify':'sentinel-digest')
+        :selectedMode
       const pkg=await fetchIntelligentHandoffPackage(instanceId,{
-        mode:chosen&&chosen.role==='sentinel'?'sentinel-verify':'compact-bar',
+        mode:effectiveMode,
         targetInstanceId:chosen?chosen.id:undefined,
         targetPlatformName:chosen?chosen.platformName:undefined,
         targetRole:chosen?chosen.role:'worker',
         objective:objInput.value.trim(),
       })
-      const ok=injectTextIntoTargetBar(chosen,pkg.text)
-      if(!ok&&navigator.clipboard){
-        await navigator.clipboard.writeText(pkg.text)
-        statusMsg.textContent='Copiado al portapapeles ('+pkg.charCount+' chars)'
+      const res=injectTextIntoTargetBar(chosen,pkg.text)
+      if(!res||!res.ok){
+        if(navigator.clipboard&&navigator.clipboard.writeText){
+          await navigator.clipboard.writeText(pkg.text).catch(()=>{})
+        }
+        if(res&&res.reason==='disabled'){
+          statusMsg.textContent='⚠ Barra destino bloqueada (sin conversación verificada o estado incierto); copiado al portapapeles'
+        }else if(res&&res.reason==='draft'){
+          statusMsg.textContent='⚠ Barra destino tiene un borrador sin enviar; copiado al portapapeles para no sobrescribirlo'
+        }else{
+          statusMsg.textContent='Copiado al portapapeles ('+pkg.charCount+' chars)'
+        }
       }else{
-        statusMsg.textContent='✅ Inyectado en '+(chosen?chosen.platformName:'barra')+' ('+pkg.charCount+' chars)'
+        statusMsg.textContent='✅ Listo en '+(chosen?chosen.platformName:'barra')+' ('+pkg.charCount+' chars)'
       }
     }catch(err){
       statusMsg.textContent='❌ '+(err&&err.message?err.message:String(err))
@@ -606,33 +856,82 @@ function renderIntelligentHandoffBar(container,instanceId,data){
   }
   btnRow.appendChild(injectBtn)
 
+  const harvestBtn=document.createElement('button')
+  harvestBtn.type='button'
+  harvestBtn.className='session-context-btn'
+  harvestBtn.setAttribute('data-handoff-clean-harvest','true')
+  harvestBtn.textContent='✨ Recoger respuesta limpia'
+  harvestBtn.title='Extrae únicamente la conclusión limpia del asistente (sin bloques JSONL de herramientas ni ruido intermedio) y la copia o inyecta en la instancia destino'
+  harvestBtn.onclick=async()=>{
+    harvestBtn.disabled=true
+    statusMsg.textContent='Extrayendo respuesta limpia…'
+    try{
+      refreshTargets()
+      const targets=discoverWorkspaceHandoffTargets(instanceId)
+      const chosen=targets.find(t=>t.id===targetSelect.value)
+      const pkg=await fetchIntelligentHandoffPackage(instanceId,{
+        mode:'clean-harvest',
+        targetInstanceId:chosen?chosen.id:undefined,
+        targetPlatformName:chosen?chosen.platformName:undefined,
+        targetRole:chosen?chosen.role:'worker',
+        objective:objInput.value.trim(),
+      })
+      if(navigator.clipboard&&navigator.clipboard.writeText){
+        await navigator.clipboard.writeText(pkg.text).catch(()=>{})
+      }
+      if(chosen&&chosen.kind!=='self'){
+        const res=injectTextIntoTargetBar(chosen,pkg.text)
+        if(res&&res.ok){
+          statusMsg.textContent='✅ Respuesta limpia inyectada en '+chosen.platformName+' y copiada ('+pkg.charCount+' chars)'
+        }else{
+          statusMsg.textContent='✅ Respuesta limpia copiada al portapapeles ('+pkg.charCount+' chars)'
+        }
+      }else{
+        statusMsg.textContent='✅ Respuesta limpia copiada al portapapeles ('+pkg.charCount+' chars)'
+      }
+    }catch(err){
+      statusMsg.textContent='❌ '+(err&&err.message?err.message:String(err))
+    }finally{
+      harvestBtn.disabled=false
+    }
+  }
+  btnRow.appendChild(harvestBtn)
+
   const sentinelBtn=document.createElement('button')
   sentinelBtn.type='button'
   sentinelBtn.className='session-context-btn'
-  sentinelBtn.textContent='🔍 Verificar con Sentinel'
-  sentinelBtn.title='Envía una auditoría de fidelidad a Sentinel distinguiendo texto literal completo de cortes de captura (>=3000 chars)'
+  sentinelBtn.textContent='🔍 Digest a Sentinel'
+  sentinelBtn.title='Envía un digest pasivo ultraligero a Sentinel (sin volcar toda la transcripción cruda) para verificar estado sin saturar contexto ni cuota'
   sentinelBtn.onclick=async()=>{
     sentinelBtn.disabled=true
-    statusMsg.textContent='Preparando auditoría para Sentinel…'
+    statusMsg.textContent='Preparando digest ligero para Sentinel…'
     try{
+      const sentinelMode=modeSelect.value==='compact-bar'?'sentinel-verify':'sentinel-digest'
       const pkg=await fetchIntelligentHandoffPackage(instanceId,{
-        mode:'sentinel-verify',
+        mode:sentinelMode,
         targetInstanceId:'sentinel',
         targetRole:'sentinel',
         objective:objInput.value.trim(),
       })
       const sentinelInput=document.querySelector('[data-sentinel-chat-input]')
-      if(sentinelInput){
-        sentinelInput.value=pkg.text.slice(0,4000)
-        sentinelInput.dispatchEvent(new Event('input',{bubbles:true}))
+      const textToSend=pkg.text.slice(0,4000)
+      if(sentinelInput&&!sentinelInput.disabled){
         if(typeof sendSentinelChatMessage==='function'){
-          await sendSentinelChatMessage()
-          statusMsg.textContent='✅ Enviado a Sentinel ('+pkg.charCount+' chars)'
+          const sent=await sendSentinelChatMessage(textToSend,sentinelInput)
+          if(sent){
+            statusMsg.textContent='✅ Enviado a Sentinel ('+pkg.charCount+' chars)'
+          }else{
+            sentinelInput.value=textToSend
+            sentinelInput.dispatchEvent(new Event('input',{bubbles:true}))
+            statusMsg.textContent='⚠ No se pudo enviar automáticamente; listo en barra de Sentinel'
+          }
         }else{
+          sentinelInput.value=textToSend
+          sentinelInput.dispatchEvent(new Event('input',{bubbles:true}))
           sentinelInput.focus()
           statusMsg.textContent='✅ Listo en barra de Sentinel'
         }
-      }else if(navigator.clipboard){
+      }else if(navigator.clipboard&&navigator.clipboard.writeText){
         await navigator.clipboard.writeText(pkg.text)
         statusMsg.textContent='✅ Auditoría copiada ('+pkg.charCount+' chars)'
       }
@@ -648,7 +947,7 @@ function renderIntelligentHandoffBar(container,instanceId,data){
   canvasBtn.type='button'
   canvasBtn.className='session-context-btn'
   canvasBtn.textContent='📌 Pasar al Lienzo'
-  canvasBtn.title='Registra este relevo y las rutas tocadas como tarea en el Lienzo compartido para que instancias locales (VS Code) o web en paralelo no choquen'
+  canvasBtn.title='Publica este relevo y las rutas tocadas como tarea en el Lienzo compartido para coordinar alcance visual entre instancias locales (VS Code) y web en paralelo'
   canvasBtn.onclick=async()=>{
     canvasBtn.disabled=true
     statusMsg.textContent='Publicando en Lienzo…'
@@ -661,14 +960,14 @@ function renderIntelligentHandoffBar(container,instanceId,data){
         targetRole:chosen?chosen.role:'coordinator',
         objective:objInput.value.trim(),
       })
+      const rawTitle=(pkg.canvasTitle||('[Relevo '+instanceId+'] Continuación de contexto')).trim()
+      const rawDesc=(pkg.canvasDescription||pkg.text||'').trim()
       const resp=await fetch('/api/workspace/canvas/tasks',{
         method:'POST',
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify({
-          title:pkg.canvasTitle||('[Relevo '+instanceId+'] Continuación de contexto'),
-          description:pkg.canvasDescription||pkg.text,
-          status:'in_progress',
-          updatedBy:instanceId,
+          title:rawTitle.slice(0,155),
+          description:rawDesc.slice(0,2950),
         }),
       })
       if(!resp.ok){
@@ -695,8 +994,8 @@ function restoreCheckpointToPrompt(instanceId,chkId){
   const resumeText=generateCheckpointResumePrompt(chk,false)
   const ownInput=findInstanceCardInput(instanceId)
   if(ownInput){
-    injectTextIntoTargetBar({id:instanceId,inputEl:ownInput},resumeText)
-    return
+    const res=injectTextIntoTargetBar({id:instanceId,inputEl:ownInput},resumeText)
+    if(res&&res.ok)return
   }
   const promptInput=document.getElementById('prompt')
   if(promptInput){
@@ -770,7 +1069,8 @@ function renderCheckpointsSection(container,instanceId,data){
       const sel=container.querySelector('[data-handoff-target]')
       const targets=discoverWorkspaceHandoffTargets(instanceId)
       const chosen=(sel&&targets.find(t=>t.id===sel.value))||targets[0]
-      if(chosen&&injectTextIntoTargetBar(chosen,text)){
+      const res=chosen?injectTextIntoTargetBar(chosen,text):null
+      if(res&&res.ok){
         handoffBtn.textContent='✅ En barra'
         setTimeout(()=>{handoffBtn.textContent='🔄 Traspasar'},1500)
         return

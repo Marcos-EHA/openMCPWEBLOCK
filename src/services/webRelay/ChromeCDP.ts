@@ -13,7 +13,12 @@
  *   - After debug port is active, SA extension is loaded via
  *     Extensions.loadUnpacked over CDP WebSocket on the RUNNING Chrome
  *   - No temporary Chrome process is needed (unlike the old pipe approach)
- *   - The loaded extension persists across Chrome restarts of the same relay profile
+ *   - The loaded extension does NOT come back by itself after Chrome restarts: it stays
+ *     registered in the profile's Secure Preferences, but with developer mode off (the case in
+ *     every profile checked) Chrome does not load it again, so every clean start must call
+ *     Extensions.loadUnpacked again (verified 2026-11-29 with a disposable Chrome)
+ *   - WHICH build runs is decided by the PATH handed to loadUnpacked: the default comes from
+ *     prepareSAExtension(); a frozen per-instance build comes from SAExtensionCatalog
  *
  * IMPORTANT: Chrome can only have ONE instance per user-data-dir.
  * If Chrome is already running without debug port, the user must close it first.
@@ -30,12 +35,15 @@ import { copyChromeProfileToRelay, inspectChromeProfileCopy } from './session/Ch
 import { parseExecutionDiagnostics, type ExecutionDiagnosticEvent } from './ExecutionDiagnostics.js'
 import { parseRelayConversationSnapshot } from './RelayConversationSnapshot.js'
 import { isArenaDirectChatPath } from './ArenaRoutes.js'
+import { ARENA_COMPOSER_SELECTOR } from './ArenaDom.js'
+import { resolveSAExtensionVersion, SA_VERSION_DEFAULT, type SAExtensionVersion } from './SAExtensionCatalog.js'
 import { getWebPlatformById } from '../../utils/webPlatforms.js'
 import type { SentinelConversationSnapshot } from './orchestration/types.js'
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
 
 const SA_EXTENSION_ID = 'kngiafgkdnlkgmefdafaibkibegkcaef'
+export const USEAI_COMPACT_EXTENSION_MARKER = 'OpenMCPWEBLOCK Use AI compact composer v1'
 
 // ─── Constants ──────────────────────────────────────────────────────
 
@@ -76,6 +84,22 @@ export interface TabInfo {
   type: string
 }
 
+export async function getCdpTargets(debugPort: number = DEBUG_PORT): Promise<TabInfo[]> {
+  const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
+    signal: AbortSignal.timeout(3000),
+  })
+  if (!response.ok) {
+    throw new Error(`Could not inspect Chrome targets on port ${debugPort} (HTTP ${response.status}).`)
+  }
+  const targets = await response.json() as unknown
+  if (!Array.isArray(targets)) {
+    throw new Error(`Chrome CDP on port ${debugPort} returned an invalid target list.`)
+  }
+  return targets.filter((target): target is TabInfo =>
+    Boolean(target && typeof target === 'object'),
+  )
+}
+
 export async function waitForPlatformPageTarget(
   debugPort: number,
   platformId: string,
@@ -90,11 +114,22 @@ export async function waitForPlatformPageTarget(
   const deadline = Date.now() + timeoutMs
   let observedPageHosts: string[] = []
   let observedPageRoutes: string[] = []
+  let lastConnectionError = ''
 
   do {
-    const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
-      signal: AbortSignal.timeout(3000),
-    })
+    let response: Response
+    try {
+      response = await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
+        signal: AbortSignal.timeout(3000),
+      })
+    } catch (error) {
+      lastConnectionError = error instanceof Error ? error.message : String(error)
+      const remainingAfterError = deadline - Date.now()
+      if (remainingAfterError > 0) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(pollIntervalMs, remainingAfterError)))
+      }
+      continue
+    }
     if (!response.ok) {
       throw new Error(`Could not inspect Chrome targets on port ${debugPort} (HTTP ${response.status}).`)
     }
@@ -142,7 +177,8 @@ export async function waitForPlatformPageTarget(
   throw new Error(
     `No ${platformId} page found on Chrome port ${debugPort} within ${timeoutMs}ms; ` +
     `observed page hosts: ${observedPageHosts.length ? observedPageHosts.join(', ') : '(none)'}; ` +
-    `observed page routes: ${observedPageRoutes.length ? observedPageRoutes.join(', ') : '(none)'}.`,
+    `observed page routes: ${observedPageRoutes.length ? observedPageRoutes.join(', ') : '(none)'}.` +
+    (lastConnectionError ? ` Last connection error: ${lastConnectionError}.` : ''),
   )
 }
 
@@ -190,6 +226,7 @@ export function buildChromeLaunchArgs(
     '--enable-unsafe-extension-debugging',
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-background-mode',
     '--disable-background-timer-throttling',
     '--disable-backgrounding-occluded-windows',
     '--disable-renderer-backgrounding',
@@ -363,6 +400,45 @@ export async function launchChrome(
     return {}
   }
 
+  // Ensure SA is active while Chrome is still on about:blank so the initial
+  // navigation injects the content script without needing a second reload.
+  let saExtensionId: string | undefined = undefined
+  const saDir = prepareSAExtension()
+  const isArenaUrl = typeof url === 'string' && url.includes('arena.ai')
+
+  const saAlreadyActive = await isSAServiceWorkerActive(debugPort)
+  let reuseExistingSA = saAlreadyActive
+
+  if (saAlreadyActive) {
+    saExtensionId = (await findSAExtensionId(debugPort)) ?? undefined
+    if (isArenaUrl && saExtensionId) {
+      const manifest = await getSAServiceWorkerManifest(debugPort, saExtensionId)
+      if (!hasArenaDirectChatContentScript(manifest)) {
+        reuseExistingSA = false
+        saExtensionId = undefined
+      }
+    }
+    if (reuseExistingSA) {
+      console.log('[ChromeCDP] SA already active (CWS or previously loaded)')
+    }
+  }
+  if (!reuseExistingSA && saDir) {
+    console.log('[ChromeCDP] SA not active — loading via CDP Extensions.loadUnpacked...')
+    const loadedId = await loadSAViaCDP(debugPort, saDir)
+
+    if (loadedId) {
+      saExtensionId = loadedId
+      const swReady = await waitForSAServiceWorker(20000, debugPort, loadedId)
+      if (!swReady) {
+        console.warn(
+          `[ChromeCDP] SA service worker (ext: ${loadedId}) did not appear on port ${debugPort} within 20s.`,
+        )
+      }
+    } else {
+      console.warn('[ChromeCDP] loadSAViaCDP failed — SA will not be available for this instance')
+    }
+  }
+
   // Session transfer is opt-in; clean relays must never inherit Master cookies.
   if (!options?.skipNavigation && url && url !== 'about:blank') {
     if (shouldTransferMasterSession(url, options?.sessionMode)) {
@@ -380,49 +456,6 @@ export async function launchChrome(
       }
     }
     await navigateRelayPage(debugPort, url)
-  }
-
-  // After Chrome is running, ensure SA is active before the provider configures its page context.
-  let saExtensionId: string | undefined = undefined
-  const saDir = prepareSAExtension()
-
-  const saAlreadyActive = await isSAServiceWorkerActive(debugPort)
-
-  if (saAlreadyActive) {
-    console.log('[ChromeCDP] SA already active (CWS or previously loaded)')
-    try {
-      const resp = await fetch(`http://127.0.0.1:${debugPort}/json`)
-      const targets = (await resp.json()) as any[]
-      const saSW = targets.find(
-        (t: any) =>
-          t.type === 'service_worker' &&
-          (t.url?.includes(SA_EXTENSION_ID) || String(t.title || '').includes('SuperAssistant')),
-      )
-      if (saSW) {
-        const match = saSW.url?.match(/chrome-extension:\/\/([^/]+)\//)
-        if (match) saExtensionId = match[1]
-      }
-    } catch {
-      /* non-critical */
-    }
-  } else if (saDir) {
-    console.log('[ChromeCDP] SA not active — loading via CDP Extensions.loadUnpacked...')
-    const loadedId = await loadSAViaCDP(debugPort, saDir)
-
-    if (loadedId) {
-      saExtensionId = loadedId
-      const swReady = await waitForSAServiceWorker(20000, debugPort, loadedId)
-      if (!swReady) {
-        console.warn(
-          `[ChromeCDP] SA service worker (ext: ${loadedId}) did not appear on port ${debugPort} within 20s.`,
-        )
-      }
-    } else {
-      console.warn('[ChromeCDP] loadSAViaCDP failed — SA will not be available for this instance')
-    }
-  }
-
-  if (!options?.skipNavigation && url && url !== 'about:blank') {
     await verifyRelayPageReady(url, debugPort)
   }
 
@@ -466,75 +499,8 @@ async function launchChromeInstance(
 
   args.push(url)
 
-  if (process.platform === 'win32') {
-    const fullCmd = `"${chromePath}" ${args.map(a => a.includes(' ') ? `"${a}"` : a).join(' ')}`
-    const psScript = `
-$cs = @'
-using System;
-using System.Runtime.InteropServices;
-using System.Threading;
-
-public class DesktopLauncher {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-  public struct STARTUPINFO {
-    public int cb;
-    public string lpReserved;
-    public string lpDesktop;
-    public string lpTitle;
-    public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
-    public short wShowWindow, cbReserved2;
-    public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
-  }
-  [StructLayout(LayoutKind.Sequential)]
-  public struct PROCESS_INFORMATION {
-    public IntPtr hProcess, hThread;
-    public int dwProcessId, dwThreadId;
-  }
-  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  public static extern bool CreateProcess(
-    string a, string c, IntPtr pa, IntPtr ta, bool ih,
-    uint f, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi
-  );
-  [DllImport("user32.dll", SetLastError = true)]
-  public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
-  [DllImport("user32.dll", SetLastError = true)]
-  public static extern bool SetThreadDesktop(IntPtr hDesktop);
-
-  public static int Launch(string cmd, bool startMinimized) {
-    int pid = 0;
-    Thread t = new Thread(() => {
-      IntPtr h = OpenDesktop("default", 0, false, 0x01FF);
-      if (h != IntPtr.Zero) SetThreadDesktop(h);
-      STARTUPINFO si = new STARTUPINFO();
-      si.cb = Marshal.SizeOf(si);
-      si.lpDesktop = @"winsta0\\default";
-      si.dwFlags = 1; // STARTF_USESHOWWINDOW
-      si.wShowWindow = startMinimized ? (short)7 : (short)3; // SW_SHOWMINNOACTIVE / SW_MAXIMIZE
-      PROCESS_INFORMATION pi;
-      if (CreateProcess(null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, null, ref si, out pi)) {
-        pid = pi.dwProcessId;
-      }
-    });
-    t.Start();
-    t.Join();
-    return pid;
-  }
-}
-'@
-Add-Type -TypeDefinition $cs -ErrorAction SilentlyContinue
-[DesktopLauncher]::Launch('${fullCmd.replace(/'/g, "''")}', ${startMinimized ? '$true' : '$false'})
-`
-    try {
-      const b64 = Buffer.from(psScript, 'utf16le').toString('base64')
-      execSync(`powershell.exe -NoProfile -NonInteractive -EncodedCommand ${b64}`, { stdio: 'ignore' })
-    } catch {
-      chromeProcess = spawn(chromePath, args, { detached: true, stdio: 'ignore', shell: false })
-      chromeProcess.unref()
-    }
-  } else {
-    chromeProcess = spawn(chromePath, args, { detached: true, stdio: 'ignore', shell: false })
-    chromeProcess.unref()
-  }
+  chromeProcess = spawn(chromePath, args, { detached: true, stdio: 'ignore', shell: false })
+  chromeProcess.unref()
 
   await waitForDebugPort(20000, debugPort)
 }
@@ -842,6 +808,19 @@ function hasArenaDirectChatContentScript(manifest: Record<string, unknown> | nul
   return directChat && conversations
 }
 
+function hasUseAICompactComposerSupport(manifest: Record<string, unknown> | null): boolean {
+  if (manifest?.version_name !== USEAI_COMPACT_EXTENSION_MARKER) return false
+  const contentScripts = manifest.content_scripts
+  if (!Array.isArray(contentScripts)) return false
+  const matches = contentScripts.flatMap(script =>
+    script && typeof script === 'object' &&
+    Array.isArray((script as { matches?: unknown }).matches)
+      ? (script as { matches: string[] }).matches
+      : [],
+  )
+  return matches.includes('*://use.ai/*')
+}
+
 export interface ExistingSAExtensionContext {
   extensionId: string
   requiresPageReload: boolean
@@ -850,6 +829,7 @@ export interface ExistingSAExtensionContext {
 export async function findExistingSAExtensionContext(
   debugPort: number,
   platformId?: string,
+  preferredExtensionId?: string,
 ): Promise<ExistingSAExtensionContext | null> {
   const platform = platformId ? getWebPlatformById(platformId) : undefined
   if (platformId && !platform) {
@@ -875,12 +855,19 @@ export async function findExistingSAExtensionContext(
   const cdp = new CDPConnection(debugPort)
   try {
     await cdp.connect(page.id)
-    const executionContexts = (await cdp.listExecutionContexts()).filter(context => {
+    let executionContexts = (await cdp.listExecutionContexts()).filter(context => {
       if (!context.origin?.startsWith('chrome-extension://')) return false
       const extensionId = context.origin.slice('chrome-extension://'.length).split('/')[0]
       return /^[a-p]{32}$/.test(extensionId) &&
         (extensionId === SA_EXTENSION_ID || context.name?.toLowerCase().includes('superassistant'))
     })
+    if (preferredExtensionId) {
+      executionContexts = executionContexts.filter(context =>
+        context.origin?.startsWith('chrome-extension://') &&
+        context.origin.slice('chrome-extension://'.length).split('/')[0] === preferredExtensionId,
+      )
+      if (executionContexts.length === 0) return null
+    }
     const extensionIds = new Set(executionContexts.map(context =>
       context.origin!.slice('chrome-extension://'.length).split('/')[0]!,
     ))
@@ -955,7 +942,7 @@ async function waitForSAServiceWorker(
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (await isSAServiceWorkerActive(debugPort, extensionId)) return true
-    await sleep(1000)
+    await sleep(200)
   }
   return false
 }
@@ -975,11 +962,15 @@ async function waitForSAServiceWorker(
  *   1. Chrome FINAL is already running with --remote-debugging-port
  *   2. Connect via WebSocket using /json/version → webSocketDebuggerUrl
  *   3. Send Extensions.loadUnpacked({ path: saDir })
- *   4. Chrome assigns a dynamic extension ID (NOT the CWS ID)
- *   5. The extension persists in the relay profile across restarts
+ *   4. Chrome assigns an extension ID derived only from the folder path (NOT the CWS ID)
+ *   5. The extension is NOT reloaded after a Chrome restart (see the file header): call this
+ *      again on every clean start
  *
- * The dynamic ID is specific to this relay profile and stable across
- * restarts of the same relay dir with the same SA source path.
+ * The ID is a function of the absolute path (see computeUnpackedExtensionId): the same folder
+ * always yields the same ID, another folder yields another ID and another chrome.storage.
+ *
+ * Loading a SECOND folder while another SuperAssistant is still active leaves BOTH loaded
+ * (verified), so callers that pin a build must not do that: see ensurePinnedSAExtension().
  *
  * Returns the extension ID on success, null on failure.
  */
@@ -1044,25 +1035,53 @@ export async function loadSAViaCDP(
   }
 }
 
+export interface EnsureSAExtensionOptions {
+  /**
+   * Frozen SuperAssistant build (SAExtensionCatalog id) this Chrome must run. Omitted or
+   * "default" keeps the historical behaviour: reuse whatever SuperAssistant is active and
+   * otherwise load the global build from prepareSAExtension().
+   */
+  extensionVersion?: string
+}
+
 export async function ensureSAExtensionLoaded(
   debugPort: number,
   platformId?: string,
+  pageNavigationWillFollow = false,
+  options: EnsureSAExtensionOptions = {},
 ): Promise<ExistingSAExtensionContext> {
-  const existingContext = await findExistingSAExtensionContext(debugPort, platformId)
-  if (existingContext) return existingContext
+  const pinnedVersionId = options.extensionVersion?.trim()
+  if (pinnedVersionId && pinnedVersionId !== SA_VERSION_DEFAULT) {
+    return ensurePinnedSAExtension(debugPort, platformId, pageNavigationWillFollow, pinnedVersionId)
+  }
+  const existingContext = pageNavigationWillFollow
+    ? null
+    : await findExistingSAExtensionContext(debugPort, platformId)
+  if (existingContext) {
+    if (platformId !== 'useai') return existingContext
+    const manifest = await getSAServiceWorkerManifest(debugPort, existingContext.extensionId)
+    if (hasUseAICompactComposerSupport(manifest)) return existingContext
+    console.warn(
+      `[ChromeCDP] Existing SuperAssistant extension ${existingContext.extensionId} does not expose ` +
+      'the current Use AI compact-composer build; loading the local compatible build.',
+    )
+  }
 
   if (await isSAServiceWorkerActive(debugPort)) {
     const extensionId = await findSAExtensionId(debugPort)
     if (extensionId) {
-      if (platformId !== 'arena') return { extensionId, requiresPageReload: true }
       const manifest = await getSAServiceWorkerManifest(debugPort, extensionId)
-      if (hasArenaDirectChatContentScript(manifest)) {
+      if (platformId === 'arena' && hasArenaDirectChatContentScript(manifest)) {
         return { extensionId, requiresPageReload: true }
       }
-      console.warn(
-        `[ChromeCDP] Existing SuperAssistant extension ${extensionId} does not expose a verified ` +
-        'Arena Direct Chat content script; loading the local compatible build.',
-      )
+      if (platformId === 'useai' && hasUseAICompactComposerSupport(manifest)) {
+        return { extensionId, requiresPageReload: true }
+      }
+      if (platformId !== 'arena' && platformId !== 'useai') {
+        return { extensionId, requiresPageReload: true }
+      }
+      console.warn(`[ChromeCDP] Existing SuperAssistant extension ${extensionId} does not expose a verified ` +
+        `${platformId === 'arena' ? 'Arena Direct Chat' : 'Use AI compact-composer'} build; loading the local compatible build.`)
     }
   }
 
@@ -1072,7 +1091,7 @@ export async function ensureSAExtensionLoaded(
       'SuperAssistant is not active in this Chrome profile and no local extension build is available to load.',
     )
   }
-  if (platformId === 'arena') {
+  if (platformId === 'arena' || platformId === 'useai') {
     let localManifest: Record<string, unknown> | null = null
     try {
       localManifest = JSON.parse(fs.readFileSync(path.join(saDir, 'manifest.json'), 'utf-8'))
@@ -1082,9 +1101,13 @@ export async function ensureSAExtensionLoaded(
         `${error instanceof Error ? error.message : String(error)}`,
       )
     }
-    if (!hasArenaDirectChatContentScript(localManifest)) {
+    const localPlatformSupport = platformId === 'arena'
+      ? hasArenaDirectChatContentScript(localManifest)
+      : hasUseAICompactComposerSupport(localManifest)
+    if (!localPlatformSupport) {
       throw new Error(
-        `The local SuperAssistant build at "${saDir}" does not include the Arena Direct Chat content script. ` +
+        `The local SuperAssistant build at "${saDir}" does not include the ` +
+        `${platformId === 'arena' ? 'Arena Direct Chat content script' : 'current Use AI compact-composer support'}. ` +
         'Build it with `pnpm --dir chrome-extension/source base-build` before opening this Master Session.',
       )
     }
@@ -1102,13 +1125,97 @@ export async function ensureSAExtensionLoaded(
   return { extensionId, requiresPageReload: true }
 }
 
+function readFrozenSAManifest(version: SAExtensionVersion): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(path.join(version.dir, 'manifest.json'), 'utf-8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Make THIS Chrome run the frozen SuperAssistant build `versionId` (SAExtensionCatalog).
+ *
+ * It never falls back to another build and never swaps an extension that is already running:
+ *   - unknown id, or a build without the platform's content script -> explicit error;
+ *   - a SuperAssistant with the pinned ID is already active -> it is reused;
+ *   - a SuperAssistant of ANOTHER build is active -> explicit error (loading a second folder
+ *     leaves both injecting into the page, and replacing the extension of a live instance is
+ *     not done silently): close the instance and launch it again to change version;
+ *   - none is active (a clean start) -> Extensions.loadUnpacked on the frozen folder.
+ *
+ * Known limit: "active" means a RUNNING service worker (findSAExtensionId reads the /json and
+ * Target.getTargets listings). A SuperAssistant that is loaded but whose service worker is asleep
+ * is not seen, so a pinned load could then leave two builds loaded. A clean Chrome start has none
+ * (the extension does not persist across restarts; see the file header), so the normal path is safe.
+ */
+async function ensurePinnedSAExtension(
+  debugPort: number,
+  platformId: string | undefined,
+  pageNavigationWillFollow: boolean,
+  versionId: string,
+): Promise<ExistingSAExtensionContext> {
+  const version = resolveSAExtensionVersion(versionId)
+  const manifest = readFrozenSAManifest(version)
+  if (platformId === 'arena' && !hasArenaDirectChatContentScript(manifest)) {
+    throw new Error(
+      `La versión de extensión "${version.id}" no incluye el content script de Arena Direct Chat, ` +
+      'así que no sirve para esta Master Session de Arena. Elige otra versión.',
+    )
+  }
+  if (platformId === 'useai' && !hasUseAICompactComposerSupport(manifest)) {
+    throw new Error(
+      `La versión de extensión "${version.id}" no incluye el compact-composer actual de Use AI, ` +
+      'así que no sirve para esta Master Session de Use AI. Elige otra versión.',
+    )
+  }
+
+  const runningExtensionId = await findSAExtensionId(debugPort)
+  if (runningExtensionId) {
+    if (runningExtensionId !== version.extensionId) {
+      throw new Error(
+        `Esta instancia (Chrome, puerto ${debugPort}) ya ejecuta otra build de SuperAssistant ` +
+        `(${runningExtensionId}) y se pidió la versión "${version.id}" (${version.extensionId}). ` +
+        'No se reemplaza una extensión en uso ni se cargan dos a la vez: cierra la instancia y ' +
+        'vuelve a lanzarla para cambiar de versión.',
+      )
+    }
+    const existingContext = pageNavigationWillFollow
+      ? null
+      : await findExistingSAExtensionContext(debugPort, platformId, version.extensionId)
+    return existingContext ?? { extensionId: runningExtensionId, requiresPageReload: true }
+  }
+
+  const extensionId = await loadSAViaCDP(debugPort, version.dir)
+  if (!extensionId) {
+    throw new Error(
+      `No se pudo cargar la versión de extensión "${version.id}" (${version.dir}) en Chrome, puerto ${debugPort}.`,
+    )
+  }
+  if (extensionId !== version.extensionId) {
+    console.warn(
+      `[ChromeCDP] Chrome asignó el ID ${extensionId} a la versión "${version.id}"; ` +
+      `se esperaba ${version.extensionId}.`,
+    )
+  }
+  if (!(await waitForSAServiceWorker(20_000, debugPort, extensionId))) {
+    throw new Error(
+      `El service worker de la versión de extensión "${version.id}" (${extensionId}) no arrancó en el puerto ${debugPort}.`,
+    )
+  }
+  return { extensionId, requiresPageReload: true }
+}
+
 /**
  * @deprecated Use loadSAViaCDP() instead. This is kept only for backward
  * compatibility with any callers that reference it by name.
  *
  * The old warning stating that Extensions.loadUnpacked "does not work" over
- * WebSocket was empirically disproven: the extension loads correctly, persists
- * across restarts, and the Service Worker activates. See loadSAViaCDP docs.
+ * WebSocket was empirically disproven: the extension loads correctly and the
+ * Service Worker activates (it does not persist across restarts; see loadSAViaCDP docs).
  */
 export async function loadUnpackedViaBrowserCDP(
   debugPort: number,
@@ -1175,7 +1282,7 @@ export async function verifyRelayPageReady(
         /* proceeding to wait loop */
       }
     }
-    await sleep(2000)
+    await sleep(300)
 
     const deadline = Date.now() + 20000
     while (Date.now() < deadline) {
@@ -1197,7 +1304,7 @@ export async function verifyRelayPageReady(
       } catch {
         /* page may be navigating */
       }
-      await sleep(2000)
+      await sleep(500)
     }
 
     console.warn(
@@ -1229,7 +1336,7 @@ async function waitForDebugPort(timeoutMs: number, debugPort: number = DEBUG_POR
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (await isDebugPortActive(debugPort)) return
-    await sleep(500)
+    await sleep(150)
   }
   throw new Error(
     `Chrome debug port ${debugPort} not available after ${timeoutMs}ms. ` +
@@ -1450,12 +1557,16 @@ export class CDPConnection {
       isLoggedIn = (await this.evaluate(`
         !!document.querySelector('[data-testid="composer-input"]')
       `)) === true
+    } else if (/^https?:\/\/(?:www\.)?use\.ai(?:\/|$)/i.test(url)) {
+      platform = 'useai'
+      // The public Use AI page exposes a composer to guests; it does not verify sign-in.
+      isLoggedIn = false
     } else if (url.includes('arena.ai')) {
       platform = 'arena'
       isLoggedIn = (await this.evaluate(`
         (/^\\/c\\/[^/]+$/.test(location.pathname.replace(/\\/+$/, '')) ||
           location.pathname.replace(/\\/+$/, '') === '/text/direct') &&
-          !!document.querySelector('form textarea[name="message"]')
+          !!document.querySelector(${JSON.stringify(ARENA_COMPOSER_SELECTOR)})
       `)) === true
     } else if (url.includes('chat.z.ai')) {
       platform = 'zai'
@@ -1571,7 +1682,7 @@ export async function restartChromeWithDebugPort(
   profileDir?: string,
 ): Promise<void> {
   // launchChrome handles close + relay dir + sync + launch
-  return launchChrome(url, profileDir)
+  await launchChrome(url, profileDir)
 }
 
 export { DEBUG_PORT }
@@ -1601,7 +1712,7 @@ export function prepareSAExtension(): string | null {
   const manifestDst = path.join(SA_RELAY_DIR, 'manifest.json')
   if (fs.existsSync(manifestDst)) return SA_RELAY_DIR
 
-  copyDirRecursive(saSource, SA_RELAY_DIR)
+  fs.cpSync(saSource, SA_RELAY_DIR, { recursive: true })
 
   const metaDir = path.join(SA_RELAY_DIR, '_metadata')
   if (fs.existsSync(metaDir)) {

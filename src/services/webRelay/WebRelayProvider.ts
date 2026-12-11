@@ -183,12 +183,18 @@ async function configureSAForMCP(
       const pageWs = new WebSocket(page.webSocketDebuggerUrl)
       await new Promise<void>((r, j) => { pageWs.on('open', r); pageWs.on('error', j); setTimeout(j, 5000) })
 
+      let saContextId: number | null = null
       if (reloadBeforeConfiguration) {
-        await enablePageEvents(pageWs, selectedPlatformId)
-        await waitForPageReloadReady(pageWs, selectedPlatformId)
+        saContextId = await waitForSAExecutionContext(pageWs, extensionId, 3_500, selectedPlatformId)
+        if (!saContextId) {
+          await enablePageEvents(pageWs, selectedPlatformId)
+          await waitForPageReloadReady(pageWs, selectedPlatformId)
+        }
       }
 
-      const saContextId = await waitForSAExecutionContext(pageWs, extensionId, 15_000, selectedPlatformId)
+      if (!saContextId) {
+        saContextId = await waitForSAExecutionContext(pageWs, extensionId, 15_000, selectedPlatformId)
+      }
 
       if (saContextId) {
         const serverConfigUpdated = await new Promise<boolean>((resolve, reject) => {
@@ -444,22 +450,10 @@ async function configureSAAutomationPreferences(
       configureControls: () => verifySAAutomationControls(pageWs, platformId, contextId, true),
       waitForConnection: () => waitForSAInstanceConnection(pageWs, contextId, debugPort),
       waitForComposerControl: () => waitForCompactComposerButton(pageWs, platformId),
-      composerControlIsPrerequisite: platformId === 'arena',
+      composerControlIsPrerequisite: platformId === 'arena' || platformId === 'useai',
     },
   )
 
-  await enablePageEvents(pageWs, platformId)
-  await waitForPageReloadReady(pageWs, platformId)
-  const reloadedSaContextId = await waitForSAExecutionContext(pageWs, extensionId, 15_000, platformId)
-  if (reloadedSaContextId === null) {
-    pageWs.close()
-    throw new Error(
-      `SuperAssistant execution context did not return on the ${platformId} page after reload.`,
-    )
-  }
-  await waitForSAInstanceConnection(pageWs, reloadedSaContextId, debugPort)
-  await waitForCompactComposerButton(pageWs, platformId)
-  await verifySAAutomationControls(pageWs, platformId, reloadedSaContextId, false)
   await waitForSAPluginRegistry(debugPort, platformId, extensionId, targetId)
   return true
 }
@@ -680,7 +674,7 @@ export async function waitForPageReloadReady(
   })
 }
 
-async function verifySAAutomationControls(
+export async function verifySAAutomationControls(
   pageWs: WebSocket,
   platformId: string,
   contextId: number,
@@ -742,16 +736,38 @@ async function verifySAAutomationControls(
     })
   }
 
-  await runSAStartupAutomationControls(evaluate, { platformId, configure, timeoutMs })
+  await runSAStartupAutomationControls(evaluate, {
+    platformId,
+    configure,
+    timeoutMs,
+    skipPanelOpenWhenPersistedValid: true,
+  })
 }
 
-async function waitForCompactComposerButton(
+/**
+ * A check that gets no timely answer says something about the page (busy or
+ * navigating), not about the launch: only the overall deadline ends the wait.
+ */
+class CompactComposerCheckTimeoutError extends Error {}
+
+function isTransientCompactComposerCheckError(error: unknown): boolean {
+  if (error instanceof CompactComposerCheckTimeoutError) return true
+  const message = error instanceof Error ? error.message : String(error)
+  return /Cannot find context with specified id|Execution context was destroyed|Inspected target navigated or closed/i
+    .test(message)
+}
+
+export async function waitForCompactComposerButton(
   pageWs: WebSocket,
   platformId: string,
   timeoutMs = platformId === 'arena' ? 180_000 : 30_000,
+  { checkTimeoutMs = 3000, pollIntervalMs = 500 }: { checkTimeoutMs?: number; pollIntervalMs?: number } = {},
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs
   let requestId = 204
+  let slowChecks = 0
+  let answeredChecks = 0
+  let lastSlowCheck: string | undefined
   let lastState: {
     readyState: string
     visibilityState: string
@@ -764,12 +780,18 @@ async function waitForCompactComposerButton(
   } | undefined
 
   while (Date.now() < deadline) {
-    const state = await new Promise<typeof lastState>((resolve, reject) => {
+    // After each slow answer the next check gets more time (up to 5x the base),
+    // so a busy page can finish one without the launch being aborted.
+    const currentCheckTimeoutMs = Math.min(
+      checkTimeoutMs * Math.min(slowChecks + 1, 5),
+      Math.max(deadline - Date.now(), checkTimeoutMs),
+    )
+    const outcome = await new Promise<typeof lastState>((resolve, reject) => {
       const id = requestId++
       const timeout = setTimeout(() => {
         pageWs.off('message', handler)
-        reject(new Error('Timed out while checking the compact SuperAssistant composer button'))
-      }, 3000)
+        reject(new CompactComposerCheckTimeoutError('Timed out while checking the compact SuperAssistant composer button'))
+      }, currentCheckTimeoutMs)
       const handler = (data: any) => {
         try {
           const message = JSON.parse(data.toString())
@@ -796,16 +818,34 @@ async function waitForCompactComposerButton(
           expression: SA_COMPOSER_READINESS_SCRIPT,
         },
       }))
-    })
+    }).then(
+      value => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    )
 
+    if (!outcome.ok) {
+      // Anything but a slow answer or a context lost to navigation is permanent: fail now.
+      if (!isTransientCompactComposerCheckError(outcome.error)) throw outcome.error
+      slowChecks++
+      lastSlowCheck = outcome.error instanceof Error ? outcome.error.message : String(outcome.error)
+      await sleep(pollIntervalMs)
+      continue
+    }
+
+    const state = outcome.value
+    answeredChecks++
     if (isSACompactComposerReady(platformId, state)) return
     if (state) lastState = state
-    await sleep(500)
+    await sleep(pollIntervalMs)
   }
 
   throw new Error(
     `SuperAssistant compact composer control was not ready on the ${platformId} page within ${timeoutMs}ms. ` +
     `Last observed state: ${JSON.stringify(lastState ?? { ready: false })}. ` +
+    (slowChecks > 0
+      ? `The page gave no timely answer to ${slowChecks} of ${slowChecks + answeredChecks} checks ` +
+        `(busy or navigating instance; last: ${lastSlowCheck}). `
+      : '') +
     'The agent will not be marked ready without its compact interface.',
   )
 }
@@ -839,7 +879,7 @@ export async function prepareSAAgentForWebRelay(
   }
 
   const extension = extensionId
-    ? await findExistingSAExtensionContext(debugPort, platformId) ?? {
+    ? await findExistingSAExtensionContext(debugPort, platformId, extensionId) ?? {
       extensionId,
       requiresPageReload: true,
     }
@@ -1553,13 +1593,13 @@ async function handleCDPModeWithAccess(
     }
 
     // Execute tools
-    const results: Array<{name: string, output: string, isError: boolean}> = []
+    const results: Array<{id: string, name: string, output: string, isError: boolean}> = []
     for (const call of pendingCalls) {
       // Scope de-duplication to THIS instance. Without the third argument the
       // dedup map is shared across every agent in the process, so agent A's
       // `Bash` call would suppress agent B's identical one.
       const result = await executeToolCall(call, webTools as any[], instance.instanceId)
-      results.push({ name: result.name, output: result.output, isError: result.isError })
+      results.push({ id: result.id, name: result.name, output: result.output, isError: result.isError })
     }
 
     // Inject results
@@ -1833,10 +1873,17 @@ export function getWebConversationIdFromUrl(platformId: string, pageUrl: string)
     qwen: ['c', 'chat'],
     chathub: ['chat'],
     claude: ['chat'],
+    useai: ['chat'],
     zai: ['c', 'chat'],
     aistudio: ['prompts'],
+    arena: ['c', 'chat'],
   }
   const routeTokens = new Set(Object.values(routeSegments).flat())
+  if (platformId === 'useai') {
+    const projectIndex = segments.lastIndexOf('project')
+    const projectChatId = projectIndex >= 0 ? segments[projectIndex + 2] : undefined
+    if (projectChatId && !routeTokens.has(projectChatId)) return projectChatId
+  }
   const id = routeSegments[platformId]
     ?.map(route => {
       const index = segments.lastIndexOf(route)
@@ -1845,6 +1892,7 @@ export function getWebConversationIdFromUrl(platformId: string, pageUrl: string)
     })
     .find(value => value && value !== 'new_chat' && value !== 'new')
   if (id) return id
+  if (platformId === 'useai') return 'new'
   if (platformId === 'chatgpt' || platformId === 'aistudio') return 'new'
   return 'main'
 }

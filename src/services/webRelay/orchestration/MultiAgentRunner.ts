@@ -261,7 +261,7 @@ async function findPidOnPort(port: number): Promise<number | null> {
       const out = execSync('netstat -ano -p tcp', { encoding: 'utf8', timeout: 10000 })
       for (const rawLine of out.split('\n')) {
         const line = rawLine.trim()
-        if (!line.includes(':' + port) || !line.includes('LISTENING')) continue
+        if (!line.includes(':' + port) || (!line.includes('LISTENING') && !line.includes('ESCUCHANDO'))) continue
         const parts = line.split(/\s+/)
         if (parts[1]?.endsWith(':' + port)) {
           const pid = parseInt(parts[parts.length - 1]!, 10)
@@ -340,7 +340,46 @@ async function killByPort(debugPort: number, instanceId: string): Promise<void> 
     return
   }
 
-  // Step 4: Kill with PID targeting
+  // Step 4: Attempt graceful CDP Browser.close first so the window closes immediately, then kill with PID targeting
+  try {
+    const res = await fetch(`http://127.0.0.1:${debugPort}/json/version`, {
+      signal: AbortSignal.timeout(1200),
+    })
+    if (res.ok) {
+      const data = await res.json() as { webSocketDebuggerUrl?: string }
+      if (data.webSocketDebuggerUrl) {
+        await new Promise<void>((resolve) => {
+          const ws = new WebSocket(data.webSocketDebuggerUrl!)
+          const timer = setTimeout(() => {
+            try { ws.close() } catch { /* ignore */ }
+            resolve()
+          }, 1200)
+          ws.addEventListener('open', () => {
+            try {
+              ws.send(JSON.stringify({ id: 1, method: 'Browser.close', params: {} }))
+            } catch {
+              clearTimeout(timer)
+              resolve()
+            }
+          })
+          ws.addEventListener('message', () => {
+            clearTimeout(timer)
+            try { ws.close() } catch { /* ignore */ }
+            resolve()
+          })
+          ws.addEventListener('error', () => {
+            clearTimeout(timer)
+            resolve()
+          })
+          ws.addEventListener('close', () => {
+            clearTimeout(timer)
+            resolve()
+          })
+        })
+      }
+    }
+  } catch { /* best effort before taskkill */ }
+
   console.log(`[MultiAgentRunner] killByPort(${debugPort}) executing taskkill on PID ${pid}...`)
   try {
     const { execSync } = await import('child_process')
@@ -359,7 +398,7 @@ async function killByPort(debugPort: number, instanceId: string): Promise<void> 
       console.log(`[MultiAgentRunner] killByPort(${debugPort}) port confirmed inactive`)
       return
     }
-    await sleep(500)
+    await sleep(300)
   }
   console.warn(`[MultiAgentRunner] killByPort(${debugPort}) port still active after wait`)
 }
@@ -376,7 +415,7 @@ async function isOwnedChromeInstance(
     const output = process.platform === 'win32'
       ? execSync(
         `powershell.exe -NoProfile -NonInteractive -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}').CommandLine"`,
-        { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] },
+        { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] },
       )
       : execSync(`ps -p ${pid} -o args=`, {
         encoding: 'utf8',
@@ -940,7 +979,7 @@ async function startAgentImpl(agentId: string): Promise<AgentState> {
     const isTest = process.env.NODE_ENV === 'test' || typeof (globalThis as any).describe === 'function' || !!process.env.BUN_TEST
 
     if (record.config.sessionMode === 'authenticated' && !isTest) {
-      if (webInstance.platformId !== 'chatgpt' && webInstance.platformId !== 'claude') {
+      if (webInstance.platformId !== 'chatgpt' && webInstance.platformId !== 'claude' && webInstance.platformId !== 'arena') {
         transitionAgent(agentId, 'error', {
           error: `Authenticated sessions are not supported for "${webInstance.platformId}".`,
         })
@@ -968,7 +1007,7 @@ async function startAgentImpl(agentId: string): Promise<AgentState> {
       // Layered authentication verification
       const authResult = webInstance.platformId === 'claude'
         ? await verifyClaudeAuth(webInstance.debugPort, { timeoutMs: 25000 })
-        : await verifyChatGPTAuth(webInstance.debugPort, { timeoutMs: 25000 })
+        : webInstance.platformId === 'arena' ? { status: 'authenticated' as const, reason: 'cookie arena-auth-prod-v1 verificada en el relay durante la transferencia' } : await verifyChatGPTAuth(webInstance.debugPort, { timeoutMs: 25000 })
       if (authResult.status !== 'authenticated') {
         transitionAgent(agentId, 'error', {
           error: `${platform.name} authentication verification failed (${authResult.status}): ${authResult.reason}`,

@@ -144,6 +144,39 @@ export const WEBSITE_CONFIGS: Array<{
       },
     },
     {
+      urlPattern: 'use.ai',
+      config: {
+        targetSelectors: [
+          'pre',
+          'code',
+          '[data-message-role="assistant"]:not(:has(pre, code))',
+          '[data-role="assistant"]:not(:has(pre, code))',
+          '[data-testid*="assistant-message"]:not(:has(pre, code))',
+          '[data-testid*="model-response"]:not(:has(pre, code))',
+          '[data-testid*="response"]:not(:has(pre, code))',
+          '[class*="model-response"]:not(:has(pre, code))',
+          '[class*="assistant-message"]:not(:has(pre, code))',
+          '[class*="assistantMessage"]:not(:has(pre, code))',
+          '[class*="response-container"]:not(:has(pre, code))',
+          '[class*="response-content"]:not(:has(pre, code))',
+        ],
+        streamingContainerSelectors: [
+          'pre',
+          'code',
+          '[data-message-role="assistant"]',
+          '[data-role="assistant"]',
+          '[data-testid*="assistant-message"]',
+          '[data-testid*="model-response"]',
+          '[data-testid*="response"]',
+          '[class*="model-response"]',
+          '[class*="assistant-message"]',
+          '[class*="assistantMessage"]',
+          '[class*="response-container"]',
+          '[class*="response-content"]',
+        ],
+      },
+    },
+    {
       urlPattern: 'kagi.com',
       config: {
         targetSelectors: ['.content pre', '.codehilite', 'pre'],
@@ -220,6 +253,14 @@ export const WEBSITE_CONFIGS: Array<{
         useCodeMirrorExtraction: true
       },
     },
+    {
+      urlPattern: 'arena.ai',
+      config: {
+        targetSelectors: ['pre'],
+        streamingContainerSelectors: ['pre'],
+        function_result_selector: ['div.bg-surface-raised div.prose'],
+      },
+    },
     // Add more website-specific configurations as needed
     // Example:
     // {
@@ -235,8 +276,7 @@ export const WEBSITE_CONFIGS: Array<{
  * Gets the appropriate configuration based on the current URL
  * @returns The merged configuration with website-specific overrides applied if applicable
  */
-export function getConfig(): FunctionCallRendererConfig {
-  const currentUrl = window.location.href;
+export function getConfig(currentUrl: string = window.location.href): FunctionCallRendererConfig {
   let config = { ...DEFAULT_CONFIG };
 
   // Check if any website-specific config applies

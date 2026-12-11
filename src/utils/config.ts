@@ -33,7 +33,7 @@ import { getManagedFilePath } from './settings/managedPath.js'
 import type { ThemeSetting } from './theme.js'
 import { PRIMARY_PROJECT_INSTRUCTION_FILE } from './projectInstructions.js'
 
-export type McpExecutionMode = 'api' | 'web' | 'auto' | 'local'
+export type McpExecutionMode = 'api' | 'web' | 'auto' | 'local' | 'headless'
 export const DEFAULT_MCP_EXECUTION_MODE: McpExecutionMode = 'api'
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -143,6 +143,12 @@ export type ProjectConfig = {
   selectedWebPlatform?: string
   /** Gemini model used by Sentinel chat in the composer. */
   sentinelModel?: string
+  /** Which inference brain Sentinel uses in Workspace: Gemini API, a Web instance, or a Local instance. */
+  sentinelBrain?: 'api' | 'web' | 'local'
+  /** Specific instance acting as Sentinel brain when sentinelBrain is web or local. */
+  sentinelTargetInstanceId?: string
+  /** Conversation ID used when Sentinel's brain is a local instance such as Antigravity. */
+  sentinelLocalConversationId?: string
   /** Agent pool prepared before Web Relay accepts chat input. */
   webRelayAgentIds?: string[]
   /** Master Sessions explicitly prepared with SuperAssistant as Workspace workers. */
@@ -166,7 +172,15 @@ export type ProjectConfig = {
   /** Whether Workspace tasks are planned and reviewed by an orchestrator. */
   webRelayCoordinationEnabled?: boolean
   /** Orchestrator inference provider; independent of MCP tool execution mode. */
-  webRelayOrchestratorBrain?: 'api' | 'web'
+  webRelayOrchestratorBrain?: 'api' | 'web' | 'local'
+  /** Gemini model used when webRelayOrchestratorBrain is 'api'. */
+  webRelayOrchestratorModel?: string
+  /** Verified Antigravity instance/chat/model that acts as coordinator when webRelayOrchestratorBrain is 'local'. */
+  webRelayLocalCoordinator?: {
+    instanceId: string
+    conversationId: string
+    model: string
+  }
   /** Session mode for each configured Web Relay agent; contains no credentials. */
   webRelayAgentProfiles?: Array<{
     agentId: string
@@ -1280,7 +1294,7 @@ function saveConfigWithLock<A extends object>(
     const startTime = Date.now()
     release = lockfile.lockSync(file, {
       lockfilePath: lockFilePath,
-      onCompromised: err => {
+      onCompromised: (err: unknown) => {
         // Default onCompromised throws from a setTimeout callback, which
         // becomes an unhandled exception. Log instead -- the lock being
         // stolen (e.g. after a 10s event-loop stall) is recoverable.

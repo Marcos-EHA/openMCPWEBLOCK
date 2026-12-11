@@ -25,6 +25,7 @@ const manifest = {
         },
     },
     version: packageJson.version,
+    version_name: 'OpenMCPWEBLOCK Use AI compact composer v1',
     description: 'MCP SuperAssistant',
     host_permissions: [
         'http://localhost/*',
@@ -33,6 +34,8 @@ const manifest = {
         '*://*.chat.openai.com/*',
         '*://*.chatgpt.com/*',
         '*://*.claude.ai/*',
+        '*://use.ai/*',
+        '*://*.use.ai/*',
         '*://arena.ai/*',
         '*://*.grok.com/*',
         '*://*.x.com/*',
@@ -94,7 +97,13 @@ const manifest = {
             js: ['content/index.iife.js'],
             run_at: 'document_idle',
         },
-        // Arena Direct Chat and conversation routes; do not inject into Battle or Side by Side.
+        // Use AI chat composer and MCP integration.
+        {
+            matches: ['*://use.ai/*', '*://*.use.ai/*'],
+            js: ['content/index.iife.js'],
+            run_at: 'document_idle',
+        },
+        // Arena Direct Chat integration; do not inject into Battle or Side by Side routes.
         {
             matches: ['*://arena.ai/text/direct*', '*://arena.ai/c/*'],
             js: ['content/index.iife.js'],

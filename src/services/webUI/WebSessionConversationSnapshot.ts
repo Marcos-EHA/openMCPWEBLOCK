@@ -6,6 +6,11 @@
 // @ts-ignore — ws types are not installed in this project
 import { WebSocket } from 'ws'
 import { getWebPlatformById } from '../../utils/webPlatforms.js'
+import {
+  ARENA_CONVERSATION_EXTRACTOR,
+  SIDEBAR_CONVERSATIONS_EXTRACTOR,
+  extractConversationViaCdpDom,
+} from './ArenaConversationExtractor.js'
 import { CLAUDE_CONVERSATION_EXTRACTOR } from './ClaudeConversationExtractor.js'
 import { isCaptureCut } from './WebSessionCaptureLimits.js'
 
@@ -14,11 +19,19 @@ export interface ConversationMessage {
   text: string
 }
 
+export interface DiscoveredWebConversation {
+  conversationId: string
+  conversationUrl: string
+  title: string
+  active?: boolean
+}
+
 /** A single browser tab's conversation data */
 export interface TabConversation {
   tabUrl: string
   tabTitle: string
   messages: ConversationMessage[]
+  discoveredConversations?: DiscoveredWebConversation[]
 }
 
 export interface ConversationSnapshot {
@@ -34,6 +47,8 @@ export interface ConversationSnapshot {
   truncated: boolean
   /** All platform tabs found in the browser (undefined on legacy persisted snapshots) */
   tabs?: TabConversation[]
+  /** Conversations discovered in the browser sidebar/history list */
+  discoveredConversations?: DiscoveredWebConversation[]
 }
 
 export interface SnapshotConversationMatch {
@@ -83,6 +98,45 @@ export function resolveSnapshotConversation(
 
 // JS expressions to extract ALL visible conversation messages from each platform.
 // Returns JSON array of {role, text} objects.
+export const USEAI_CONVERSATION_EXTRACTOR = `(function() {
+  var root = document.querySelector('main') || document.body;
+  if (!root) return JSON.stringify([]);
+  var candidates = root.querySelectorAll([
+    '[data-message-role="user"]',
+    '[data-message-role="assistant"]',
+    '[data-role="user"]',
+    '[data-role="assistant"]',
+    '[data-testid*="user-message"]',
+    '[data-testid*="assistant-message"]',
+    '[data-testid*="model-response"]',
+    '[class*="user-message"]',
+    '[class*="assistant-message"]',
+    '[class*="userMessage"]',
+    '[class*="assistantMessage"]'
+  ].join(', '));
+  var messages = [];
+  for (var node of candidates) {
+    var roleValue = [
+      node.getAttribute('data-message-role'),
+      node.getAttribute('data-role'),
+      node.getAttribute('data-testid'),
+      typeof node.className === 'string' ? node.className : ''
+    ].filter(Boolean).join(' ').toLowerCase();
+    var role = /(^|[\\s_-])(user|human)(message)?([\\s_-]|$)/.test(roleValue)
+      ? 'user'
+      : /assistant|model-response/.test(roleValue)
+        ? 'assistant'
+        : null;
+    if (!role) continue;
+    var text = (node.innerText || '').trim();
+    if (!text) continue;
+    var previous = messages[messages.length - 1];
+    if (previous && previous.role === role && previous.text === text) continue;
+    messages.push({ role: role, text: text.slice(0, 3000) });
+  }
+  return JSON.stringify(messages.slice(-30));
+})()`
+
 const CONVERSATION_EXTRACTORS: Record<string, string> = {
   chatgpt: `(function() {
     var messages = [];
@@ -115,6 +169,10 @@ const CONVERSATION_EXTRACTORS: Record<string, string> = {
   })()`,
 
   claude: CLAUDE_CONVERSATION_EXTRACTOR,
+
+  useai: USEAI_CONVERSATION_EXTRACTOR,
+
+  arena: ARENA_CONVERSATION_EXTRACTOR,
 
   zai: `(function() {
     var messages = [];
@@ -152,8 +210,16 @@ const CONVERSATION_EXTRACTORS: Record<string, string> = {
 async function extractFromSingleTab(
   wsUrl: string,
   platformId: string,
+  options?: {
+    browserWsUrl?: string
+    targetId?: string
+    fallbackUrl?: string
+    fallbackTitle?: string
+  },
 ): Promise<TabConversation> {
-  const ws: WebSocket = new WebSocket(wsUrl)
+  const connectUrl = options?.browserWsUrl && options?.targetId ? options.browserWsUrl : wsUrl
+  const ws: WebSocket = new WebSocket(connectUrl)
+  let attachedSessionId: string | undefined
   try {
     await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error('CDP connection timed out')), 5000)
@@ -179,20 +245,21 @@ async function extractFromSingleTab(
       } catch { /* ignore */ }
     })
 
-    const evaluate = (expression: string): Promise<any> => {
+    const sendCdp = (method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = 8000): Promise<any> => {
       const id = nextId++
       return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject })
         ws.send(JSON.stringify({
           id,
-          method: 'Runtime.evaluate',
-          params: { expression, returnByValue: true },
+          method,
+          params,
+          ...(sessionId ? { sessionId } : {}),
         }))
         const timeout = setTimeout(() => {
           if (!pending.has(id)) return
           pending.delete(id)
-          reject(new Error('CDP evaluate timed out'))
-        }, 10000)
+          reject(new Error(`CDP ${method} timed out`))
+        }, timeoutMs)
         const originalResolve = pending.get(id)!.resolve
         pending.get(id)!.resolve = value => { clearTimeout(timeout); originalResolve(value) }
         const originalReject = pending.get(id)!.reject
@@ -200,26 +267,46 @@ async function extractFromSingleTab(
       })
     }
 
-    // Get page title
-    const titleResult = await evaluate('document.title')
-    const tabTitle = typeof titleResult?.result?.value === 'string'
-      ? titleResult.result.value
-      : ''
+    let domAwake = true
+    if (options?.browserWsUrl && options?.targetId && connectUrl === options.browserWsUrl) {
+      const attachRes = await sendCdp('Target.attachToTarget', { targetId: options.targetId, flatten: true }, undefined, 4000)
+      if (typeof attachRes?.sessionId === 'string' && attachRes.sessionId) {
+        attachedSessionId = attachRes.sessionId
+      }
+      // Wake Blink renderer scheduling on occluded/minimized windows (visibilityState === 'hidden')
+      try {
+        await sendCdp('DOM.getDocument', { depth: 1 }, attachedSessionId, 800)
+      } catch {
+        domAwake = false
+      }
+    }
 
-    // Get page URL
-    const urlResult = await evaluate('location.href')
-    const tabUrl = typeof urlResult?.result?.value === 'string'
-      ? urlResult.result.value
-      : ''
+    const evaluate = (expression: string, timeoutMs = 2500): Promise<any> =>
+      sendCdp('Runtime.evaluate', { expression, returnByValue: true }, attachedSessionId, timeoutMs)
 
-    // Extract conversation messages
+    // Get page title & URL (use /json/list values when provided to avoid extra V8 round-trips)
+    let tabTitle = options?.fallbackTitle || ''
+    if (!tabTitle) {
+      const titleResult = await evaluate('document.title', 1500)
+      tabTitle = typeof titleResult?.result?.value === 'string' ? titleResult.result.value : ''
+    }
+
+    let tabUrl = options?.fallbackUrl || ''
+    if (!tabUrl) {
+      const urlResult = await evaluate('location.href', 1500)
+      tabUrl = typeof urlResult?.result?.value === 'string' ? urlResult.result.value : ''
+    }
+
+    // Extract conversation messages & sidebar links
     const extractor = CONVERSATION_EXTRACTORS[platformId]
     if (!extractor) throw new Error(`No hay un extractor de conversación implementado para ${platformId}.`)
-    const messagesResult = await evaluate(extractor)
     const messages: ConversationMessage[] = []
+    const discoveredConversations: DiscoveredWebConversation[] = []
 
-    if (typeof messagesResult?.result?.value === 'string') {
-      try {
+    let v8TimedOut = false
+    try {
+      const messagesResult = await evaluate(extractor, domAwake ? 2000 : 1400)
+      if (typeof messagesResult?.result?.value === 'string') {
         const parsed = JSON.parse(messagesResult.result.value) as Array<{
           role?: unknown
           text?: unknown
@@ -229,11 +316,81 @@ async function extractFromSingleTab(
             messages.push({ role: msg.role, text: msg.text })
           }
         }
-      } catch { /* parse failure — return empty */ }
+      }
+    } catch {
+      v8TimedOut = true
     }
 
-    return { tabUrl, tabTitle, messages }
+    // Extract sidebar/history conversation links when available (skip V8 call if V8 already timed out)
+    if (!v8TimedOut) {
+      try {
+        const sidebarResult = await evaluate(SIDEBAR_CONVERSATIONS_EXTRACTOR, 1200)
+        if (typeof sidebarResult?.result?.value === 'string') {
+          const parsedSidebar = JSON.parse(sidebarResult.result.value) as Array<{
+            conversationId?: unknown
+            conversationUrl?: unknown
+            title?: unknown
+            active?: unknown
+          }>
+          for (const item of parsedSidebar) {
+            if (typeof item.conversationId === 'string' && item.conversationId.trim() && typeof item.conversationUrl === 'string') {
+              discoveredConversations.push({
+                conversationId: item.conversationId.trim(),
+                conversationUrl: item.conversationUrl.trim(),
+                title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : item.conversationId.trim(),
+                active: item.active === true,
+              })
+            }
+          }
+        }
+      } catch { /* non-fatal */ }
+    }
+
+    // Native Blink C++ DOM fallback when DOM agent is responsive but V8 expression returned empty
+    if (messages.length === 0 && domAwake) {
+      try {
+        const domFallback = await extractConversationViaCdpDom(sendCdp, attachedSessionId, tabUrl)
+        if (messages.length === 0 && domFallback.messages.length > 0) {
+          messages.push(...domFallback.messages)
+        }
+        if (discoveredConversations.length === 0 && domFallback.discoveredConversations.length > 0) {
+          discoveredConversations.push(...domFallback.discoveredConversations)
+        }
+      } catch { /* non-fatal */ }
+    }
+
+    // Arena (and some SPA states) uses a generic document.title; prefer active sidebar title or first user prompt
+    const isGenericTitle = !tabTitle.trim() || /^(\(\d+\)\s*)?Arena\s*\|\s*Benchmark/i.test(tabTitle.trim())
+    if (isGenericTitle) {
+      const matchedSidebar = discoveredConversations.find(item =>
+        item.active || (tabUrl && tabUrl.includes(item.conversationId))
+      )
+      if (matchedSidebar?.title) {
+        tabTitle = matchedSidebar.title
+      } else {
+        const firstUserMsg = messages.find(m => m.role === 'user' && m.text.trim())
+        if (firstUserMsg) {
+          tabTitle = firstUserMsg.text.trim().replace(/\s+/g, ' ').slice(0, 80)
+        }
+      }
+    }
+
+    return {
+      tabUrl,
+      tabTitle,
+      messages,
+      ...(discoveredConversations.length ? { discoveredConversations } : {}),
+    }
   } finally {
+    if (attachedSessionId) {
+      try {
+        ws.send(JSON.stringify({
+          id: 999999,
+          method: 'Target.detachFromTarget',
+          params: { sessionId: attachedSessionId },
+        }))
+      } catch { /* ignore */ }
+    }
     ws.close()
   }
 }
@@ -257,13 +414,22 @@ export async function captureWebConversationSnapshot(
     throw new Error(`No hay un extractor de conversación implementado para ${platformId}.`)
   }
 
-  // Discover ALL open tabs
-  const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
-    signal: AbortSignal.timeout(4000),
-  })
+  // Discover ALL open tabs and optional browser-level WebSocket URL for multiplexed Target.attachToTarget
+  const [response, browserWsUrl] = await Promise.all([
+    fetch(`http://127.0.0.1:${debugPort}/json/list`, {
+      signal: AbortSignal.timeout(4000),
+    }),
+    fetch(`http://127.0.0.1:${debugPort}/json/version`, {
+      signal: AbortSignal.timeout(1500),
+    })
+      .then(async r => r.ok ? ((await r.json() as { webSocketDebuggerUrl?: unknown })?.webSocketDebuggerUrl) : undefined)
+      .then(url => typeof url === 'string' && url ? url : undefined)
+      .catch(() => undefined),
+  ])
   if (!response.ok) throw new Error(`Cannot inspect Chrome on port ${debugPort}: HTTP ${response.status}`)
 
   const targets = await response.json() as Array<{
+    id?: unknown
     type?: unknown
     url?: unknown
     title?: unknown
@@ -291,8 +457,28 @@ export async function captureWebConversationSnapshot(
   // Extract conversation from EACH matching tab (in parallel, error-tolerant)
   const tabResults = await Promise.allSettled(
     matchingPages
-      .filter(page => typeof page.webSocketDebuggerUrl === 'string')
-      .map(page => extractFromSingleTab(page.webSocketDebuggerUrl as string, platformId))
+      .filter(page => typeof page.webSocketDebuggerUrl === 'string' || (browserWsUrl && typeof page.id === 'string'))
+      .map(async page => {
+        const wsUrl = typeof page.webSocketDebuggerUrl === 'string' ? page.webSocketDebuggerUrl : (browserWsUrl || '')
+        const targetId = typeof page.id === 'string' ? page.id : undefined
+        const fallbackUrl = typeof page.url === 'string' ? page.url : undefined
+        const fallbackTitle = typeof page.title === 'string' ? page.title : undefined
+        if (browserWsUrl && targetId) {
+          try {
+            return await extractFromSingleTab(wsUrl, platformId, {
+              browserWsUrl,
+              targetId,
+              fallbackUrl,
+              fallbackTitle,
+            })
+          } catch {
+            if (typeof page.webSocketDebuggerUrl === 'string') {
+              return extractFromSingleTab(page.webSocketDebuggerUrl, platformId, { fallbackUrl, fallbackTitle })
+            }
+          }
+        }
+        return extractFromSingleTab(wsUrl, platformId, { fallbackUrl, fallbackTitle })
+      })
   )
 
   const tabs: TabConversation[] = []
@@ -312,6 +498,23 @@ export async function captureWebConversationSnapshot(
     tabs[0]!,
   )
 
+  // Merge discovered sidebar conversations across all tabs (dedup by conversationId)
+  const discoveredById = new Map<string, DiscoveredWebConversation>()
+  for (const tab of tabs) {
+    for (const item of tab.discoveredConversations || []) {
+      const prev = discoveredById.get(item.conversationId)
+      if (!prev || item.active) {
+        discoveredById.set(item.conversationId, {
+          ...prev,
+          ...item,
+          title: item.title || prev?.title || item.conversationId,
+          active: Boolean(item.active || prev?.active),
+        })
+      }
+    }
+  }
+  const discoveredConversations = Array.from(discoveredById.values())
+
   return {
     sourceId,
     platformId,
@@ -321,5 +524,6 @@ export async function captureWebConversationSnapshot(
     pageTitle: primaryTab.tabTitle,
     truncated: isCaptureCut(primaryTab.messages),
     tabs,
+    ...(discoveredConversations.length ? { discoveredConversations } : {}),
   }
 }

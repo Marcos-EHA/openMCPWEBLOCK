@@ -55,6 +55,7 @@ export class SidebarManager extends BaseSidebarManager {
   private static perplexityInstance: SidebarManager | null = null;
   private static chatgptInstance: SidebarManager | null = null;
   private static claudeInstance: SidebarManager | null = null;
+  private static useaiInstance: SidebarManager | null = null;
   private static arenaInstance: SidebarManager | null = null;
   private static grokInstance: SidebarManager | null = null;
   private static geminiInstance: SidebarManager | null = null;
@@ -116,6 +117,11 @@ export class SidebarManager extends BaseSidebarManager {
           SidebarManager.claudeInstance = new SidebarManager(siteType);
         }
         return SidebarManager.claudeInstance;
+      case 'useai':
+        if (!SidebarManager.useaiInstance) {
+          SidebarManager.useaiInstance = new SidebarManager(siteType);
+        }
+        return SidebarManager.useaiInstance;
       case 'arena':
         if (!SidebarManager.arenaInstance) {
           SidebarManager.arenaInstance = new SidebarManager(siteType);
@@ -654,6 +660,11 @@ export class SidebarManager extends BaseSidebarManager {
       case 'claude':
         if (SidebarManager.claudeInstance === this) {
           SidebarManager.claudeInstance = null;
+        }
+        break;
+      case 'useai':
+        if (SidebarManager.useaiInstance === this) {
+          SidebarManager.useaiInstance = null;
         }
         break;
       case 'arena':

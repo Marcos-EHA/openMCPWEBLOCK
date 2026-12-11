@@ -36,6 +36,21 @@ function createLaunchDialog(initialOptions = {}) {
       .launch-ext select{width:auto;min-width:210px;max-width:100%;min-height:30px;padding:4px 8px}
       .launch-ext-status{color:#9baac1}
       .launch-error{min-height:18px;margin-top:10px;color:#ff9494;white-space:pre-wrap}
+      .launch-preflight{margin-top:14px;padding:12px;border:1px solid #3f4b66;border-radius:9px;background:#11182a}
+      .launch-preflight[hidden]{display:none}
+      .launch-preflight h3{margin:0 0 7px;color:#d5cbff;font-size:13px}
+      .launch-preflight[data-verdict="ready"]{border-color:#3f8f63}
+      .launch-preflight[data-verdict="caution"]{border-color:#c9a227}
+      .launch-preflight[data-verdict="blocked"]{border-color:#d05a5a}
+      .launch-preflight-summary{margin:0 0 8px;color:#dce5f4;font-size:12px;line-height:1.45}
+      .launch-preflight-check{margin:6px 0;padding-left:8px;border-left:3px solid #3f4b66;color:#dce5f4;font-size:12px;line-height:1.45}
+      .launch-preflight-check.ok{border-left-color:#3f8f63}
+      .launch-preflight-check.warning{border-left-color:#c9a227}
+      .launch-preflight-check.error{border-left-color:#d05a5a}
+      .launch-preflight-check strong{display:block}
+      .launch-preflight-check .launch-preflight-action{color:#ffd88a}
+      .launch-preflight-check details{margin-top:2px;color:#9fb0cc}
+      .launch-preflight-check code{white-space:pre-wrap;word-break:break-word}
       .launch-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
       .launch-actions button{padding:8px 14px;border:1px solid #425575;border-radius:7px;background:#17243a;color:#dce5f4;cursor:pointer}
       .launch-actions .launch-submit{border-color:#806ae0;background:#6b56c8;color:#fff;font-weight:700}
@@ -243,9 +258,14 @@ function createLaunchDialog(initialOptions = {}) {
         <h3>Resumen antes de iniciar</h3>
         <div id="launch-summary-details"></div>
       </section>
+      <section id="launch-preflight" class="launch-preflight" aria-live="polite" hidden>
+        <h3 id="launch-preflight-title">Revisión previa</h3>
+        <div id="launch-preflight-body"></div>
+      </section>
       <div id="launch-error" class="launch-error" role="status" aria-live="polite"></div>
       <div class="launch-actions">
         <button id="launch-cancel" type="button">Cancelar</button>
+        <button id="launch-preflight-button" type="button">Revisar antes de lanzar</button>
         <button id="launch-submit" class="launch-submit" type="button" disabled>Lanzar</button>
       </div>
     </section>
@@ -1289,6 +1309,16 @@ function createLaunchDialog(initialOptions = {}) {
     renderLaunchButton()
   }
 
+  /** Oculta y vacía el informe de revisión previa; el contador invalida cualquier consulta que siga en curso. */
+  function clearPreflightReport() {
+    const panel = byId('launch-preflight')
+    if (!panel) return
+    panel.dataset.generation = String(Number(panel.dataset.generation || 0) + 1)
+    panel.hidden = true
+    delete panel.dataset.verdict
+    byId('launch-preflight-body').replaceChildren()
+  }
+
   function renderTarget() {
     const isMaster = target.value === 'master'
     const isLocal = target.value === 'local'
@@ -1304,6 +1334,8 @@ function createLaunchDialog(initialOptions = {}) {
     byId('launch-mode-choices').querySelectorAll('[data-launch-target]').forEach(button => {
       button.setAttribute('aria-pressed', String(button.dataset.launchTarget === target.value))
     })
+    byId('launch-preflight-button').hidden = isAdapt
+    clearPreflightReport()
     byId('launch-summary').hidden = isAdapt
     byId('launch-error').hidden = isAdapt
     tracking.hidden = isAdapt || trackingText.textContent === ''
@@ -1625,6 +1657,98 @@ function createLaunchDialog(initialOptions = {}) {
       renderLaunchButton()
     }
   }
+
+  const PREFLIGHT_VERDICT_LABEL = { ready: 'LISTO', caution: 'CON AVISOS', blocked: 'CON PROBLEMAS' }
+  const PREFLIGHT_LEVEL_ICON = { ok: '✔', warning: '⚠', error: '✖' }
+  let preflightRunning = false
+
+  /** Misma información que el lanzamiento real, pero solo la que entiende la verificación previa. */
+  function buildPreflightRequest() {
+    if (target.value === 'profile-master') return { request: { target: 'profile-master' } }
+    if (target.value === 'local') return { request: { target: 'local' } }
+    if (target.value === 'master') {
+      const masterSessionSourceIds = [...masters.querySelectorAll('input:checked')].map(input => input.value)
+      if (!masterSessionSourceIds.length) return { problem: 'Selecciona al menos una Master Session para revisarla.' }
+      return { request: { target: 'master', masterSessionSourceIds, prepareSuperAssistant: true } }
+    }
+    const request = { target: 'relay', platformId: platform.value }
+    const total = Number(count.value) + (launchesWebCoordinator() ? requestedCoordinatorCount() : 0)
+    if (Number.isInteger(total) && total >= 1 && total <= 100) request.instanceCount = total
+    return { request }
+  }
+
+  function renderPreflightReport(report) {
+    const panel = byId('launch-preflight')
+    const body = byId('launch-preflight-body')
+    body.replaceChildren()
+    panel.dataset.verdict = PREFLIGHT_VERDICT_LABEL[report.verdict] ? report.verdict : 'caution'
+    const summary = document.createElement('p')
+    summary.className = 'launch-preflight-summary'
+    summary.textContent = `${PREFLIGHT_VERDICT_LABEL[report.verdict] || 'REVISADO'} · ${String(report.summary || '')}`
+    body.append(summary)
+    for (const check of Array.isArray(report.checks) ? report.checks : []) {
+      const level = PREFLIGHT_LEVEL_ICON[check.level] ? check.level : 'warning'
+      const item = document.createElement('div')
+      item.className = `launch-preflight-check ${level}`
+      const owner = check.subject && check.subject !== 'general' ? `[${check.subject}] ` : ''
+      const title = document.createElement('strong')
+      title.textContent = `${PREFLIGHT_LEVEL_ICON[level]} ${owner}${String(check.title || '')}`
+      const detail = document.createElement('div')
+      detail.textContent = String(check.detail || '')
+      item.append(title, detail)
+      if (check.action) {
+        const action = document.createElement('div')
+        action.className = 'launch-preflight-action'
+        action.textContent = `→ ${String(check.action)}`
+        item.append(action)
+      }
+      if (check.technical) {
+        const more = document.createElement('details')
+        const label = document.createElement('summary')
+        label.textContent = 'Detalle técnico'
+        const code = document.createElement('code')
+        code.textContent = String(check.technical)
+        more.append(label, code)
+        item.append(more)
+      }
+      body.append(item)
+    }
+    panel.hidden = false
+  }
+
+  async function runPreflight() {
+    if (preflightRunning || target.value === 'adapt') return
+    error.textContent = ''
+    const built = buildPreflightRequest()
+    if (built.problem) {
+      error.textContent = built.problem
+      return
+    }
+    const button = byId('launch-preflight-button')
+    const generation = byId('launch-preflight').dataset.generation
+    preflightRunning = true
+    button.disabled = true
+    button.textContent = 'Revisando…'
+    try {
+      const response = await fetch('/api/launch-preflight', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(built.request),
+      })
+      const report = await response.json()
+      if (!response.ok) throw new Error(report.error || `HTTP ${response.status}`)
+      if (byId('launch-preflight').dataset.generation !== generation) return
+      renderPreflightReport(report)
+    } catch (caught) {
+      error.textContent = `No se pudo completar la revisión previa: ${caught instanceof Error ? caught.message : String(caught)}`
+    } finally {
+      preflightRunning = false
+      button.disabled = false
+      button.textContent = 'Revisar antes de lanzar'
+    }
+  }
+
+  byId('launch-preflight-button').addEventListener('click', () => { void runPreflight() })
 
   submit.addEventListener('click', () => {
     if (target.value === 'adapt') return

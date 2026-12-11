@@ -88,6 +88,7 @@ class GlobalEventHandlers {
   this.unsubscribeFunctions.push(
     eventBus.on('error:unhandled', (data) => {
       try {
+        if (data.error?.message?.includes('Extension context invalidated')) return;
         logger.error('[GlobalEventHandlers] Event "error:unhandled":', data.error, 'Context:', data.context, 'Stack:', data.error?.stack);
         // TODO: Integrate with a global error tracking service if available
       } catch (handlerError) {

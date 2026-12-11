@@ -26,9 +26,14 @@ interface MasterSessionControllerDependencies {
   ensureSuperAssistantExtension: (
     debugPort: number,
     platformId: string,
+    pageNavigationWillFollow?: boolean,
+    options?: { extensionVersion?: string },
   ) => Promise<{ extensionId: string; requiresPageReload: boolean }>
   navigateRelayPage: (debugPort: number, url: string) => Promise<void>
-  getMasterSessionStatus: (sourceId: string) => Promise<{ hasValidSession: boolean }>
+  getMasterSessionStatus: (sourceId: string) => Promise<{
+    hasValidSession: boolean
+    canConverse?: boolean
+  }>
   prepareSuperAssistant: (debugPort: number, platformId: string, extensionId?: string) => Promise<void>
 }
 
@@ -37,6 +42,7 @@ type MasterSessionOpenResult = {
   sourceName: string
   debugPort: number
   authenticated: boolean
+  canConverse: boolean
   superAssistantReady: boolean
 }
 
@@ -58,13 +64,24 @@ export function createMasterSessionController(dependencies: MasterSessionControl
     const prepareSuperAssistant = options.prepareSuperAssistant !== false
     const hasPlatformPage = await dependencies.hasRestorablePlatformPage(debugPort, source.platformId)
     const hasPreviousPlatformPage = resumePreviousConversation && hasPlatformPage
+    // Only a pinned source passes the 4th argument: unpinned sources keep the historical call shape.
+    const extension = !prepareSuperAssistant
+      ? undefined
+      : source.extensionVersion
+        ? await dependencies.ensureSuperAssistantExtension(
+          debugPort,
+          source.platformId,
+          !hasPreviousPlatformPage,
+          { extensionVersion: source.extensionVersion },
+        )
+        : await dependencies.ensureSuperAssistantExtension(
+          debugPort,
+          source.platformId,
+          !hasPreviousPlatformPage,
+        )
     if (!hasPreviousPlatformPage) {
       await dependencies.navigateRelayPage(debugPort, platformUrl)
-    }
-    const extension = prepareSuperAssistant
-      ? await dependencies.ensureSuperAssistantExtension(debugPort, source.platformId)
-      : undefined
-    if (extension?.requiresPageReload) {
+    } else if (extension?.requiresPageReload) {
       await dependencies.reloadPlatformPage(debugPort, source.platformId)
     }
     if (prepareSuperAssistant) {
@@ -81,6 +98,7 @@ export function createMasterSessionController(dependencies: MasterSessionControl
       sourceName: source.name,
       debugPort,
       authenticated: status.hasValidSession,
+      canConverse: status.canConverse === true,
       superAssistantReady: prepareSuperAssistant,
     }
   }
@@ -117,8 +135,8 @@ const masterSessionController = createMasterSessionController({
     if (!platformUrl) throw new Error(`Unsupported Master Session platform "${platformId}".`)
     return reloadRelayPage(debugPort, new URL(platformUrl).hostname)
   },
-  ensureSuperAssistantExtension: (debugPort, platformId) =>
-    ensureSAExtensionLoaded(debugPort, platformId),
+  ensureSuperAssistantExtension: (debugPort, platformId, pageNavigationWillFollow, options) =>
+    ensureSAExtensionLoaded(debugPort, platformId, pageNavigationWillFollow, options),
   navigateRelayPage,
   getMasterSessionStatus: sourceId => SessionBroker.getInstance().getMasterStatus(sourceId),
   prepareSuperAssistant: async (debugPort, platformId, extensionId) => {

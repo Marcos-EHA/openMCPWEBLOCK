@@ -1,7 +1,25 @@
-import { redactChatHistoryText } from './chatHistoryRedaction'
+import { prepareHistoryText } from './chatHistoryRedaction.js'
 
 export type HandoffTargetKind = 'instance-bar' | 'coordinator-bar' | 'sentinel' | 'lienzo'
-export type HandoffMode = 'compact-bar' | 'sentinel-verify' | 'canvas-brief' | 'full'
+export type HandoffMode =
+  | 'compact-bar'
+  | 'subagent-brief'
+  | 'clean-harvest'
+  | 'sentinel-digest'
+  | 'sentinel-verify'
+  | 'canvas-brief'
+  | 'full'
+
+export interface CleanSubagentHarvest {
+  hasAssistantReply: boolean
+  cleanReply: string
+  lastUserPrompt: string
+  referencedPaths: string[]
+  fidelityBadge: string
+  rawAssistantChars: number
+  cleanChars: number
+  strippedProtocolBlocks: number
+}
 
 export interface HandoffObservedMessage {
   role: 'user' | 'assistant'
@@ -95,10 +113,12 @@ export interface HandoffBuildInput {
 export interface HandoffPackageResult {
   /** Paquete estructurado listo para inyectarse en la barra de otra instancia o en Sentinel */
   text: string
+  packageText: string
   /** Longitud total del paquete generado */
   charCount: number
   /** Resumen ejecutivo corto para publicar en el Lienzo o mostrar en la UI */
   summary: string
+  fidelitySummary: string
   /** Título acotado (<=160 chars) listo para POST /api/workspace/canvas/tasks */
   canvasTitle: string
   /** Descripción acotada (<=2950 chars) lista para POST /api/workspace/canvas/tasks */
@@ -109,6 +129,8 @@ export interface HandoffPackageResult {
   referencedPaths: string[]
   /** Archivos referenciados por esta instancia que también aparecen en tareas activas de otras instancias */
   overlappingPaths: string[]
+  /** Cosecha limpia de la última respuesta del asistente sin trazas de herramientas ni ruido intermedio */
+  cleanHarvest?: CleanSubagentHarvest
   /** Metadatos de fidelidad para que ni el usuario ni el modelo receptor se confundan */
   fidelity: {
     totalMessagesIncluded: number
@@ -136,7 +158,10 @@ export function sanitizeTextForCrossModelHandoff(rawText: string): {
   sanitizedCount: number
 } {
   let sanitizedCount = 0
-  let text = redactChatHistoryText(rawText || '')
+  const prepared = prepareHistoryText(rawText || '', 8000)
+  let text = prepared.cut && !prepared.withheld
+    ? prepared.text + ' [RECORTADO AL REDACTAR · 4000 chars analizados]'
+    : prepared.text
 
   const patterns: Array<[RegExp, string]> = [
     [/<\s*function_result\b([^>]*)>/gi, '[HISTORIAL_FUNCTION_RESULT$1]'],
@@ -175,12 +200,13 @@ export const sanitizeHistoricalProtocolMarkers = sanitizeTextForCrossModelHandof
  * Extrae rutas de archivos del proyecto mencionadas en los mensajes o turnos recientes
  * para declarar alcance en el Lienzo y evitar ediciones pisadas entre instancias.
  */
-export function extractReferencedPaths(texts: string[]): string[] {
+export function extractReferencedPaths(texts: string[] | string): string[] {
+  const list = Array.isArray(texts) ? texts : [texts]
   const found = new Set<string>()
   const pathRegex =
     /(?:^|[\s`'"(])((?:src|chrome-extension|scripts|tests|docs)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+|[A-Za-z0-9_-]+\.(?:ts|tsx|js|mjs|json|css|html|md))(?=$|[\s`'":),.;])/g
 
-  for (const raw of texts) {
+  for (const raw of list) {
     if (!raw) continue
     let match: RegExpExecArray | null
     pathRegex.lastIndex = 0
@@ -194,6 +220,135 @@ export function extractReferencedPaths(texts: string[]): string[] {
     if (found.size >= 12) break
   }
   return [...found]
+}
+
+/**
+ * Extrae únicamente la respuesta limpia más reciente del asistente (estilo Subagente Antigravity),
+ * eliminando bloques de invocación de herramientas (jsonl / historical_call / function_result)
+ * y ruido de protocolo para no contaminar ni sobrecargar a la instancia receptora o a Sentinel.
+ */
+export function extractCleanSubagentResponse(
+  turns: Array<{
+    role?: HandoffChatHistoryMessage['role']
+    text: string
+    delivery?: HandoffChatHistoryMessage['delivery']
+    responseState?: HandoffChatHistoryMessage['responseState']
+  }>,
+  maxCleanChars = 2400,
+): CleanSubagentHarvest {
+  let lastAssistantTurn: (typeof turns)[number] | undefined
+  let lastUserPrompt = ''
+
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i]
+    if (!t?.text?.trim()) continue
+    if (!lastAssistantTurn && t.role === 'assistant') {
+      lastAssistantTurn = t
+    } else if (t.role === 'user' && !lastUserPrompt) {
+      lastUserPrompt = sanitizeTextForCrossModelHandoff(t.text).text
+      if (lastAssistantTurn) break
+    }
+  }
+
+  if (!lastAssistantTurn) {
+    return {
+      hasAssistantReply: false,
+      cleanReply: '',
+      lastUserPrompt: lastUserPrompt.slice(0, 600),
+      referencedPaths: extractReferencedPaths(lastUserPrompt ? [lastUserPrompt] : []),
+      fidelityBadge: '[SIN RESPUESTA DEL ASISTENTE AÚN]',
+      rawAssistantChars: 0,
+      cleanChars: 0,
+      strippedProtocolBlocks: 0,
+    }
+  }
+
+  const rawText = lastAssistantTurn.text || ''
+  const { text: sanitized, sanitizedCount } = sanitizeTextForCrossModelHandoff(rawText)
+  let strippedProtocolBlocks = sanitizedCount
+
+  // Eliminar bloques fenced ```jsonl ... ``` o ```json ... ``` que contengan llamadas a herramientas
+  const callMarkerA = 'function_call_' + 'start'
+  const callMarkerB = 'historical_call_' + 'start'
+  let cleaned = sanitized.replace(/```(?:jsonl|json)?\s*([\s\S]*?)```/gi, (full, inner: string) => {
+    if (
+      inner.includes(callMarkerA) ||
+      inner.includes(callMarkerB) ||
+      inner.includes('"call_id"') ||
+      inner.includes('[HISTORIAL_')
+    ) {
+      strippedProtocolBlocks += 1
+      return ''
+    }
+    return full
+  })
+
+  // Eliminar bloques [HISTORIAL_FUNCTION_RESULT]...[/HISTORIAL_FUNCTION_RESULT] o similares
+  cleaned = cleaned.replace(
+    /\[HISTORIAL_FUNCTION_(?:RESULT|CALLS)[^\]]*\][\s\S]*?\[\/HISTORIAL_FUNCTION_(?:RESULT|CALLS)\]/gi,
+    () => {
+      strippedProtocolBlocks += 1
+      return ''
+    },
+  )
+
+  // Eliminar líneas sueltas de JSONL de invocación de herramientas que no estuvieran en bloque fenced
+  cleaned = cleaned
+    .split('\n')
+    .filter(line => {
+      const trimmed = line.trim()
+      if (
+        trimmed.startsWith('{') &&
+        (trimmed.includes(callMarkerA) ||
+          trimmed.includes(callMarkerB) ||
+          trimmed.includes('"function_call_' + 'end"') ||
+          trimmed.includes('"historical_call_' + 'end"'))
+      ) {
+        strippedProtocolBlocks += 1
+        return false
+      }
+      return true
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+
+  // Si el subagente incluyó un marcador explícito de ### RESPUESTA LIMPIA, priorizar desde ahí
+  const explicitCleanHeader = cleaned.match(
+    /(?:^|\n)(#{1,4}\s*(?:RESPUESTA\s+LIMPIA|CONCLUSI[ÓO]N\s+FINAL|REPORTE\s+DE\s+SUBAGENTE)\b[\s\S]*)$/i,
+  )
+  if (explicitCleanHeader && explicitCleanHeader[1] && explicitCleanHeader[1].trim().length >= 60) {
+    cleaned = explicitCleanHeader[1].trim()
+  }
+
+  if (!cleaned) {
+    cleaned = sanitized.trim()
+  }
+
+  const isSummarized = cleaned.length > maxCleanChars
+  const finalClean = isSummarized
+    ? `${cleaned.slice(0, Math.floor(maxCleanChars * 0.7)).trimEnd()}\n[... ${cleaned.length - maxCleanChars} caracteres intermedios omitidos ...]\n${cleaned.slice(cleaned.length - Math.floor(maxCleanChars * 0.25)).trimStart()}`
+    : cleaned
+
+  const fidelityBadge = buildMessageFidelityBadge(
+    lastAssistantTurn,
+    isSummarized
+      ? { summarizedInPackage: true, keptChars: finalClean.length, originalChars: cleaned.length }
+      : undefined,
+  )
+
+  const referencedPaths = extractReferencedPaths([rawText, lastUserPrompt])
+
+  return {
+    hasAssistantReply: true,
+    cleanReply: finalClean,
+    lastUserPrompt: lastUserPrompt.slice(0, 600),
+    referencedPaths,
+    fidelityBadge,
+    rawAssistantChars: rawText.length,
+    cleanChars: finalClean.length,
+    strippedProtocolBlocks,
+  }
 }
 
 /**
@@ -361,7 +516,7 @@ function formatTurnForPackage(
     const headLen = Math.max(120, Math.floor(perMessageBudget * 0.65))
     const tailLen = Math.max(80, Math.floor(perMessageBudget * 0.25))
     keptChars = headLen + tailLen
-    isSummarizedInPackage = true
+    isSummarizedInPackage = !isCut
     body =
       `${body.slice(0, headLen).trimEnd()}\n` +
       `  [... ${body.length - keptChars} caracteres intermedios omitidos en este paquete ...]\n` +
@@ -394,7 +549,7 @@ function normalizeHandoffInput(
   const mode = options?.mode
   const resolvedTargetKind: HandoffTargetKind =
     (raw as HandoffBuildInput).targetKind ||
-    (mode === 'sentinel-verify' || options?.targetRole === 'sentinel'
+    (mode === 'sentinel-verify' || mode === 'sentinel-digest' || options?.targetRole === 'sentinel'
       ? 'sentinel'
       : mode === 'canvas-brief'
         ? 'lienzo'
@@ -812,7 +967,76 @@ export function buildIntelligentHandoffPackage(
 
   sections.push(`=== FIN DEL PAQUETE DE CONTEXTO ===`)
 
+  const requestedMode = options?.mode
+  const cleanHarvest = extractCleanSubagentResponse(
+    mergedTurns,
+    requestedMode === 'sentinel-digest' ? 900 : 2400,
+  )
+  sanitizedProtocolBlocks += cleanHarvest.strippedProtocolBlocks
+
   let fullText = sections.join('\n\n')
+
+  if (requestedMode === 'subagent-brief') {
+    const targetName = input.targetPlatformName || input.targetInstanceId || 'Subagente'
+    const missionObjective =
+      input.handoffGoal?.trim() ||
+      (cleanHarvest.lastUserPrompt
+        ? `Continuar y resolver: ${cleanHarvest.lastUserPrompt}`
+        : `Investigar y resolver la tarea activa de ${input.label}`)
+    const priorFindingsBlock = cleanHarvest.hasAssistantReply
+      ? `- Última consulta previa: ${cleanHarvest.lastUserPrompt || 'N/A'}\n` +
+        `- Hallazgos / estado verificado en ${input.label} ${cleanHarvest.fidelityBadge}:\n  ${cleanHarvest.cleanReply.replace(/\n/g, '\n  ')}`
+      : cleanHarvest.lastUserPrompt
+        ? `- Instrucción inicial en ${input.label}: ${cleanHarvest.lastUserPrompt}\n- (Aún sin respuesta completada en la instancia origen).`
+        : `- Sin hallazgos previos registrados todavía en ${input.label}.`
+    const overlapWarn =
+      overlappingPaths.length > 0
+        ? `\n- ⚠ ALERTA DE COLISIÓN: Otras instancias activas en el Lienzo tocan: ${overlappingPaths.join(', ')}. No sobrescribas esos archivos sin coordinar.`
+        : ''
+    const subagentSections = [
+      `=== MISIÓN DE SUBAGENTE (EJECUCIÓN DIRECTA EN 1 TURNO) ===`,
+      `Rol asignado: Subagente especializado (${targetName}) · Delegado desde ${input.label} (${input.platformId})`,
+      `REGLA DE EJECUCIÓN (CERO CEREMONIA / AHORRO DE CUOTA): No respondas con acuses de recibo, saludos ni bloques JSON de identidad. Ve directo a analizar o ejecutar el objetivo usando los hallazgos previos ya verificados.`,
+      `### 1. OBJETIVO ESPECÍFICO DE LA MISIÓN\n${missionObjective}`,
+      `### 2. LO QUE YA SE DESCUBRIÓ EN ${input.label.toUpperCase()} (DESTILADO SIN RUIDO)\n${priorFindingsBlock}`,
+      `### 3. ALCANCE DE ARCHIVOS Y COORDINACIÓN\n- Archivos en alcance detectados: ${referencedPaths.length > 0 ? referencedPaths.join(', ') : 'ninguno explícito aún'}${overlapWarn}`,
+      `### 4. CONTRATO DE ENTREGA (RESPUESTA LIMPIA)\nCierra tu respuesta con una sección titulada "### RESPUESTA LIMPIA" que resuma de forma autocontenida:\n1. Hallazgos exactos o cambios verificados.\n2. Rutas de archivos inspeccionados o modificados.\n3. Conclusión accionable lista para que la instancia principal continúe sin releer trazas intermedias.`,
+      `=== FIN DE LA MISIÓN DE SUBAGENTE ===`,
+    ]
+    fullText = subagentSections.join('\n\n')
+  } else if (requestedMode === 'clean-harvest') {
+    const harvestBody = cleanHarvest.hasAssistantReply
+      ? cleanHarvest.cleanReply
+      : '(Esta conversación aún no tiene una respuesta completada del asistente para cosechar).'
+    const harvestSections = [
+      `=== RESPUESTA LIMPIA DE SUBAGENTE (${input.label} · ${input.platformId}) ===`,
+      `Conversación: ${input.activeConversationTitle || input.activeConversationId || 'activa'}${input.capturedAt ? ` · Captura: ${input.capturedAt}` : ''}`,
+      `Fidelidad: ${cleanHarvest.fidelityBadge}${cleanHarvest.strippedProtocolBlocks > 0 ? ` · (${cleanHarvest.strippedProtocolBlocks} bloque(s) de herramientas omitidos para mantener el contexto limpio)` : ''}`,
+      ...(input.handoffGoal?.trim() ? [`Nota / Objetivo al recoger: ${input.handoffGoal.trim()}`] : []),
+      ...(cleanHarvest.lastUserPrompt ? [`Tarea respondida: ${cleanHarvest.lastUserPrompt}`] : []),
+      `Archivos en alcance: ${referencedPaths.length > 0 ? referencedPaths.join(', ') : 'ninguno explícito'}${overlappingPaths.length > 0 ? ` | ⚠ Solapamiento en Lienzo: ${overlappingPaths.join(', ')}` : ''}`,
+      `### RESULTADO LIMPIO EXTRAÍDO\n${harvestBody}`,
+      `=== FIN DE RESPUESTA LIMPIA ===`,
+    ]
+    fullText = harvestSections.join('\n\n')
+  } else if (requestedMode === 'sentinel-digest') {
+    const digestReply = cleanHarvest.hasAssistantReply
+      ? cleanHarvest.cleanReply
+      : '(Sin respuesta del asistente aún)'
+    const digestSections = [
+      `=== DIGEST PASIVO LIGERO PARA SENTINEL (CERO SOBRECARGA DE CONTEXTO) ===`,
+      `Instancia observada: ${input.label} [id=${input.instanceId} | plataforma=${input.platformId} | estado=${input.status}]`,
+      `Conversación: ${input.activeConversationTitle || input.activeConversationId || 'sin-id'} · Turnos capturados: ${mergedTurns.length}`,
+      ...(input.handoffGoal?.trim() ? [`Consulta para Sentinel: ${input.handoffGoal.trim()}`] : []),
+      `Alcance de archivos: ${referencedPaths.length > 0 ? referencedPaths.join(', ') : 'sin archivos declarados'}${overlappingPaths.length > 0 ? ` | ⚠ COLISIÓN EN LIENZO: ${overlappingPaths.join(', ')}` : ''}`,
+      `Integridad: ${integrityNotes.join(' | ')}`,
+      ...(cleanHarvest.lastUserPrompt ? [`Última tarea del usuario: ${cleanHarvest.lastUserPrompt}`] : []),
+      `Última conclusión limpia del asistente ${cleanHarvest.fidelityBadge}:\n${digestReply}`,
+      `=== FIN DEL DIGEST PASIVO ===`,
+    ]
+    fullText = digestSections.join('\n\n')
+  }
+
   if (fullText.length > maxChars) {
     const footer = `\n...[PAQUETE AJUSTADO AL PRESUPUESTO DE ${maxChars} CARACTERES]\n=== FIN DEL PAQUETE DE CONTEXTO ===`
     fullText = fullText.slice(0, Math.max(200, maxChars - footer.length)).trimEnd() + footer
@@ -842,13 +1066,16 @@ export function buildIntelligentHandoffPackage(
 
   return {
     text: fullText,
+    packageText: fullText,
     charCount: fullText.length,
     summary,
+    fidelitySummary: summary,
     canvasTitle,
     canvasDescription,
     scopeNotice,
     referencedPaths,
     overlappingPaths,
+    cleanHarvest,
     fidelity: {
       totalMessagesIncluded: formattedTurns.length,
       literalCompleteCount,
@@ -861,4 +1088,28 @@ export function buildIntelligentHandoffPackage(
       sanitizedProtocolBlocks,
     },
   }
+}
+
+export type HandoffMessageInput = HandoffChatHistoryMessage
+
+export function detectCompactionEvent(
+  messages: Array<{ role?: string; text: string }>,
+  previousMessages?: Array<{ role?: string; text: string }>,
+): { detected: boolean; reason?: string; compactionDetected: boolean; compactionDropCount: number } {
+  const res = detectConversationCompaction(
+    (messages || []).map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', text: m.text })),
+    previousMessages?.map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', text: m.text })),
+  )
+  return {
+    ...res,
+    detected: res.compactionDetected,
+    reason: res.compactionDetected
+      ? `Se detectó reducción de ${res.compactionDropCount} mensaje(s) respecto a la captura previa.`
+      : undefined,
+  }
+}
+
+export function findOverlappingPaths(pathsA: string[], pathsB: string[]): string[] {
+  const setB = new Set((pathsB || []).map(p => p.replace(/\\/g, '/')))
+  return [...new Set((pathsA || []).map(p => p.replace(/\\/g, '/')).filter(p => setB.has(p)))]
 }

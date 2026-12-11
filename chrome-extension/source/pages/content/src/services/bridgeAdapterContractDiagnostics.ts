@@ -82,6 +82,12 @@ export interface InsertionPointContractCheck {
   popoverConnected: boolean;
   popoverVisible: boolean;
   staleAdapterPopoverRefDetected: boolean;
+  /** #mcp-popover-container is connected but has no children: React mount failed or was wiped by an SPA re-render. */
+  emptyPopoverShellDetected: boolean;
+  /** data-adapter on #mcp-popover-container belongs to a different adapter than the active one. */
+  popoverAdapterMismatch: boolean;
+  /** False for adapters that never mount a popover (DefaultAdapter, ChatHub): absence is not a failure. */
+  popoverExpected: boolean;
   structuralDistanceToComposer: number | null;
   pixelDistanceToComposer: number | null;
   structurallyAdjacent: boolean;
@@ -113,6 +119,8 @@ export interface AdapterRegistryContractCheck {
   adapterHostnameMatched: boolean;
   isFallbackDefaultAdapter: boolean;
   capabilities: string[];
+  /** False when the active adapter's isSupported() rejects the current route (e.g. Arena /leaderboard, ChatX /). */
+  routeSupported: boolean;
 }
 
 export interface AdapterContractDiagnosticReport {
@@ -338,14 +346,16 @@ const PLATFORM_SELECTOR_PROFILES: PlatformSelectorProfile[] = [
   },
   {
     family: 'kimi',
-    hostPattern: /(^|\.)kimi\.com$|(^|\.)kimi\.moonshot\.cn$/i,
+    hostPattern: /(^|\.)kimi\.(com|ai)$|(^|\.)kimi\.moonshot\.cn$/i,
     composerSelectors: [
-      'div.chat-input-editor[contenteditable="true"]',
+      '.chat-input-editor[contenteditable="true"]',
+      'div[contenteditable="true"][data-lexical-editor="true"]',
       '[contenteditable="true"][role="textbox"]',
       'textarea',
     ],
     sendSelectors: [
-      'div.send-button',
+      '.send-button',
+      '.send-button-container:not(.disabled) .send-button',
       'button[aria-label*="Send" i]',
       'button[type="submit"]',
     ],
@@ -353,19 +363,28 @@ const PLATFORM_SELECTOR_PROFILES: PlatformSelectorProfile[] = [
       'button[aria-label*="Stop" i]',
     ],
     insertionSelectors: [
+      '.chat-editor-action .right-area',
+      '.chat-editor-action',
       '.chat-input-actions',
       'form',
     ],
   },
   {
     family: 'qwen',
-    hostPattern: /(^|\.)chat\.qwen\.ai$/i,
+    hostPattern: /(^|\.)(chat\.)?qwen\.ai$/i,
     composerSelectors: [
+      'textarea.message-input-textarea',
       'textarea#chat-input',
+      'textarea.chat-input',
       'textarea',
       '[contenteditable="true"]',
     ],
     sendSelectors: [
+      'button.omni-button-content-btn',
+      'div.message-input-right-button-send button',
+      'button.send-button',
+      'div.chat-prompt-send-button button',
+      '#send-message-button',
       'button[type="submit"]',
       'button[aria-label*="Send" i]',
     ],
@@ -373,6 +392,10 @@ const PLATFORM_SELECTOR_PROFILES: PlatformSelectorProfile[] = [
       'button[aria-label*="Stop" i]',
     ],
     insertionSelectors: [
+      'div.message-input-right-button',
+      'div.action-bar-left-btns',
+      'div.action-bar-left',
+      'div.prompt-input-action-bar',
       'form',
     ],
   },
@@ -433,7 +456,7 @@ const PLATFORM_SELECTOR_PROFILES: PlatformSelectorProfile[] = [
   },
   {
     family: 'zai',
-    hostPattern: /(^|\.)chat\.z\.ai$/i,
+    hostPattern: /(^|\.)z\.ai$/i,
     composerSelectors: [
       'textarea#chat-input',
       'textarea',
@@ -764,6 +787,16 @@ function extractAdapterSelectors(activePlugin: any, profile: PlatformSelectorPro
   insertion: string[];
 } {
   const rawSelectors: Record<string, string> = {
+    ...(activePlugin?.fallbackSelectors && typeof activePlugin.fallbackSelectors === 'object'
+      ? activePlugin.fallbackSelectors
+      : {}),
+    ...(activePlugin?.config?.selectors && typeof activePlugin.config.selectors === 'object'
+      ? (Object.fromEntries(
+          Object.entries(activePlugin.config.selectors as Record<string, unknown>)
+            .filter(([, v]) => typeof v === 'string')
+            .map(([k, v]) => [k.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase(), v as string]),
+        ) as Record<string, string>)
+      : {}),
     ...(activePlugin?.selectors && typeof activePlugin.selectors === 'object' ? activePlugin.selectors : {}),
     ...(activePlugin?.config?.customSelectors && typeof activePlugin.config.customSelectors === 'object'
       ? activePlugin.config.customSelectors
@@ -916,6 +949,30 @@ export function scanHeuristicDomCandidates(doc: Document = document, composerAnc
 }
 
 /**
+ * Patterns for build-time generated class names that change on every deploy of the host platform
+ * (DeepSeek `.ec4f5d61`, GitHub Copilot `ChatInput-module__toolbarLeft--cjV2H`, Grok `.css-146c3p1` / `.r-30o5oe`).
+ * Selectors that depend on them are drift-prone by construction, unlike role/data-testid/aria based selectors.
+ */
+const HASHED_CLASS_SELECTOR_PATTERNS: RegExp[] = [
+  /\.(?=[a-f_]*\d)_?[a-f0-9]{7,8}(?![\w-])/i,
+  /[A-Za-z]+-module__[\w]+--[A-Za-z0-9_-]{4,8}/,
+  /\.css-[a-z0-9]{5,8}(?![\w-])/i,
+  /\.r-[a-z0-9]{5,8}(?![\w-])/,
+];
+
+/**
+ * Returns the selectors that rely on volatile hashed class names. Pure string analysis: it never touches the DOM.
+ */
+export function findFragileSelectors(selectors: string[]): string[] {
+  const fragile: string[] = [];
+  for (const sel of selectors) {
+    if (typeof sel !== 'string') continue;
+    if (HASHED_CLASS_SELECTOR_PATTERNS.some(re => re.test(sel))) fragile.push(sel);
+  }
+  return fragile;
+}
+
+/**
  * Inspects the active adapter in `window.pluginRegistry` and the current DOM
  * to verify selector contract compliance and detect selector drift.
  */
@@ -960,6 +1017,17 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
     ? activePlugin.capabilities.map(String)
     : [];
 
+  // Path gating: Arena (/text/direct, /c/<id>) and ChatX (/es/gpt) only support specific routes.
+  // On other routes (/leaderboard, /login, /) a missing composer is expected, not selector drift.
+  let routeSupported = true;
+  try {
+    if (activePlugin && typeof (activePlugin as any).isSupported === 'function') {
+      routeSupported = (activePlugin as any).isSupported() !== false;
+    }
+  } catch {
+    routeSupported = true;
+  }
+
   const selectorSet = extractAdapterSelectors(activePlugin, profile);
 
   // 2. Evaluate Composer / Editor Contract (a)
@@ -987,6 +1055,49 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
       }
     }
   });
+
+  // Multi-editor disambiguation (e.g. Arena inline message editors next to the main composer): the first
+  // selector match is not necessarily the real composer. Score each visible candidate with structural signals only.
+  if (visibleMatchedComposers.size > 1) {
+    const popoverHint = doc.getElementById('mcp-popover-container');
+    const SEND_HINT_SELECTOR =
+      'button[type="submit"], button[data-testid*="send" i], button[aria-label*="send" i], button[aria-label*="enviar" i]';
+    const candidates = Array.from(visibleMatchedComposers);
+    const bottoms = candidates.map(el => {
+      try {
+        return el.getBoundingClientRect().bottom;
+      } catch {
+        return 0;
+      }
+    });
+    const maxBottom = Math.max(...bottoms);
+    let bestEl = null as Element | null;
+    let bestScore = -Infinity;
+    candidates.forEach((el, i) => {
+      let score = 0;
+      try {
+        if (isComposerEditable(el)) score += 3;
+        const form: any = el.closest('form');
+        if (form) {
+          score += 1;
+          if (popoverHint && typeof form.contains === 'function' && form.contains(popoverHint)) score += 4;
+          if (typeof form.querySelectorAll === 'function' && form.querySelectorAll(SEND_HINT_SELECTOR).length > 0) {
+            score += 3;
+          }
+        }
+        if (bottoms[i] === maxBottom) score += 2;
+      } catch {
+        // Structural probing is best-effort; keep the candidate with a neutral score.
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestEl = el;
+      }
+    });
+    if (bestEl && bestEl !== matchedComposer) {
+      matchedComposer = bestEl;
+    }
+  }
 
   if (!matchedComposer && allMatchedComposers.size > 0) {
     matchedComposer = Array.from(allMatchedComposers)[0] ?? null;
@@ -1034,7 +1145,7 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
   const popoverConnected = Boolean(popoverEl?.isConnected);
   const popoverVisible = isElementVisible(popoverEl);
 
-  const cachedAdapterPopover = (activePlugin as any)?.mcpPopoverContainer as Element | null | undefined;
+  const cachedAdapterPopover = ((activePlugin as any)?.mcpPopoverContainer ?? (activePlugin as any)?.popoverContainer) as Element | null | undefined;
   const staleAdapterPopoverRefDetected = Boolean(
     cachedAdapterPopover && (!cachedAdapterPopover.isConnected || (popoverEl && cachedAdapterPopover !== popoverEl)),
   );
@@ -1069,6 +1180,14 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
     });
   }
 
+  const emptyPopoverShellDetected = Boolean(popoverEl && popoverConnected && popoverEl.childElementCount === 0);
+  const shellAdapterAttr = popoverEl && typeof popoverEl.getAttribute === 'function' ? popoverEl.getAttribute('data-adapter') : null;
+  const popoverAdapterMismatch = Boolean(shellAdapterAttr && activeAdapterName && shellAdapterAttr !== activeAdapterName);
+  const adapterHasPopoverLifecycle = ['ensurePopover', 'checkAndInjectPopover', 'injectMCPButtons', 'setupUIIntegration'].some(
+    m => typeof (activePlugin as any)?.[m] === 'function',
+  );
+  const popoverExpected = !activePlugin || capabilities.includes('dom-manipulation') || adapterHasPopoverLifecycle;
+
   const insertionPointCheck: InsertionPointContractCheck = {
     popoverPresent,
     popoverConnected,
@@ -1076,6 +1195,9 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
     staleAdapterPopoverRefDetected,
     structuralDistanceToComposer,
     pixelDistanceToComposer,
+    emptyPopoverShellDetected,
+    popoverAdapterMismatch,
+    popoverExpected,
     structurallyAdjacent,
     orphanedFromComposer,
     anchorDescriptor: buildSafeStructuralDescriptor(insertionAnchorEl),
@@ -1200,12 +1322,19 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
   };
 
   // 5. Evaluate Selector Resolution & Drift (d)
-  const composerDrifted = !composerCheck.present || !composerCheck.visible;
+  const composerDrifted = routeSupported && (!composerCheck.present || !composerCheck.visible);
   const insertionDrifted =
     composerCheck.visible &&
-    (!popoverPresent || !popoverConnected || orphanedFromComposer || staleAdapterPopoverRefDetected);
+    popoverExpected &&
+    (!popoverPresent ||
+      !popoverConnected ||
+      orphanedFromComposer ||
+      staleAdapterPopoverRefDetected ||
+      emptyPopoverShellDetected ||
+      popoverAdapterMismatch);
   const actionButtonsDrifted =
     composerCheck.visible &&
+    popoverExpected &&
     !actionButtonsCheck.sendButtonResolved &&
     !actionButtonsCheck.stopButtonVisible &&
     !actionButtonsCheck.voiceButtonVisible &&
@@ -1298,11 +1427,13 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
 
   // 6. Root Cause Inference, Scoring & Summaries
   let contractComplianceScore = 100;
-  if (!composerCheck.present) contractComplianceScore -= 45;
+  if (!composerCheck.present) contractComplianceScore -= routeSupported ? 45 : 0;
   else if (!composerCheck.visible) contractComplianceScore -= 35;
   else if (!composerCheck.editable) contractComplianceScore -= 15;
 
-  if (!popoverPresent || !popoverConnected) contractComplianceScore -= 25;
+  if ((!popoverExpected || !routeSupported) && !popoverPresent) {
+    // Adapters without a popover lifecycle (DefaultAdapter, ChatHub): absence is not a contract violation.
+  } else if (!popoverPresent || !popoverConnected) contractComplianceScore -= 25;
   else if (!popoverVisible) contractComplianceScore -= 15;
   else if (orphanedFromComposer || staleAdapterPopoverRefDetected) contractComplianceScore -= 15;
 
@@ -1313,12 +1444,14 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
   contractComplianceScore = Math.max(0, Math.min(100, contractComplianceScore));
 
   let status: AdapterDiagnosticStatus = 'ok';
-  if (!composerCheck.present || !composerCheck.visible) {
+  if (!routeSupported && !composerCheck.present) {
+    status = 'ok';
+  } else if (!composerCheck.present || !composerCheck.visible) {
     status = 'error';
   } else if (
     driftDetected ||
-    !popoverConnected ||
-    !popoverVisible ||
+    (popoverExpected && (!popoverConnected || !popoverVisible)) ||
+    (popoverPresent && (emptyPopoverShellDetected || popoverAdapterMismatch)) ||
     zombieState !== 'none' ||
     staleAdapterPopoverRefDetected
   ) {
@@ -1351,12 +1484,34 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
     driftSummary = `Contrato resuelto mediante selector secundario (${fallbacks.join(', ')}).`;
   }
 
+  // Drift-prone by construction: drifted contracts whose configured selectors rely on hashed/generated class names.
+  const driftedSelectorPool: string[] = [];
+  if (driftedContracts.includes('composer')) driftedSelectorPool.push(...selectorSet.composer);
+  if (driftedContracts.includes('insertion_point')) driftedSelectorPool.push(...selectorSet.insertion);
+  if (driftedContracts.includes('send_button')) driftedSelectorPool.push(...selectorSet.send);
+  if (driftedContracts.includes('stop_button')) driftedSelectorPool.push(...selectorSet.stop);
+  const fragileDriftedSelectors = driftDetected ? findFragileSelectors(driftedSelectorPool) : [];
+  if (fragileDriftedSelectors.length > 0) {
+    driftSummary += ` · Selectores frágiles (clases CSS con hash que cambian en cada despliegue): ${fragileDriftedSelectors.slice(0, 3).join(' | ')}.`;
+  }
+
   let rootCause: string | null = null;
   const recommendations: string[] = [];
+  if (fragileDriftedSelectors.length > 0) {
+    recommendations.push(
+      'La deriva afecta a selectores basados en clases con hash: es esperable tras un despliegue de la plataforma. Priorizar selectores estables (role, data-testid, aria-label, id) en el adaptador.',
+    );
+  }
 
-  if (!composerCheck.present) {
+  if (!routeSupported && !composerCheck.present) {
+    rootCause = `unsupported_route: ${activeAdapterName || 'el adaptador'} no soporta la ruta actual; la ausencia de compositor es esperada y no indica deriva de selectores.`;
+    recommendations.push('Navegar a una ruta de conversación soportada por la plataforma (por ejemplo /c/<id> o /text/direct en Arena, /es/gpt en ChatX).');
+  } else if (!composerCheck.present) {
     if (candidateComposers.length > 0) {
-      rootCause = `El selector del adaptador (${activeAdapterName || 'sin adaptador'}) no coincidió, pero el escáner heurístico halló ${candidateComposers.length} candidato(s) estructural(es) (${candidateComposers[0]!.suggestedSelector}).`;
+      rootCause = `El selector del adaptador (${activeAdapterName || 'sin adaptador'}) no coincidió, pero el escáner heurístico halló ${candidateComposers.length} candidato(s) estructural(es) (${candidateComposers[0]!.suggestedSelector}).` +
+        (fragileDriftedSelectors.length > 0
+          ? ` El selector configurado depende de clases CSS con hash (${fragileDriftedSelectors[0]!}), que cambian en cada despliegue: la deriva era previsible.`
+          : '');
       recommendations.push(`Actualizar selector de compositor en ${activeAdapterName || profile?.family || 'adaptador'} a ${candidateComposers[0]!.suggestedSelector}.`);
     } else {
       rootCause = 'La página no expone ningún compositor editable (posible pantalla de login, Cloudflare challenge o hidratación SPA incompleta).';
@@ -1371,11 +1526,27 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
       : `El compositor está en estado bloqueado (${zombieState}) sin generación activa.`;
     recommendations.push('Esperar fin de generación o despachar evento de entrada no destructivo si el turno ya concluyó.');
   } else if (insertionDrifted) {
-    rootCause =
-      staleAdapterPopoverRefDetected || composerRemountCount > 0 || popoverDetachCount > 0
-        ? `El framework host re-hidrató el compositor (${composerRemountCount} re-montaje(s)) dejando #mcp-popover-container desconectado o con referencia obsoleta.`
-        : 'El contenedor #mcp-popover-container no está inyectado o quedó huérfano lejos del compositor.';
-    recommendations.push('Ejecutar heal() del adaptador para limpiar referencias huérfanas y re-inyectar #mcp-popover-container.');
+    if (popoverAdapterMismatch) {
+      rootCause = `popover_adapter_mismatch: #mcp-popover-container pertenece a otro adaptador (${shellAdapterAttr}) y ${activeAdapterName || 'el adaptador activo'} no puede re-montar el suyo porque ensurePopover() aborta si ya existe un contenedor con ese id (bloqueo por contenedor ajeno).`;
+      recommendations.push('Ejecutar heal(): libera las referencias del adaptador activo y retira el contenedor ajeno para permitir un re-montaje limpio.');
+    } else if (emptyPopoverShellDetected) {
+      rootCause = `empty_popover_shell: #mcp-popover-container existe sin hijos; el render de React nunca se completó o fue destruido por la re-hidratación, y el guard de ensurePopover() de ${activeAdapterName || 'el adaptador'} evita crear otro contenedor (bloqueo por cascarón vacío).`;
+      recommendations.push('Ejecutar heal(): espera brevemente al render asíncrono y, si el contenedor sigue vacío, lo retira y re-invoca la inyección del adaptador.');
+    } else if (
+      !popoverPresent &&
+      /claude/i.test(activeAdapterName || '') &&
+      safeQueryAll(doc, 'button[data-testid="chat-input-attach"]').length === 0
+    ) {
+      // Current DOM state wins over historical counters: without the attach anchor, re-mounting can never succeed.
+      rootCause = `claude_attach_anchor_missing: ${activeAdapterName} monta #mcp-popover-container a partir de button[data-testid="chat-input-attach"] (su contenedor padre y el abuelo como fila de acciones), pero ese botón no existe en el DOM; el editor y el envío pueden estar sanos y aun así el popover nunca se monta.`;
+      recommendations.push('Actualizar CLAUDE_ATTACH_SELECTOR en el adaptador de Claude: revisar si el botón de adjuntar cambió de data-testid o de posición dentro de la fila de acciones del compositor.');
+    } else if (staleAdapterPopoverRefDetected || composerRemountCount > 0 || popoverDetachCount > 0) {
+      rootCause = `El framework host re-hidrató el compositor (${composerRemountCount} re-montaje(s), ${popoverDetachCount} desconexión(es) del popover) dejando #mcp-popover-container desconectado o con referencia obsoleta en el adaptador.`;
+      recommendations.push('Ejecutar heal() del adaptador para limpiar referencias huérfanas (popoverContainer/mcpPopoverContainer) y re-inyectar #mcp-popover-container.');
+    } else {
+      rootCause = 'El contenedor #mcp-popover-container no está inyectado o quedó huérfano lejos del compositor.';
+      recommendations.push('Ejecutar heal() del adaptador para re-inyectar #mcp-popover-container; si persiste, revisar que el selector del punto de inserción del adaptador siga existiendo (por ejemplo, el botón de adjuntar en Claude).');
+    }
   } else if (actionButtonsDrifted) {
     rootCause = `No se encontraron botones de acción (Send/Stop/Attach) con los selectores del adaptador cerca de ${composerCheck.descriptor || 'compositor'}.`;
     if (candidateButtons.length > 0) {
@@ -1421,6 +1592,7 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
       adapterHostnameMatched,
       isFallbackDefaultAdapter,
       capabilities,
+      routeSupported,
     },
     composer: composerCheck,
     insertionPoint: insertionPointCheck,
@@ -1450,10 +1622,14 @@ export function inspectActiveAdapterContract(doc: Document = document): AdapterC
  *   `#mcp-popover-container` after SPA composer re-hydration.
  * - Never clicks Stop and never mutates or clears user/assistant conversation text.
  */
-export async function healActiveAdapterContract(options?: {
-  reason?: string;
-}): Promise<AdapterContractHealResult> {
-  const reportBefore = inspectActiveAdapterContract();
+export async function healActiveAdapterContract(
+  options?: { reason?: string; doc?: Document } | Document,
+): Promise<AdapterContractHealResult> {
+  // Accept either `{ doc }` or a Document passed directly (useful for tests and iframes without a global document).
+  const optionsAny: any = options;
+  const healDoc: Document | undefined =
+    optionsAny && typeof optionsAny.getElementById === 'function' ? optionsAny : optionsAny?.doc;
+  const reportBefore = inspectActiveAdapterContract(healDoc);
   const actionsTaken: string[] = [];
 
   try {
@@ -1480,16 +1656,65 @@ export async function healActiveAdapterContract(options?: {
       !reportBefore.insertionPoint.popoverConnected ||
       !reportBefore.insertionPoint.popoverVisible ||
       reportBefore.insertionPoint.orphanedFromComposer ||
-      reportBefore.insertionPoint.staleAdapterPopoverRefDetected
+      reportBefore.insertionPoint.staleAdapterPopoverRefDetected ||
+      reportBefore.insertionPoint.emptyPopoverShellDetected ||
+      reportBefore.insertionPoint.popoverAdapterMismatch
     ) {
-      if (activePlugin) {
-        // Clear stale disconnected popover reference on the adapter so its injection guard doesn't bail out
-        if (
-          (activePlugin as any).mcpPopoverContainer &&
-          !(activePlugin as any).mcpPopoverContainer.isConnected
-        ) {
-          (activePlugin as any).mcpPopoverContainer = null;
-          actionsTaken.push(`Limpiada referencia mcpPopoverContainer desconectada en ${activePlugin.name}`);
+      if (activePlugin && reportBefore.insertionPoint.popoverExpected && reportBefore.adapter.routeSupported) {
+        // Clear stale references for BOTH adapter conventions:
+        //  - popoverContainer/popoverRoot (Arena, ChatX, UseAI, Claude)
+        //  - mcpPopoverContainer/mcpPopoverRoot (ChatGPT, Gemini, DeepSeek, ...)
+        const refPairs: Array<[string, string]> = [
+          ['popoverContainer', 'popoverRoot'],
+          ['mcpPopoverContainer', 'mcpPopoverRoot'],
+        ];
+        const releaseAdapterRefs = (reason: string) => {
+          for (const [containerKey, rootKey] of refPairs) {
+            const root = (activePlugin as any)[rootKey];
+            if (root && typeof root.unmount === 'function') {
+              try {
+                root.unmount();
+              } catch {
+                // Root may already be unmounted.
+              }
+            }
+            if ((activePlugin as any)[rootKey] !== undefined) (activePlugin as any)[rootKey] = null;
+            if ((activePlugin as any)[containerKey] !== undefined) (activePlugin as any)[containerKey] = null;
+          }
+          actionsTaken.push(`Liberadas referencias de popover en ${activePlugin.name} (${reason})`);
+        };
+
+        for (const [containerKey] of refPairs) {
+          const ref = (activePlugin as any)[containerKey];
+          if (ref && ref.isConnected === false) {
+            releaseAdapterRefs(`${containerKey} desconectado`);
+            break;
+          }
+        }
+
+        // Empty-shell / foreign-adapter deadlock: ensurePopover() in Arena, ChatX, UseAI and Claude bails out
+        // when ANY #mcp-popover-container exists, so an empty or foreign shell blocks re-mounting forever.
+        const healLookupDoc: Document | undefined =
+          healDoc ?? (typeof document !== 'undefined' ? document : undefined);
+        const shell = healLookupDoc ? healLookupDoc.getElementById('mcp-popover-container') : null;
+        if (shell && shell.isConnected) {
+          const shellAdapter = shell.getAttribute('data-adapter');
+          const adapterMismatch = Boolean(shellAdapter) && shellAdapter !== activePlugin.name;
+          let emptyShell = shell.childElementCount === 0;
+          if (emptyShell) {
+            // Give React a moment: the popover renders asynchronously after the container is inserted.
+            await new Promise(resolve => setTimeout(resolve, 400));
+            emptyShell = shell.isConnected && shell.childElementCount === 0;
+          }
+          if (emptyShell || adapterMismatch) {
+            releaseAdapterRefs(adapterMismatch ? `contenedor de otro adaptador (${shellAdapter})` : 'contenedor vacío');
+            shell.remove();
+            actionsTaken.push(
+              adapterMismatch
+                ? `Retirado #mcp-popover-container perteneciente a otro adaptador (${shellAdapter})`
+                : 'Retirado #mcp-popover-container vacío que bloqueaba el re-montaje del popover',
+            );
+          }
         }
 
         const candidateMethods = [
@@ -1516,7 +1741,7 @@ export async function healActiveAdapterContract(options?: {
     );
   }
 
-  const reportAfter = inspectActiveAdapterContract();
+  const reportAfter = inspectActiveAdapterContract(healDoc);
   return {
     healedAt: Date.now(),
     applied: actionsTaken.length > 0,

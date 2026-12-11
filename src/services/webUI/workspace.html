@@ -38,10 +38,64 @@
   </div>
   <div id="classic-instances">
     <div class="panel" id="classic-p-sentinel">
-      <div class="panel-header"><span class="panel-name">Sentinel</span><span class="panel-status ok">OK</span></div>
+      <div class="panel-header"><span class="panel-name">Sentinel</span><span class="sentinel-brain-badge" data-sentinel-brain-badge>API Gemini</span><span class="panel-status ok">OK</span></div>
       <div class="panel-body" id="classic-b-sentinel">
+        <div class="sentinel-command-deck" data-sentinel-command-deck>
+          <div class="sentinel-brain-bar" data-sentinel-brain-controls>
+            <label>Cerebro
+              <select data-sentinel-brain-select aria-label="Cerebro de Sentinel" onchange="changeSentinelBrainMode(this)">
+                <option value="api">API Gemini</option>
+                <option value="web">Instancia Web (Relay / Master)</option>
+                <option value="local">Instancia Local (IDE / CLI)</option>
+              </select>
+            </label>
+            <label data-sentinel-target-wrap hidden>Instancia
+              <select data-sentinel-target-select aria-label="Instancia cerebro de Sentinel" onchange="changeSentinelTargetInstance(this)">
+                <option value="">Automática (primera lista)</option>
+              </select>
+            </label>
+          </div>
+          <div class="sentinel-assimilation-bar">
+            <button type="button" class="sentinel-assimilate-btn" data-sentinel-assimilate-btn onclick="runSentinelAssimilationUI(this)">🧠 Asimilar contexto (4 llamadas)</button>
+            <label class="sentinel-assimilate-option"><input type="checkbox" data-sentinel-assimilate-sync-canvas checked> Sincronizar Lienzo</label>
+          </div>
+          <div class="sentinel-assimilation-steps" data-sentinel-assimilation-steps hidden aria-live="polite"></div>
+          <details class="sentinel-subagent-deck" data-sentinel-subagent-deck>
+            <summary>🚀 Subagentes y delegación (Arena.ai / Pool)</summary>
+            <div class="sentinel-subagent-controls">
+              <div class="sentinel-subagent-row">
+                <select data-sentinel-subagent-platform aria-label="Plataforma de subagente">
+                  <option value="arena">Arena.ai (Direct Chat)</option>
+                  <option value="chatgpt">ChatGPT</option>
+                  <option value="claude">Claude</option>
+                  <option value="gemini">Gemini Web</option>
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="grok">Grok</option>
+                  <option value="perplexity">Perplexity</option>
+                  <option value="qwen">Qwen</option>
+                  <option value="kimi">Kimi</option>
+                  <option value="aistudio">Google AI Studio</option>
+                  <option value="zai">Z.ai</option>
+                </select>
+                <select data-sentinel-subagent-mode aria-label="Modo de sesión del subagente">
+                  <option value="clean">Sesión Clean</option>
+                  <option value="chrome-profile">Perfil Chrome</option>
+                </select>
+                <button type="button" class="sentinel-subagent-launch-btn" data-sentinel-subagent-launch onclick="launchSentinelSubagentFromCard(this)">＋ Lanzar subagente</button>
+              </div>
+              <input type="text" class="sentinel-subagent-task-input" data-sentinel-subagent-task maxlength="2000" placeholder="Tarea opcional (se envía con el contexto asimilado del proyecto)...">
+              <div class="sentinel-subagent-row">
+                <select data-sentinel-delegate-target aria-label="Subagente activo para delegar">
+                  <option value="">Delegar a instancia activa...</option>
+                </select>
+                <button type="button" class="sentinel-delegate-btn" data-sentinel-delegate-btn onclick="delegateSentinelSubagentFromCard(this)">Delegar tarea</button>
+              </div>
+              <div class="sentinel-subagent-status" data-sentinel-subagent-status role="status"></div>
+            </div>
+          </details>
+        </div>
         <section class="instance-chat instance-chat-panel sentinel-chat-panel">
-          <div class="instance-chat-title">Conversación Sentinel · Gemini</div>
+          <div class="instance-chat-title" data-sentinel-chat-title>Conversación Sentinel · Gemini</div>
           <div class="sentinel-chat-note">Historial local de este proyecto. Puedes conversar, consultar el estado de Relays y pedir propuestas de lanzamiento; los lanzamientos requieren confirmación.</div>
           <div class="sentinel-chat-note" data-sentinel-approvals>Requieren tu confirmación: lanzar Relays, «Pedir sugerencia a Sentinel» (envía un mensaje del Workspace a Gemini) y «Revisar chat con Sentinel» (lee un extracto limitado de un chat). Lo que escribes aquí se envía a Gemini al pulsar Enviar.</div>
           <div class="instance-chat-history" data-sentinel-chat-history aria-live="polite"></div>
@@ -193,10 +247,64 @@
       </div>
       <div id="canvas-instances">
         <div class="panel" id="canvas-p-sentinel">
-          <div class="panel-header"><span class="panel-name">Sentinel</span><span class="panel-status ok">OK</span></div>
+          <div class="panel-header"><span class="panel-name">Sentinel</span><span class="sentinel-brain-badge" data-sentinel-brain-badge>API Gemini</span><span class="panel-status ok">OK</span></div>
           <div class="panel-body" id="canvas-b-sentinel">
+          <div class="sentinel-command-deck" data-sentinel-command-deck>
+            <div class="sentinel-brain-bar" data-sentinel-brain-controls>
+              <label>Cerebro
+                <select data-sentinel-brain-select aria-label="Cerebro de Sentinel" onchange="changeSentinelBrainMode(this)">
+                  <option value="api">API Gemini</option>
+                  <option value="web">Instancia Web (Relay / Master)</option>
+                  <option value="local">Instancia Local (IDE / CLI)</option>
+                </select>
+              </label>
+              <label data-sentinel-target-wrap hidden>Instancia
+                <select data-sentinel-target-select aria-label="Instancia cerebro de Sentinel" onchange="changeSentinelTargetInstance(this)">
+                  <option value="">Automática (primera lista)</option>
+                </select>
+              </label>
+            </div>
+            <div class="sentinel-assimilation-bar">
+              <button type="button" class="sentinel-assimilate-btn" data-sentinel-assimilate-btn onclick="runSentinelAssimilationUI(this)">🧠 Asimilar contexto (4 llamadas)</button>
+              <label class="sentinel-assimilate-option"><input type="checkbox" data-sentinel-assimilate-sync-canvas checked> Sincronizar Lienzo</label>
+            </div>
+            <div class="sentinel-assimilation-steps" data-sentinel-assimilation-steps hidden aria-live="polite"></div>
+            <details class="sentinel-subagent-deck" data-sentinel-subagent-deck>
+              <summary>🚀 Subagentes y delegación (Arena.ai / Pool)</summary>
+              <div class="sentinel-subagent-controls">
+                <div class="sentinel-subagent-row">
+                  <select data-sentinel-subagent-platform aria-label="Plataforma de subagente">
+                    <option value="arena">Arena.ai (Direct Chat)</option>
+                    <option value="chatgpt">ChatGPT</option>
+                    <option value="claude">Claude</option>
+                    <option value="gemini">Gemini Web</option>
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="grok">Grok</option>
+                    <option value="perplexity">Perplexity</option>
+                    <option value="qwen">Qwen</option>
+                    <option value="kimi">Kimi</option>
+                    <option value="aistudio">Google AI Studio</option>
+                    <option value="zai">Z.ai</option>
+                  </select>
+                  <select data-sentinel-subagent-mode aria-label="Modo de sesión del subagente">
+                    <option value="clean">Sesión Clean</option>
+                    <option value="chrome-profile">Perfil Chrome</option>
+                  </select>
+                  <button type="button" class="sentinel-subagent-launch-btn" data-sentinel-subagent-launch onclick="launchSentinelSubagentFromCard(this)">＋ Lanzar subagente</button>
+                </div>
+                <input type="text" class="sentinel-subagent-task-input" data-sentinel-subagent-task maxlength="2000" placeholder="Tarea opcional (se envía con el contexto asimilado del proyecto)...">
+                <div class="sentinel-subagent-row">
+                  <select data-sentinel-delegate-target aria-label="Subagente activo para delegar">
+                    <option value="">Delegar a instancia activa...</option>
+                  </select>
+                  <button type="button" class="sentinel-delegate-btn" data-sentinel-delegate-btn onclick="delegateSentinelSubagentFromCard(this)">Delegar tarea</button>
+                </div>
+                <div class="sentinel-subagent-status" data-sentinel-subagent-status role="status"></div>
+              </div>
+            </details>
+          </div>
           <section class="instance-chat instance-chat-panel sentinel-chat-panel">
-            <div class="instance-chat-title">Conversación Sentinel · Gemini</div>
+            <div class="instance-chat-title" data-sentinel-chat-title>Conversación Sentinel · Gemini</div>
             <div class="sentinel-chat-note">Historial local de este proyecto. Puedes conversar, consultar el estado de Relays y pedir propuestas de lanzamiento; los lanzamientos requieren confirmación.</div>
             <div class="sentinel-chat-note" data-sentinel-approvals>Requieren tu confirmación: lanzar Relays, «Pedir sugerencia a Sentinel» (envía un mensaje del Workspace a Gemini) y «Revisar chat con Sentinel» (lee un extracto limitado de un chat). Lo que escribes aquí se envía a Gemini al pulsar Enviar.</div>
             <div class="instance-chat-history" data-sentinel-chat-history aria-live="polite"></div>

@@ -26,7 +26,7 @@ const loadedLocalCoordinatorHistories = new Set()
 let initializedLocalCoordinatorDestination = false
 let localConversationThreads = new Map(), localConversationBusy = new Set(), loadedLocalConversationThreads = new Set()
 let instanceChatThreads = new Map(), instanceChatObservedThreads = new Map(), instanceChatLegacyThreads = new Map()
-let instanceChatUnassociatedContexts = new Map()
+let instanceChatUnassociatedContexts = new Map(), instanceRecognizedConversations = new Map()
 let instanceChatBusy = new Set(), instanceChatUncertain = new Set()
 let sentinelChatMessages = [], sentinelChatBusy = false, sentinelPendingLaunchProposal = null, sentinelUiState = 'loading'
 let orchestratorRuns = new Map()
@@ -135,6 +135,7 @@ function esc(s){ const d=document.createElement('div'); d.textContent=s; return 
 function ts(t){ return new Date(t).toLocaleTimeString() }
 
 function addOrchestratorLaunchLog(event){
+  if(typeof addLiveWorkspaceLog==='function'&&event)addLiveWorkspaceLog(event)
   if(event?.details?.purpose&&event.details.purpose!=='agent') return
   if(!event||!Number.isSafeInteger(event.sequence)||orchestratorLaunchEvents.has(event.sequence)) return false
   orchestratorLaunchEvents.set(event.sequence,event)
@@ -219,6 +220,13 @@ function renderOrchestratorLaunchLogs(){
         assign.textContent='Asignar revisión a IDEs seleccionadas'
         assign.addEventListener('click',()=>assignWorkspaceAlertToIdes(event,assign))
         item.appendChild(assign)
+        if(typeof createErrorResolutionControl==='function'){
+          item.appendChild(createErrorResolutionControl({
+            title:'Evento de lanzamiento '+String(event.event||'orquestador'),
+            componentId:'workspace-orchestrator',
+            buildPrompt:()=>`Revisa este aviso real del lanzamiento de instancias del Workspace y diagnostica o resuelve la causa probable.\nEvento: ${event.event}\nFecha: ${event.timestamp}\nDetalle: ${text.textContent}\nDatos técnicos: ${JSON.stringify(details)}`,
+          }))
+        }
       }
       list.appendChild(item)
     }
@@ -264,20 +272,42 @@ async function loadOrchestratorLaunchLogs(){
   statuses.forEach(node=>{node.textContent='Cargando logs de coordinación...'})
   try{
     const [activityResponse,launchResponse]=await Promise.all([
-      fetch('/api/workspace/activity?afterSequence=0&limit=100'),
+      fetch('/api/workspace/activity?scope=all&afterSequence=0&limit=150'),
       fetch('/api/launch-operations'),
     ])
     const [result,launchResult]=await Promise.all([activityResponse.json(),launchResponse.json()])
     if(!activityResponse.ok) throw new Error(result.error||`HTTP ${activityResponse.status}`)
     if(!launchResponse.ok) throw new Error(launchResult.error||`HTTP ${launchResponse.status}`)
     for(const event of result.events||[]){
+      const key='act:'+(event.sequence||event.id||(event.timestamp+':'+event.event))
+      workspaceUnifiedLogs.set(key,{...event,id:key,kind:'activity'})
       if(typeof event.event==='string'&&event.event.startsWith('relay:launch-')&&
         (!event.details?.purpose||event.details.purpose==='agent'))addOrchestratorLaunchLog(event)
+    }
+    for(const op of launchResult.operations||[]){
+      const key='op:'+op.id
+      workspaceUnifiedLogs.set(key,{
+        id:key,
+        operationId:op.id,
+        kind:'launch-operation',
+        source:'web-ui',
+        event:'launch:'+op.target+':'+op.status,
+        status:op.status,
+        target:op.target,
+        platformId:op.platformId,
+        timestamp:op.updatedAt||op.createdAt||Date.now(),
+        error:op.error,
+        details:op,
+      })
     }
     orchestratorLaunchOperations=Array.isArray(launchResult.operations)
       ?launchResult.operations.filter(operation=>operation.purpose==='agent')
       :[]
     renderOrchestratorLaunchLogs()
+    renderWorkspaceUnifiedLogs()
+    workspaceLogsStatusNodes().forEach(node=>{
+      node.textContent=workspaceUnifiedLogs.size+' evento(s) indexados y vinculados a su fuente/entidad.'
+    })
     statuses.forEach(node=>{node.textContent=result.truncated
       ?'Logs del orquestador cargados; parte de la actividad más antigua ya expiró.'
       :'Lanzamientos del modo agente y eventos recuperados del coordinador.'})
@@ -479,9 +509,8 @@ function renderOrchestratorRuns(){
             configuredLocalCoordinator?'Antigravity local · verificar':'Antigravity local · no disponible'
       :orchestratorBrain==='api'?'Coordinador API · sin actividad':
         orchestratorBrain==='web'?'Coordinador web · sin actividad':'Sin coordinador activo'
-    const activeRun=latest?.status==='busy'
-    status.textContent=activeRun?`${latest.brain} · ${latest.phase}`:
-      orchestratorBrain==='web'?(relayState?.label??idleStatus):idleStatus
+    const activeRun=Boolean(latest)
+    status.textContent=activeRun?`${latest.brain} · ${latest.phase}`:idleStatus
     status.className='panel-status '+(activeRun?latest.status:orchestratorBrain==='web'
       ?relayState?.tone??'off'
       :orchestratorBrain==='local'
@@ -573,18 +602,404 @@ function renderWorkspaceMessage(message){
   addMsg({timestamp:message.timestamp,data:{role:'ide',text:'['+message.displayName+'] '+message.text}})
 }
 
-function renderWorkspaceReports(){
-  const list=$('user-reports-list')
-  if(!list)return
-  list.replaceChildren()
-  if(!workspaceCanvasReports.length){
-    const empty=document.createElement('span')
-    empty.className='empty-hint'
-    empty.textContent='Aún no hay reportes de componentes.'
-    list.appendChild(empty)
-    return
+let workspaceReportsStatusFilter='all'
+function matchesWorkspaceReportsFilter(report){
+  if(workspaceReportsStatusFilter==='all')return true
+  const status=report.status==='active'?'active':report.status==='resolved'?'resolved':'review'
+  return status===workspaceReportsStatusFilter
+}
+function reportListContainers(){
+  return [...new Set(document.querySelectorAll('[data-user-reports-list],#user-reports-list,#classic-user-reports-list'))]
+}
+function setWorkspaceReportsFilter(value){
+  workspaceReportsStatusFilter=['all','review','active','resolved'].includes(value)?value:'all'
+  renderWorkspaceReports()
+}
+window.setWorkspaceReportsFilter=setWorkspaceReportsFilter
+function getPreferredErrorResolverTarget(){
+  try{return localStorage.getItem('workspace-error-resolver-target')||''}catch{return ''}
+}
+function setPreferredErrorResolverTarget(target){
+  try{
+    if(target&&target!=='role:error-resolver')localStorage.setItem('workspace-error-resolver-target',target)
+    else localStorage.removeItem('workspace-error-resolver-target')
+  }catch{}
+  document.querySelectorAll('[data-error-resolution-select]').forEach(select=>populateErrorResolutionSelect(select))
+}
+function getErrorResolutionTargets(){
+  const preferred=getPreferredErrorResolverTarget()
+  const targets=[
+    {
+      value:'role:error-resolver',
+      label:'🛠 Rol: Instancia encargada de errores (por defecto)'+(preferred?' · ['+preferred+']':''),
+      group:'default',
+      disabled:false,
+    },
+  ]
+  for(const li of (lastLocalInstances||[]).filter(item=>item.status!=='removed')){
+    const isReady=li.status==='ready'
+    targets.push({
+      value:'local:'+li.id,
+      label:'💻 Local: '+(li.platformName||li.platformId||'App')+' · PID '+(li.pid||'?')+(isReady?'':' ('+li.status+')'),
+      group:'active',
+      disabled:!isReady,
+    })
   }
-  for(const report of [...workspaceCanvasReports].sort((a,b)=>String(b.updatedAt||'').localeCompare(String(a.updatedAt||'')))){
+  for(const agent of workspaceRelayAgents||[]){
+    const agentStatus=agent.cdpAlive===false?'lost':agent.status
+    const roleLabel=agent.role==='primary'?'coordinador':agent.role==='error-resolver'?'encargada de errores':(agent.role||agent.agentId)
+    targets.push({
+      value:'relay:'+agent.agentId,
+      label:'🌐 Web Relay: '+roleLabel+' · '+(agent.platformId||'web')+(agent.debugPort?' · :'+agent.debugPort:'')+(agentStatus==='ready'?'':' ('+agentStatus+')'),
+      group:'active',
+      disabled:agentStatus!=='ready',
+    })
+  }
+  for(const master of window.lastMasterSessions||[]){
+    const canConverse=typeof isMasterConversationUsable==='function'?isMasterConversationUsable(master):Boolean(master.active)
+    const value=master.workspaceWorker?'relay:master-session:'+master.id:'master:'+master.id
+    targets.push({
+      value,
+      label:'👑 '+(master.workspaceWorker?'Worker Master: ':'Master: ')+(master.name||master.id)+' ('+(master.platformId||'web')+')'+(canConverse?'':' (no lista)'),
+      group:'active',
+      disabled:!canConverse||Boolean(master.error),
+    })
+  }
+  for(const participant of ideParticipants.values()){
+    const online=participant.status!=='offline'
+    targets.push({
+      value:'ide:'+participant.id,
+      label:'🧩 IDE/MCP: '+(participant.displayName||participant.id)+' ('+(participant.provider||'mcp')+')'+(online?'':' (desconectado)'),
+      group:'active',
+      disabled:!online,
+    })
+  }
+  targets.push(
+    {value:'relay',label:'🧠 Pool / Coordinador activo',group:'coordinator',disabled:false},
+    {value:'sentinel',label:'🛡 Sentinel (Gemini API)',group:'coordinator',disabled:false},
+    {value:'launch:error-resolver',label:'🚀 Lanzar nueva instancia encargada de errores…',group:'launch',disabled:false},
+    {value:'launch:clean',label:'🚀 Lanzar Web Relay Clean (encargada de errores)…',group:'launch',disabled:false},
+    {value:'launch:master',label:'🚀 Lanzar sesión Master (encargada de errores)…',group:'launch',disabled:false},
+    {value:'launch:local',label:'🚀 Lanzar aplicación Local (encargada de errores)…',group:'launch',disabled:false},
+  )
+  return targets
+}
+function populateErrorResolutionSelect(select){
+  if(!select)return
+  const previous=select.value||'role:error-resolver'
+  const targets=getErrorResolutionTargets()
+  select.replaceChildren()
+  for(const item of targets){
+    const option=document.createElement('option')
+    option.value=item.value
+    option.textContent=item.label
+    option.disabled=Boolean(item.disabled)
+    select.appendChild(option)
+  }
+  select.value=targets.some(t=>t.value===previous&&!t.disabled)?previous:'role:error-resolver'
+}
+const ERROR_RESOLUTION_STRATEGIES=[
+  {value:'auto',label:'⚡ Automático según capacidades de la instancia'},
+  {value:'diagnose',label:'🔍 Diagnóstico forense (solo lectura, causa raíz + hipótesis verificadas)'},
+  {value:'fix',label:'🛠 Parche directo y verificación (aplicar corrección y tests)'},
+  {value:'plan',label:'📋 Plan de mitigación / tareas en el Lienzo (dividir y coordinar)'},
+]
+function describeErrorResolverCapability(targetValue){
+  const raw=String(targetValue||'')
+  const viaRole=raw==='role:error-resolver'
+  const effective=viaRole?resolveDefaultErrorInstance():raw
+  let kind='web'
+  if(effective.startsWith('launch:'))kind='launch'
+  else if(effective.startsWith('ide:')||effective.startsWith('local:'))kind='direct'
+  else if(effective==='sentinel'||effective==='relay')kind='coordinator'
+  const profiles={
+    direct:{badge:'💻 Acceso directo',summary:'Puede leer y editar archivos del proyecto y ejecutar pruebas.',defaultStrategy:'fix'},
+    web:{badge:'🌐 Análisis web',summary:'Razona sobre el código pero no escribe en disco; debe entregar un diff exacto y el comando de verificación.',defaultStrategy:'diagnose'},
+    coordinator:{badge:'🧭 Coordinación',summary:'Verifica evidencia y reparte el trabajo; no edita archivos por sí misma.',defaultStrategy:'plan'},
+    launch:{badge:'🚀 Por lanzar',summary:'La capacidad se definirá al lanzar la instancia (se recomienda una con acceso directo).',defaultStrategy:'fix'},
+  }
+  return {kind,effective,viaRole,...profiles[kind]}
+}
+function resolveErrorResolutionStrategy(strategy,capability){
+  return !strategy||strategy==='auto'?capability.defaultStrategy:strategy
+}
+function collectCorrelatedWorkspaceLogs(ctx,limit){
+  const max=limit||6
+  const found=[]
+  try{
+    const componentId=ctx&&ctx.componentId&&ctx.componentId!=='workspace-logs'?String(ctx.componentId):''
+    const reportId=ctx&&ctx.reportId?String(ctx.reportId):''
+    if(!componentId&&!reportId)return found
+    for(const entry of workspaceUnifiedLogs.values()){
+      if(ctx&&ctx.logId&&String(entry.id||entry.sequence||entry.timestamp||'')===String(ctx.logId))continue
+      let match=false
+      if(componentId){
+        try{match=resolveLogEntityLinks(entry).some(link=>link.componentId===componentId)}catch{match=false}
+      }
+      if(!match&&reportId){
+        try{match=JSON.stringify(entry).includes(reportId)}catch{match=false}
+      }
+      if(match)found.push({entry,severity:classifyWorkspaceLogSeverity(entry),summary:formatWorkspaceLogSummary(entry)})
+    }
+  }catch{
+    return found
+  }
+  const rank={error:0,warn:1,info:2}
+  found.sort((a,b)=>(rank[a.severity]??2)-(rank[b.severity]??2)||(Number(b.entry.timestamp)||0)-(Number(a.entry.timestamp)||0))
+  return found.slice(0,max)
+}
+function countCorrelatedWorkspaceLogs(ctx){
+  return collectCorrelatedWorkspaceLogs(ctx,500).length
+}
+function composeErrorResolutionPrompt(basePrompt,contextMeta,strategy,targetValue){
+  const capability=describeErrorResolverCapability(targetValue)
+  const resolved=resolveErrorResolutionStrategy(strategy,capability)
+  const strategyLabel=(ERROR_RESOLUTION_STRATEGIES.find(item=>item.value===resolved)||ERROR_RESOLUTION_STRATEGIES[0]).label
+  const logs=collectCorrelatedWorkspaceLogs(contextMeta,6)
+  const logBlock=logs.length
+    ?'\n\nLogs correlacionados recientes ('+logs.length+', errores primero):\n'+logs.map(({entry,severity,summary})=>{
+      const ts=Number(entry.timestamp)||Date.now()
+      return '- ['+severity.toUpperCase()+'] '+new Date(ts).toISOString()+' · '+summary
+    }).join('\n')
+    :'\n\nNo hay logs correlacionados recientes para este componente; si necesitas evidencia, búscala tú mismo antes de concluir.'
+  let instructions
+  if(resolved==='diagnose'){
+    instructions='Modo solo lectura: no modifiques archivos. Identifica la causa raíz, enumera las hipótesis y, para cada una, la evidencia que la confirma o la descarta. Termina con la corrección recomendada.'
+  }else if(resolved==='fix'){
+    instructions=capability.kind==='direct'||capability.kind==='launch'
+      ?'Inspecciona los archivos reales, aplica la corrección mínima necesaria, ejecuta las pruebas relacionadas y informa qué archivos cambiaste y el resultado de la verificación.'
+      :'No tienes acceso directo a los archivos: entrega un diff exacto (archivo, texto anterior y nuevo) y el comando para verificarlo, de modo que otra instancia con acceso pueda aplicarlo.'
+  }else{
+    instructions='No modifiques código. Divide el problema en subtareas pequeñas con rol sugerido, dependencias y criterio de verificación, y regístralas como tareas en el Lienzo del proyecto.'
+  }
+  return String(basePrompt||'')+logBlock+
+    '\n\nEstrategia de abordaje: '+strategyLabel+
+    '\nCapacidad de la instancia: '+capability.badge+' — '+capability.summary+
+    '\nInstrucciones: '+instructions
+}
+function resolveDefaultErrorInstance(){
+  const preferred=getPreferredErrorResolverTarget()
+  const targets=getErrorResolutionTargets()
+  if(preferred&&targets.some(t=>t.value===preferred&&!t.disabled))return preferred
+  const dedicatedRelay=(workspaceRelayAgents||[]).find(a=>
+    a.status==='ready'&&a.cdpAlive!==false&&/error|debug|fix|qa|inciden/i.test(String(a.role||a.name||''))
+  )
+  if(dedicatedRelay)return 'relay:'+dedicatedRelay.agentId
+  const readyIde=[...ideParticipants.values()].find(p=>p.status!=='offline')
+  if(readyIde)return 'ide:'+readyIde.id
+  const readyLocal=(lastLocalInstances||[]).find(li=>li.status==='ready')
+  if(readyLocal)return 'local:'+readyLocal.id
+  const readyRelay=(workspaceRelayAgents||[]).find(a=>a.status==='ready'&&a.cdpAlive!==false)
+  if(readyRelay)return 'relay:'+readyRelay.agentId
+  const readyMaster=(window.lastMasterSessions||[]).find(m=>typeof isMasterConversationUsable==='function'?isMasterConversationUsable(m):m.active)
+  if(readyMaster)return readyMaster.workspaceWorker?'relay:master-session:'+readyMaster.id:'master:'+readyMaster.id
+  const currentDest=$('destination')?.value
+  if(currentDest&&currentDest!=='sentinel')return currentDest
+  return 'sentinel'
+}
+async function dispatchPromptToTarget(targetValue,promptText,contextMeta,statusNode){
+  const effectiveTarget=targetValue==='role:error-resolver'?resolveDefaultErrorInstance():targetValue
+  if(effectiveTarget.startsWith('launch:')){
+    const launchMode=effectiveTarget.slice('launch:'.length)
+    const launchOpts={
+      role:'error-resolver',
+      errorContext:{
+        title:contextMeta?.title||'Incidencia del Workspace',
+        prompt:promptText,
+        componentId:contextMeta?.componentId||'',
+        reportId:contextMeta?.reportId||'',
+      },
+    }
+    if(launchMode==='local')launchOpts.target='local'
+    else if(launchMode==='master')launchOpts.target='master'
+    else if(launchMode==='clean')launchOpts.target='relay'
+    if(typeof window.createLaunchDialog==='function'){
+      window.createLaunchDialog(launchOpts)
+      if(statusNode)statusNode.textContent='Diálogo de lanzamiento abierto con rol «Instancia encargada de errores».'
+    }else if(statusNode){
+      statusNode.textContent='El lanzador de instancias no está disponible en esta vista.'
+    }
+    return true
+  }
+  const dest=$('destination')
+  const promptInput=$('prompt')
+  if(dest&& promptInput && Array.from(dest.options).some(opt=>opt.value===effectiveTarget&&!opt.disabled)){
+    const prevDest=dest.value
+    const prevPrompt=promptInput.value
+    dest.value=effectiveTarget
+    promptInput.value=promptText
+    await send()
+    const sentOk=promptInput.value===''
+    if(!sentOk){
+      promptInput.value=prevPrompt
+    }
+    dest.value=prevDest
+    if(statusNode){
+      statusNode.textContent=sentOk
+        ?'Enviado a '+effectiveTarget+' (encargada de errores).'
+        :'Se intentó enviar a '+effectiveTarget+'; revisa el estado de la instancia.'
+    }
+    return sentOk
+  }
+  if(effectiveTarget.startsWith('ide:')){
+    const participantId=effectiveTarget.slice('ide:'.length)
+    const response=await fetch('/api/workspace/assign',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({participantIds:[participantId],prompt:promptText}),
+    })
+    const result=await response.json()
+    if(!response.ok)throw new Error(result.error||'No se pudo asignar a la instancia IDE.')
+    if(statusNode)statusNode.textContent='Incidencia asignada a '+effectiveTarget+'.'
+    return true
+  }
+  if(effectiveTarget.startsWith('local:')){
+    const instanceId=effectiveTarget.slice('local:'.length)
+    const response=await fetch('/api/workspace/local-prompt',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({instanceId,prompt:promptText}),
+    })
+    const result=await response.json()
+    if(!response.ok)throw new Error(result.error||'No se pudo enviar a la instancia local.')
+    if(statusNode)statusNode.textContent='Incidencia enviada a instancia local ('+instanceId+').'
+    return true
+  }
+  if(effectiveTarget.startsWith('relay:')||effectiveTarget.startsWith('master:')){
+    const instanceId=effectiveTarget.startsWith('master:')
+      ?'master-session:'+effectiveTarget.slice('master:'.length)
+      :effectiveTarget.slice('relay:'.length)
+    const response=await fetch('/api/workspace/instance-chat',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({instanceId,text:promptText,conversationId:'main'}),
+    })
+    const result=await response.json()
+    if(!response.ok||!result.ok)throw new Error(result.error||'No se pudo enviar a la instancia '+instanceId)
+    if(statusNode)statusNode.textContent='Incidencia enviada a '+instanceId+'.'
+    return true
+  }
+  if(effectiveTarget==='sentinel'){
+    const ok=await sendSentinelChatMessage(promptText,null)
+    if(statusNode)statusNode.textContent=ok?'Incidencia enviada a Sentinel.':'No se pudo enviar a Sentinel.'
+    return ok
+  }
+  if(promptInput){
+    promptInput.value=promptInput.value.trim()?promptInput.value.trim()+'\n\n'+promptText:promptText
+    promptInput.dispatchEvent(new Event('input',{bubbles:true}))
+    promptInput.focus()
+    if(statusNode)statusNode.textContent='Borrador preparado en el cuadro de conversación.'
+    return true
+  }
+  return false
+}
+function createErrorResolutionControl(config){
+  const bar=document.createElement('div')
+  bar.className='workspace-error-resolution-bar'
+  bar.dataset.errorResolutionBar=''
+  const select=document.createElement('select')
+  select.className='workspace-error-resolution-select workspace-error-target-select'
+  select.dataset.errorResolutionSelect=''
+  select.setAttribute('aria-label','Instancia encargada de atender este error o reporte')
+  populateErrorResolutionSelect(select)
+  const attendBtn=document.createElement('button')
+  attendBtn.type='button'
+  attendBtn.className='workspace-error-attend-btn'
+  attendBtn.textContent='🛠 Atender con instancia'
+  const draftBtn=document.createElement('button')
+  draftBtn.type='button'
+  draftBtn.className='workspace-error-draft-btn'
+  draftBtn.textContent='✎ Preparar en Conversación'
+  const pinBtn=document.createElement('button')
+  pinBtn.type='button'
+  pinBtn.className='workspace-error-pin-btn'
+  pinBtn.textContent='📌 Fijar como encargada'
+  pinBtn.title='Fijar la instancia seleccionada como predeterminada para el rol «Instancia encargada de errores»'
+  pinBtn.hidden=true
+  const status=document.createElement('small')
+  status.className='workspace-error-resolution-status'
+  status.setAttribute('role','status')
+  status.setAttribute('aria-live','polite')
+  select.addEventListener('change',()=>{
+    const val=select.value
+    pinBtn.hidden=!val||val==='role:error-resolver'||val.startsWith('launch:')
+    attendBtn.textContent=val.startsWith('launch:')?'🚀 Lanzar instancia encargada':'🛠 Atender con instancia'
+  })
+  pinBtn.addEventListener('click',()=>{
+    setPreferredErrorResolverTarget(select.value)
+    pinBtn.hidden=true
+    status.textContent='Instancia '+select.value+' fijada como encargada de errores por defecto.'
+  })
+  attendBtn.addEventListener('click',async()=>{
+    attendBtn.disabled=true
+    try{
+      const promptText=typeof config.buildPrompt==='function'?config.buildPrompt():String(config.prompt||'')
+      await dispatchPromptToTarget(select.value,promptText,config,status)
+    }catch(error){
+      status.textContent='Error al despachar incidencia: '+String(error)
+    }finally{
+      attendBtn.disabled=false
+    }
+  })
+  draftBtn.addEventListener('click',()=>{
+    if(typeof config.onDraft==='function'){
+      config.onDraft(draftBtn,status)
+      return
+    }
+    const prompt=$('prompt')
+    if(!prompt){
+      status.textContent='No está disponible el cuadro de mensaje.'
+      return
+    }
+    const targetVal=select.value==='role:error-resolver'?resolveDefaultErrorInstance():select.value
+    const dest=$('destination')
+    if(dest&&targetVal&&!targetVal.startsWith('launch:')&&Array.from(dest.options).some(o=>o.value===targetVal&&!o.disabled)){
+      dest.value=targetVal
+      dest.dispatchEvent(new Event('change',{bubbles:true}))
+    }
+    const draft=typeof config.buildPrompt==='function'?config.buildPrompt():String(config.prompt||'')
+    prompt.value=prompt.value.trim()?prompt.value.trim()+'\n\n'+draft:draft
+    prompt.dispatchEvent(new Event('input',{bubbles:true}))
+    prompt.focus()
+    draftBtn.textContent='Borrador listo · aún no enviado'
+    status.textContent='Borrador preparado en el cuadro de conversación.'
+  })
+  bar.append(select,attendBtn,draftBtn,pinBtn,status)
+  return bar
+}
+async function updateWorkspaceReportStatus(reportId,nextStatus,statusNode){
+  try{
+    const response=await fetch('/api/workspace/canvas/reports/status',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({reportId,status:nextStatus}),
+    })
+    const result=await response.json()
+    if(!response.ok)throw new Error(result.error||`HTTP ${response.status}`)
+    if(result.report)addWorkspaceReport(result.report)
+    if(statusNode)statusNode.textContent='Estado del reporte '+reportId+' actualizado a '+nextStatus+'.'
+  }catch(error){
+    if(statusNode)statusNode.textContent='No se pudo actualizar el estado: '+String(error)
+  }
+}
+function renderWorkspaceReports(){
+  const lists=reportListContainers()
+  if(!lists.length)return
+  const filtered=[...workspaceCanvasReports]
+    .filter(matchesWorkspaceReportsFilter)
+    .sort((a,b)=>String(b.updatedAt||'').localeCompare(String(a.updatedAt||'')))
+  for(const list of lists){
+    list.replaceChildren()
+    if(!filtered.length){
+      const empty=document.createElement('span')
+      empty.className='empty-hint'
+      empty.textContent=workspaceCanvasReports.length
+        ?'No hay reportes que coincidan con el filtro seleccionado.'
+        :'Aún no hay reportes de componentes. Usa «🖌 Reportar con pincel» para señalar cualquier elemento.'
+      list.appendChild(empty)
+      continue
+    }
+    for(const report of filtered){
     const item=document.createElement('article')
     item.className='workspace-report-item'
     item.dataset.workspaceReportId=String(report.id||'')
@@ -623,6 +1038,28 @@ function renderWorkspaceReports(){
       }
       item.appendChild(verification)
     }
+    const metaActions=document.createElement('div')
+    metaActions.className='workspace-report-actions'
+    if(report.componentId){
+      const focusBtn=document.createElement('button')
+      focusBtn.type='button'
+      focusBtn.className='workspace-entity-badge'
+      focusBtn.textContent='🔍 Ir al componente ('+report.componentId+')'
+      focusBtn.addEventListener('click',()=>window.workspaceLayout?.focusComponent?.(report.componentId))
+      metaActions.appendChild(focusBtn)
+    }
+    const statusSelect=document.createElement('select')
+    statusSelect.className='workspace-report-status-select'
+    statusSelect.setAttribute('aria-label','Estado del reporte '+report.id)
+    for(const [val,lbl] of [['review','Por revisar'],['active','Activo'],['resolved','Resuelto']]){
+      const opt=document.createElement('option')
+      opt.value=val
+      opt.textContent='Estado: '+lbl
+      statusSelect.appendChild(opt)
+    }
+    statusSelect.value=report.status==='active'?'active':report.status==='resolved'?'resolved':'review'
+    statusSelect.addEventListener('change',()=>void updateWorkspaceReportStatus(report.id,statusSelect.value,$('user-reports-status')))
+    metaActions.appendChild(statusSelect)
     if(report.verification?.sentinel?.status!=='reviewed'&&
       report.verification?.sentinel?.status!=='blocked-sensitive'){
       const review=document.createElement('button')
@@ -630,9 +1067,23 @@ function renderWorkspaceReports(){
       review.textContent='Enviar descripción y evidencia a Gemini para revisión'
       review.setAttribute('aria-label','Dar consentimiento y pedir a Sentinel que revise este reporte con Gemini')
       review.addEventListener('click',()=>reviewWorkspaceReportWithSentinel(report,review))
-      item.appendChild(review)
+      metaActions.appendChild(review)
     }
+    item.appendChild(metaActions)
+    const resolutionBar=createErrorResolutionControl({
+      title:'Reporte '+report.id+' ('+(report.target||'componente')+')',
+      componentId:report.componentId||'',
+      reportId:report.id||'',
+      buildPrompt:()=>{
+        const sentinelNote=report.verification?.sentinel?.summary
+          ?'\nRevisión Sentinel: '+report.verification.sentinel.summary:''
+        return `Atiende y resuelve el reporte ${report.id} del Workspace.\nComponente/elemento: ${report.target||'sin identificar'} (${report.componentId||'sin id'})\nEstado: ${report.status||'review'}\nDescripción del usuario: ${report.description||''}${sentinelNote}\n\nDiagnostica la causa raíz con evidencia verificable y propón o aplica la solución correspondiente según tus capacidades.`
+      },
+      onDraft:(btn)=>prepareWorkspaceReportReview(report,btn),
+    })
+    item.appendChild(resolutionBar)
     list.appendChild(item)
+    }
   }
   renderWorkspaceReportMessages()
 }
@@ -659,6 +1110,14 @@ async function reviewWorkspaceReportWithSentinel(report,button){
   }
 }
 
+window.renderWorkspaceReports=renderWorkspaceReports
+window.configureErrorResolutionRuntime=function(opts){
+  if(Array.isArray(opts?.localInstances))lastLocalInstances=opts.localInstances
+  if(Array.isArray(opts?.relayAgents))workspaceRelayAgents=opts.relayAgents
+  if(Array.isArray(opts?.masterSessions))window.lastMasterSessions=opts.masterSessions
+  if(Array.isArray(opts?.reports))workspaceCanvasReports=opts.reports
+  document.querySelectorAll('[data-error-resolution-select]').forEach(select=>populateErrorResolutionSelect(select))
+}
 function addWorkspaceReport(report){
   if(!report||report.origin!=='workspace-report'||typeof report.id!=='string')return
   workspaceCanvasReports=workspaceCanvasReports.filter(existing=>existing.id!==report.id)
@@ -745,6 +1204,395 @@ async function loadWorkspaceReports(){
   }catch(error){
     if(status)status.textContent='No se pudieron cargar los informes del Lienzo: '+String(error)
   }
+}
+
+let workspaceUnifiedLogs=new Map()
+let workspaceLogsSourceFilter='all'
+let workspaceLogsSeverityFilter='all'
+let workspaceLogsEntityFilter='all'
+let workspaceLogsSearchFilter=''
+
+function workspaceLogsContainers(){
+  return [...new Set(document.querySelectorAll('[data-workspace-logs-list],#workspace-logs-list,#classic-workspace-logs-list'))]
+}
+function workspaceLogsStatusNodes(){
+  return [...new Set(document.querySelectorAll('[data-workspace-logs-status],#workspace-logs-status'))]
+}
+function setWorkspaceLogsSourceFilter(val){
+  workspaceLogsSourceFilter=val||'all'
+  renderWorkspaceUnifiedLogs()
+}
+function setWorkspaceLogsSeverityFilter(val){
+  workspaceLogsSeverityFilter=val||'all'
+  renderWorkspaceUnifiedLogs()
+}
+function setWorkspaceLogsEntityFilter(val){
+  workspaceLogsEntityFilter=val||'all'
+  document.querySelectorAll('[data-workspace-logs-entity-filter]').forEach(sel=>{
+    if(sel.value!==workspaceLogsEntityFilter)sel.value=workspaceLogsEntityFilter
+  })
+  renderWorkspaceUnifiedLogs()
+}
+function setWorkspaceLogsSearchFilter(val){
+  workspaceLogsSearchFilter=String(val||'').trim().toLocaleLowerCase()
+  renderWorkspaceUnifiedLogs()
+}
+window.setWorkspaceLogsSourceFilter=setWorkspaceLogsSourceFilter
+window.setWorkspaceLogsSeverityFilter=setWorkspaceLogsSeverityFilter
+window.setWorkspaceLogsEntityFilter=setWorkspaceLogsEntityFilter
+window.setWorkspaceLogsSearchFilter=setWorkspaceLogsSearchFilter
+
+function classifyWorkspaceLogSeverity(entry){
+  const ev=String(entry.event||entry.status||'').toLocaleLowerCase()
+  const detailText=JSON.stringify(entry.details||entry.error||'').toLocaleLowerCase()
+  if(ev.includes('fail')||ev.includes('error')||entry.status==='failed'||detailText.includes('"error"'))return 'error'
+  if(ev.includes('unknown')||ev.includes('warn')||ev.includes('alert')||ev.includes('blocked')||entry.status==='unknown')return 'warn'
+  return 'info'
+}
+function resolveLogEntityLinks(entry){
+  const links=[]
+  const d=entry.details||{}
+  const source=String(entry.source||(entry.kind==='launch-operation'?'web-ui':'workspace'))
+  const instanceId=String(d.instanceId||d.agentId||d.localInstanceId||entry.instanceId||'').trim()
+  const platformId=String(d.platformId||entry.platformId||'').trim()
+  const participantId=String(d.participantId||d.clientId||'').trim()
+  const operationId=String(d.operationId||entry.operationId||(entry.kind==='launch-operation'?entry.id:'')||'').trim()
+  const executionId=String(d.executionId||d.runId||'').trim()
+  let componentId=String(d.componentId||'').trim()
+  const reportId=String(d.reportId||'').trim()
+  const taskId=String(d.taskId||entry.taskId||'').trim()
+  if(!componentId){
+    const combinedText=(String(entry.summary||d.summary||'')+' '+JSON.stringify(d)).toLocaleLowerCase()
+    if(combinedText.includes('sec-user-reports')||combinedText.includes('workspace-reports'))componentId='workspace-reports'
+    else if(combinedText.includes('sec-workspace-logs')||combinedText.includes('workspace-logs'))componentId='workspace-logs'
+    else if(combinedText.includes('sec-project-documents')||combinedText.includes('project-documents'))componentId='project-documents'
+  }
+  if(instanceId){
+    links.push({
+      key:'instance:'+instanceId,
+      type:'instance',
+      id:instanceId,
+      label:'🖥 Instancia: '+instanceId+(platformId?' ('+platformId+')':''),
+      componentId:'workspace-instances',
+    })
+  }else if(platformId){
+    links.push({
+      key:'platform:'+platformId,
+      type:'platform',
+      id:platformId,
+      label:'📦 Plataforma: '+platformId,
+      componentId:'workspace-instances',
+    })
+  }
+  if(participantId){
+    links.push({
+      key:'ide:'+participantId,
+      type:'ide',
+      id:participantId,
+      label:'🧩 Participante MCP/IDE: '+participantId,
+      componentId:'workspace-collaboration',
+    })
+  }
+  if(executionId){
+    links.push({
+      key:'execution:'+executionId,
+      type:'execution',
+      id:executionId,
+      label:'⚙ Ejecución Orquestador: '+executionId.slice(0,12),
+      componentId:'workspace-orchestrator',
+    })
+  }
+  if(operationId){
+    links.push({
+      key:'operation:'+operationId,
+      type:'operation',
+      id:operationId,
+      label:'🚀 Operación Lanzamiento: '+operationId.slice(0,12),
+      componentId:'workspace-orchestrator',
+    })
+  }
+  if(componentId){
+    links.push({
+      key:'component:'+componentId,
+      type:'component',
+      id:componentId,
+      label:'📐 Componente: '+componentId,
+      componentId,
+    })
+  }
+  if(reportId){
+    links.push({
+      key:'report:'+reportId,
+      type:'report',
+      id:reportId,
+      label:'🖌 Reporte: '+reportId,
+      componentId:'workspace-reports',
+    })
+  }
+  if(taskId){
+    links.push({
+      key:'task:'+taskId,
+      type:'task',
+      id:taskId,
+      label:'📋 Tarea: '+taskId,
+      componentId:'project-documents',
+    })
+  }
+  if(!links.length){
+    const fallbackComp=source==='coordinator'?'workspace-orchestrator'
+      :source==='sentinel'?'workspace-sentinel'
+      :source==='mcp'?'workspace-collaboration'
+      :'workspace-instances'
+    links.push({
+      key:'source:'+source,
+      type:'source',
+      id:source,
+      label:'📡 Fuente: '+source,
+      componentId:fallbackComp,
+    })
+  }
+  return links
+}
+function focusWorkspaceEntity(link){
+  if(!link)return
+  if(link.type==='instance'){
+    const rawId=link.id.replace(/^relay:|^local:|^master:/,'')
+    const panel=document.getElementById('canvas-p-'+rawId)||
+      document.getElementById('classic-p-'+rawId)||
+      document.getElementById('p-'+rawId)||
+      document.querySelector(`[data-roster-key*="${CSS.escape(rawId)}"]`)
+    if(panel){
+      if(link.componentId)window.workspaceLayout?.focusComponent?.(link.componentId)
+      panel.scrollIntoView({behavior:'smooth',block:'center'})
+      panel.classList.add('wl-component-focused')
+      setTimeout(()=>panel.classList.remove('wl-component-focused'),1800)
+      return
+    }
+  }
+  if(link.type==='report'){
+    window.workspaceLayout?.focusComponent?.('workspace-reports')
+    const card=document.querySelector(`[data-workspace-report-id="${CSS.escape(link.id)}"]`)
+    if(card){
+      card.scrollIntoView({behavior:'smooth',block:'center'})
+      card.classList.add('wl-component-focused')
+      setTimeout(()=>card.classList.remove('wl-component-focused'),1800)
+      return
+    }
+  }
+  if(link.componentId){
+    window.workspaceLayout?.focusComponent?.(link.componentId)
+  }
+}
+function refreshWorkspaceLogsEntitySelects(allLinks){
+  document.querySelectorAll('[data-workspace-logs-entity-filter]').forEach(select=>{
+    const prev=workspaceLogsEntityFilter||'all'
+    select.replaceChildren()
+    const allOpt=document.createElement('option')
+    allOpt.value='all'
+    allOpt.textContent='Todas las entidades vinculadas'
+    select.appendChild(allOpt)
+    for(const [key,label] of allLinks.entries()){
+      const opt=document.createElement('option')
+      opt.value=key
+      opt.textContent=label
+      select.appendChild(opt)
+    }
+    select.value=allLinks.has(prev)?prev:'all'
+  })
+}
+function formatWorkspaceLogSummary(entry){
+  const d=entry.details||{}
+  if(entry.kind==='launch-operation'){
+    const statusLabels={running:'En curso',succeeded:'Completado',failed:'Con fallos',unknown:'Resultado incierto'}
+    const target=entry.target==='local'?'Instancia local':entry.target==='master'?'Master':'Relay'
+    return `[Lanzamiento ${statusLabels[entry.status]||entry.status}] ${target} · ${entry.platformId||'plataforma'}`+(entry.error?` — ${entry.error}`:'')
+  }
+  if(d.summary)return String(d.summary)
+  if(d.failure)return String(d.failure)
+  if(d.message)return String(d.message)
+  if(d.error)return String(d.error)
+  const ev=String(entry.event||'evento')
+  const targetPart=d.instanceId||d.agentId||d.platformId||d.participantId||''
+  return ev+(targetPart?' · '+targetPart:'')
+}
+function renderWorkspaceUnifiedLogs(){
+  const lists=workspaceLogsContainers()
+  if(!lists.length)return
+  const entries=[...workspaceUnifiedLogs.values()].sort((a,b)=>(Number(b.timestamp)||0)-(Number(a.timestamp)||0))
+  const entityCatalog=new Map()
+  const enriched=entries.map(entry=>{
+    const severity=classifyWorkspaceLogSeverity(entry)
+    const links=resolveLogEntityLinks(entry)
+    for(const l of links){
+      if(!entityCatalog.has(l.key))entityCatalog.set(l.key,l.label)
+    }
+    const summary=formatWorkspaceLogSummary(entry)
+    return {entry,severity,links,summary}
+  })
+  refreshWorkspaceLogsEntitySelects(entityCatalog)
+  const filtered=enriched.filter(({entry,severity,links,summary})=>{
+    const source=String(entry.source||(entry.kind==='launch-operation'?'web-ui':'workspace'))
+    if(workspaceLogsSourceFilter!=='all'&&source!==workspaceLogsSourceFilter)return false
+    if(workspaceLogsSeverityFilter!=='all'&&severity!==workspaceLogsSeverityFilter)return false
+    if(workspaceLogsEntityFilter!=='all'&&!links.some(l=>l.key===workspaceLogsEntityFilter))return false
+    if(workspaceLogsSearchFilter){
+      const haystack=(summary+' '+JSON.stringify(entry.details||{})+' '+links.map(l=>l.label).join(' ')).toLocaleLowerCase()
+      if(!haystack.includes(workspaceLogsSearchFilter))return false
+    }
+    return true
+  })
+  for(const list of lists){
+    list.replaceChildren()
+    if(!filtered.length){
+      const empty=document.createElement('span')
+      empty.className='empty-hint'
+      empty.textContent=entries.length
+        ?'No hay entradas de log que coincidan con los filtros activos.'
+        :'Aún no hay eventos registrados en el diario del Workspace.'
+      list.appendChild(empty)
+      continue
+    }
+    for(const {entry,severity,links,summary} of filtered.slice(0,120)){
+      const item=document.createElement('article')
+      item.className='workspace-log-item severity-'+severity
+      item.dataset.workspaceLogId=String(entry.id||entry.sequence||entry.timestamp||'')
+      const header=document.createElement('div')
+      header.className='workspace-log-header'
+      const badge=document.createElement('span')
+      badge.className='workspace-log-severity '+severity
+      badge.textContent=severity==='error'?'⛔ Error':severity==='warn'?'⚠ Aviso':'ℹ Info'
+      const title=document.createElement('strong')
+      title.textContent=summary
+      const time=document.createElement('time')
+      const ts=Number(entry.timestamp)||Date.now()
+      time.dateTime=new Date(ts).toISOString()
+      time.textContent=new Date(ts).toLocaleTimeString()
+      header.append(badge,title,time)
+      const entitiesRow=document.createElement('div')
+      entitiesRow.className='workspace-log-entities'
+      for(const link of links){
+        const focusChip=document.createElement('button')
+        focusChip.type='button'
+        focusChip.className='workspace-entity-badge'
+        focusChip.textContent=link.label
+        focusChip.title='Ir a la fuente/entidad vinculada ('+link.label+')'
+        focusChip.addEventListener('click',()=>focusWorkspaceEntity(link))
+        const filterChip=document.createElement('button')
+        filterChip.type='button'
+        filterChip.className='workspace-entity-filter-chip'
+        filterChip.textContent=workspaceLogsEntityFilter===link.key?'✓ Filtrando':'🎯 Filtrar'
+        filterChip.title='Filtrar todos los logs de esta entidad'
+        filterChip.addEventListener('click',()=>{
+          setWorkspaceLogsEntityFilter(workspaceLogsEntityFilter===link.key?'all':link.key)
+        })
+        entitiesRow.append(focusChip,filterChip)
+      }
+      item.append(header,entitiesRow)
+      const rawDetails=entry.details||entry.error
+      if(rawDetails&&Object.keys(rawDetails).length){
+        const detailsToggle=document.createElement('details')
+        detailsToggle.className='workspace-log-details'
+        const detailsSummary=document.createElement('summary')
+        detailsSummary.textContent='Ver contexto técnico vinculado'
+        const pre=document.createElement('pre')
+        pre.textContent=typeof rawDetails==='string'?rawDetails:JSON.stringify(rawDetails,null,2)
+        detailsToggle.append(detailsSummary,pre)
+        item.appendChild(detailsToggle)
+      }
+      if(severity==='error'||severity==='warn'){
+        const resolutionBar=createErrorResolutionControl({
+          title:'Log '+String(entry.event||entry.id||'incidencia'),
+          componentId:links[0]?.componentId||'workspace-logs',
+          buildPrompt:()=>{
+            const linkedNames=links.map(l=>l.label).join(', ')
+            const detailPayload=typeof rawDetails==='string'?rawDetails:JSON.stringify(rawDetails||{},null,2)
+            return `Analiza y resuelve esta incidencia registrada en los Logs del Workspace.\nResumen: ${summary}\nEvento: ${entry.event||entry.kind||'log'}\nEntidades vinculadas: ${linkedNames}\nFecha: ${new Date(ts).toISOString()}\nContexto técnico:\n${detailPayload}\n\nDiagnostica la causa raíz con evidencia verificable e indica o aplica la solución correspondiente.`
+          },
+        })
+        item.appendChild(resolutionBar)
+      }else{
+        const askResolve=document.createElement('button')
+        askResolve.type='button'
+        askResolve.className='workspace-log-open-resolver'
+        askResolve.textContent='🛠 Atender o enviar este evento a una instancia…'
+        askResolve.addEventListener('click',()=>{
+          askResolve.replaceWith(createErrorResolutionControl({
+            title:'Log '+String(entry.event||entry.id||'evento'),
+            componentId:links[0]?.componentId||'workspace-logs',
+            buildPrompt:()=>{
+              const linkedNames=links.map(l=>l.label).join(', ')
+              const detailPayload=typeof rawDetails==='string'?rawDetails:JSON.stringify(rawDetails||{},null,2)
+              return `Revisa este evento de los Logs del Workspace.\nResumen: ${summary}\nEntidades vinculadas: ${linkedNames}\nContexto técnico:\n${detailPayload}`
+            },
+          }))
+        })
+        item.appendChild(askResolve)
+      }
+      list.appendChild(item)
+    }
+  }
+}
+async function loadWorkspaceUnifiedLogs(){
+  const statusNodes=workspaceLogsStatusNodes()
+  statusNodes.forEach(node=>{node.textContent='Sincronizando registro de eventos y entidades vinculadas…'})
+  try{
+    const [activityResult,launchResult]=await Promise.allSettled([
+      fetch('/api/workspace/activity?scope=all&afterSequence=0&limit=150').then(async res=>({res,data:await res.json()})),
+      fetch('/api/launch-operations').then(async res=>({res,data:await res.json()})),
+    ])
+    const activityRes=activityResult.status==='fulfilled'?activityResult.value.res:null
+    const activityData=activityResult.status==='fulfilled'?activityResult.value.data:{}
+    const launchRes=launchResult.status==='fulfilled'?launchResult.value.res:null
+    const launchData=launchResult.status==='fulfilled'?launchResult.value.data:{}
+    const sourceErrors=[activityResult,launchResult].filter(r=>r.status==='rejected').map(r=>String(r.reason))
+    if(activityRes?.ok&&Array.isArray(activityData.events)){
+      for(const ev of activityData.events){
+        const key='act:'+(ev.sequence||ev.id||(ev.timestamp+':'+ev.event))
+        workspaceUnifiedLogs.set(key,{...ev,id:key,kind:'activity'})
+      }
+    }
+    if(launchRes?.ok&&Array.isArray(launchData.operations)){
+      for(const op of launchData.operations){
+        const key='op:'+op.id
+        workspaceUnifiedLogs.set(key,{
+          id:key,
+          operationId:op.id,
+          kind:'launch-operation',
+          source:'web-ui',
+          event:'launch:'+op.target+':'+op.status,
+          status:op.status,
+          target:op.target,
+          platformId:op.platformId,
+          timestamp:op.updatedAt||op.createdAt||Date.now(),
+          error:op.error,
+          details:op,
+        })
+      }
+    }
+    renderWorkspaceUnifiedLogs()
+    const partialNote=sourceErrors.length?' · Fuente no disponible: '+sourceErrors.join('; '):''
+    statusNodes.forEach(node=>{
+      node.textContent=workspaceUnifiedLogs.size+' evento(s) indexados y vinculados a su fuente/entidad.'+partialNote
+    })
+  }catch(error){
+    statusNodes.forEach(node=>{
+      node.textContent='No se pudieron sincronizar todos los logs: '+String(error)
+    })
+  }
+}
+window.loadWorkspaceUnifiedLogs=loadWorkspaceUnifiedLogs
+function addLiveWorkspaceLog(event){
+  if(!event)return
+  const key='live:'+(event.sequence||event.id||(Date.now()+':'+Math.random().toString(36).slice(2,7)))
+  workspaceUnifiedLogs.set(key,{
+    id:key,
+    kind:'activity',
+    source:event.source||'workspace',
+    event:event.event||event.type||'workspace:event',
+    timestamp:event.timestamp||Date.now(),
+    details:event.details||event.data||event,
+  })
+  renderWorkspaceUnifiedLogs()
 }
 
 function renderSentinelChat(){
@@ -1353,10 +2201,96 @@ function renderInstanceChatHistory(container,instanceId,conversationId){
     details.className='instance-chat-observed'
     details.open=true
     const summary=document.createElement('summary')
+    const olderMessages=observed.messages.length>30?observed.messages.slice(0,-30):[]
     const visibleMessages=observed.messages.slice(-30)
     summary.textContent='Conversación web observada · últimos '+visibleMessages.length+' de '+observed.messages.length+' mensajes'+
       (observed.capturedAt?' · '+new Date(observed.capturedAt).toLocaleString():'')
     details.appendChild(summary)
+    const hasAssistantObserved=observed.messages.some(m=>m&&m.role==='assistant'&&typeof m.text==='string'&&m.text.trim())
+    if(hasAssistantObserved){
+      const actionBar=document.createElement('div')
+      actionBar.className='instance-chat-observed-actions'
+      actionBar.style.cssText='display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin:4px 0'
+      const actionStatus=document.createElement('span')
+      actionStatus.style.cssText='font-size:9px;color:#8b949e'
+      const cleanBtn=document.createElement('button')
+      cleanBtn.type='button'
+      cleanBtn.setAttribute('data-instance-clean-harvest','true')
+      cleanBtn.style.cssText='background:#112236;color:#79c0ff;border:1px solid #1f6feb;border-radius:4px;padding:1px 6px;font-size:9px;cursor:pointer'
+      cleanBtn.textContent='✨ Respuesta limpia'
+      cleanBtn.title='Extrae la última conclusión limpia del asistente (sin trazas JSONL de herramientas) y la copia lista para usar en otra instancia'
+      cleanBtn.addEventListener('click',async(ev)=>{
+        ev.stopPropagation()
+        cleanBtn.disabled=true
+        actionStatus.textContent='Extrayendo…'
+        try{
+          const qs=new URLSearchParams({instanceId,mode:'clean-harvest'})
+          if(conversationId)qs.set('conversationId',conversationId)
+          const resp=await fetch('/api/workspace/instance-context/handoff?'+qs.toString())
+          const pkg=await resp.json()
+          if(!resp.ok)throw new Error(pkg.error||'Error al extraer respuesta limpia')
+          if(navigator.clipboard&&navigator.clipboard.writeText){
+            await navigator.clipboard.writeText(pkg.text||'').catch(()=>{})
+          }
+          actionStatus.textContent='✅ Respuesta limpia copiada ('+(pkg.charCount||(pkg.text||'').length)+' chars)'
+        }catch(err){
+          actionStatus.textContent='❌ '+(err&&err.message?err.message:String(err))
+        }finally{
+          cleanBtn.disabled=false
+        }
+      })
+      const digestBtn=document.createElement('button')
+      digestBtn.type='button'
+      digestBtn.setAttribute('data-instance-sentinel-digest','true')
+      digestBtn.style.cssText='background:#161b22;color:#c9d1d9;border:1px solid #30363d;border-radius:4px;padding:1px 6px;font-size:9px;cursor:pointer'
+      digestBtn.textContent='🔍 Digest a Sentinel'
+      digestBtn.title='Prepara un resumen pasivo ultraligero para Sentinel sin sobrecargar su ventana de contexto'
+      digestBtn.addEventListener('click',async(ev)=>{
+        ev.stopPropagation()
+        digestBtn.disabled=true
+        actionStatus.textContent='Preparando digest…'
+        try{
+          const qs=new URLSearchParams({instanceId,mode:'sentinel-digest',targetInstanceId:'sentinel',targetRole:'sentinel'})
+          if(conversationId)qs.set('conversationId',conversationId)
+          const resp=await fetch('/api/workspace/instance-context/handoff?'+qs.toString())
+          const pkg=await resp.json()
+          if(!resp.ok)throw new Error(pkg.error||'Error al preparar digest')
+          const sentinelInput=document.querySelector('[data-sentinel-chat-input]')
+          const textToSend=(pkg.text||'').slice(0,4000)
+          if(sentinelInput&&!sentinelInput.disabled){
+            sentinelInput.value=textToSend
+            sentinelInput.dispatchEvent(new Event('input',{bubbles:true}))
+            sentinelInput.focus()
+            actionStatus.textContent='✅ Digest listo en barra de Sentinel ('+(pkg.charCount||textToSend.length)+' chars)'
+          }else if(navigator.clipboard&&navigator.clipboard.writeText){
+            await navigator.clipboard.writeText(pkg.text||'').catch(()=>{})
+            actionStatus.textContent='✅ Digest copiado ('+(pkg.charCount||textToSend.length)+' chars)'
+          }
+        }catch(err){
+          actionStatus.textContent='❌ '+(err&&err.message?err.message:String(err))
+        }finally{
+          digestBtn.disabled=false
+        }
+      })
+      actionBar.append(cleanBtn,digestBtn,actionStatus)
+      details.appendChild(actionBar)
+    }
+    if(olderMessages.length){
+      const olderDetails=document.createElement('details')
+      olderDetails.className='instance-chat-observed-older'
+      const olderSummary=document.createElement('summary')
+      olderSummary.style.cssText='font-size:9px;color:#8b949e;cursor:pointer;margin:4px 0'
+      olderSummary.textContent='Ver los '+olderMessages.length+' mensajes anteriores capturados'
+      olderDetails.appendChild(olderSummary)
+      for(const entry of olderMessages){
+        if(!entry||!['user','assistant'].includes(entry.role)||typeof entry.text!=='string')continue
+        const message=document.createElement('div')
+        message.className='instance-chat-message observed '+entry.role
+        message.textContent=entry.text
+        olderDetails.appendChild(message)
+      }
+      details.appendChild(olderDetails)
+    }
     for(const entry of visibleMessages){
       if(!entry||!['user','assistant'].includes(entry.role)||typeof entry.text!=='string')continue
       const message=document.createElement('div')
@@ -1473,13 +2407,73 @@ async function loadInstanceChatHistory(instanceId,conversationId,container){
   }
 }
 
+function renderInstanceConversationControls(container,instanceId){
+  const modeBtn=container.querySelector('[data-instance-chat-mode-toggle]')
+  const select=container.querySelector('[data-instance-chat-conv-select]')
+  const isPinned=container.dataset.followMode==='pinned'
+  const currentConvId=container.dataset.conversationId||''
+  const activeConvId=container.dataset.activeConversationId||''
+  if(modeBtn){
+    modeBtn.dataset.mode=isPinned?'pinned':'live'
+    modeBtn.textContent=isPinned?'📌 Explorar en tarjeta':'🔴 Seguir en vivo'
+    modeBtn.title=isPinned
+      ?'Modo fijo en tarjeta: puedes explorar conversaciones reconocidas o guardadas sin que el navegador cambie la vista. Pulsa para volver a seguir en vivo el navegador.'
+      :'Modo en vivo: la tarjeta cambia automáticamente a la conversación activa en la ventana del navegador. Pulsa para fijar y explorar en la tarjeta.'
+    modeBtn.style.borderColor=isPinned?'#d29922':'#238636'
+    modeBtn.style.color=isPinned?'#f2cc60':'#7ee787'
+  }
+  if(!select)return
+  const list=instanceRecognizedConversations.get(instanceId)||[]
+  select.replaceChildren()
+  if(!list.length&&!currentConvId){
+    const opt=document.createElement('option')
+    opt.value=''
+    opt.textContent='(Sin conversaciones reconocidas aún)'
+    select.appendChild(opt)
+    select.disabled=true
+    return
+  }
+  select.disabled=false
+  const seen=new Set()
+  for(const item of list){
+    if(!item||typeof item.conversationId!=='string'||!item.conversationId||seen.has(item.conversationId))continue
+    seen.add(item.conversationId)
+    const opt=document.createElement('option')
+    opt.value=item.conversationId
+    const isLive=Boolean(item.activeInBrowser||item.isActiveInBrowser||(activeConvId&&item.conversationId===activeConvId))
+    const msgCount=Number(item.capturedMessageCount??item.messageCount??item.workspaceMessageCount??0)
+    const hasMsgs=Boolean(item.hasCapturedMessages||msgCount>0)
+    const isSidebarOnly=item.source==='sidebar-only'||item.source==='sidebar'
+    const badge=isLive?'🟢 ':hasMsgs?'💾 ':'📑 '
+    const rawTitle=String(item.title||item.conversationId).trim()
+    const labelTitle=rawTitle.length>52?rawTitle.slice(0,50)+'…':rawTitle
+    const countSuffix=msgCount>0
+      ?' ('+msgCount+' msgs)'
+      :(isSidebarOnly?' (historial lateral)':'')
+    const liveSuffix=isLive?' [en vivo]':''
+    opt.textContent=badge+labelTitle+countSuffix+liveSuffix
+    select.appendChild(opt)
+  }
+  if(currentConvId&&!seen.has(currentConvId)){
+    const opt=document.createElement('option')
+    opt.value=currentConvId
+    opt.textContent=(currentConvId===activeConvId?'🟢 ':'💬 ')+'Conversación '+currentConvId.slice(0,24)
+    select.appendChild(opt)
+  }
+  if(currentConvId&&Array.from(select.options).some(o=>o.value===currentConvId)){
+    select.value=currentConvId
+  }
+}
+
 async function loadInstanceChatContext(instanceId,container,quiet){
   if(container.dataset.contextRefreshing==='true')return
   container.dataset.contextRefreshing='true'
+  const isPinned=container.dataset.followMode==='pinned'
+  const pinnedConversationId=isPinned?(container.dataset.pinnedConversationId||'').trim():''
   const preserveReady=quiet&&container.dataset.contextReady==='true'
   if(!preserveReady){
     container.dataset.contextReady='false'
-    container.dataset.conversationId=''
+    if(!pinnedConversationId)container.dataset.conversationId=''
   }
   const refresh=container.querySelector('.instance-chat-refresh')
   if(refresh&&!quiet){
@@ -1493,27 +2487,41 @@ async function loadInstanceChatContext(instanceId,container,quiet){
     if(send)send.disabled=true
   }
   try{
-    const response=await fetch('/api/workspace/instance-chat/context?instanceId='+encodeURIComponent(instanceId))
+    const query='?instanceId='+encodeURIComponent(instanceId)+
+      (pinnedConversationId?'&conversationId='+encodeURIComponent(pinnedConversationId):'')
+    const response=await fetch('/api/workspace/instance-chat/context'+query)
     const result=await response.json()
     if(!response.ok)throw new Error(result.error||'No se pudo identificar la conversación activa.')
+    const activeConversationId=typeof result.activeConversationId==='string'&&result.activeConversationId
+      ?result.activeConversationId:''
     const conversationId=typeof result.conversationId==='string'&&result.conversationId
-      ?result.conversationId:''
-    const contextReady=result.ready===true&&Boolean(conversationId)
+      ?result.conversationId:pinnedConversationId
+    container.dataset.activeConversationId=activeConversationId
+    if(Array.isArray(result.recognizedConversations)){
+      instanceRecognizedConversations.set(instanceId,result.recognizedConversations)
+    }
+    const browsingDifferentFromLive=Boolean(
+      isPinned&&pinnedConversationId&&activeConversationId&&pinnedConversationId!==activeConversationId
+    )
+    const contextReady=result.ready===true&&Boolean(conversationId)&&!browsingDifferentFromLive
     container.dataset.conversationId=conversationId
     container.dataset.contextReady=String(contextReady)
+    renderInstanceConversationControls(container,instanceId)
     if(!contextReady){
       if(input)input.disabled=true
       if(send)send.disabled=true
     }
     const key=instanceChatKey(instanceId,conversationId)
-    if(Array.isArray(result.observedMessages)){
+    const previousObserved=instanceChatObservedThreads.get(key)
+    if(Array.isArray(result.observedMessages)&&(result.observedMessages.length>0||!previousObserved?.messages?.length)){
       instanceChatObservedThreads.set(key,{
         messages:result.observedMessages,
         capturedAt:typeof result.observedCapturedAt==='string'?result.observedCapturedAt:'',
       })
-    }else{
+    }else if(!Array.isArray(result.observedMessages)&&!previousObserved?.messages?.length){
       instanceChatObservedThreads.delete(key)
     }
+    const effectiveObservedCount=instanceChatObservedThreads.get(key)?.messages?.length||0
     if(!conversationId&&Array.isArray(result.unassociatedConversations)){
       instanceChatUnassociatedContexts.set(instanceId,result.unassociatedConversations)
     }else{
@@ -1540,12 +2548,20 @@ async function loadInstanceChatContext(instanceId,container,quiet){
     renderInstanceChatHistory(container,instanceId,conversationId)
     const status=container.querySelector('.instance-chat-status')
     if(status&&!instanceChatUncertain.has(key)){
+      const recognizedList=instanceRecognizedConversations.get(instanceId)||[]
+      const selectedEntry=recognizedList.find(item=>item&&item.conversationId===conversationId)
       if(contextReady){
         status.textContent=result.snapshotError
           ?'Conversación identificada · '+result.snapshotError
-          :`Conversación identificada (${conversationId})${result.observedMessages?.length
-            ?' · '+result.observedMessages.length+' mensajes reconocidos en la web'
-            :' · sin mensajes visibles reconocibles'}`
+          :`Conversación identificada (${conversationId})${effectiveObservedCount
+            ?' · '+effectiveObservedCount+' mensajes reconocidos en la web'
+            :' · sin mensajes visibles reconocibles'}${recognizedList.length>1?' · '+recognizedList.length+' conversaciones reconocidas':''}`
+      }else if(conversationId&&effectiveObservedCount>0){
+        status.textContent=browsingDifferentFromLive
+          ?`📌 Explorando en tarjeta (${selectedEntry?.title||conversationId}) · ${effectiveObservedCount} mensajes · el navegador sigue en ${activeConversationId}`
+          :`💾 Conversación guardada disponible en tarjeta (${selectedEntry?.title||conversationId}) · ${effectiveObservedCount} mensajes${result.reason?' · '+result.reason:''}`
+      }else if(conversationId&&selectedEntry&&(selectedEntry.source==='sidebar-only'||selectedEntry.source==='sidebar')){
+        status.textContent=`📑 Conversación reconocida en el historial lateral («${selectedEntry.title}»). Ábrela una vez en el navegador para capturar y guardar sus mensajes.`
       }else{
         status.textContent=result.reason||'No hay una conversación activa identificable. Abre la instancia desde esta tarjeta; no se asociará el historial “main” automáticamente.'
       }
@@ -1556,7 +2572,7 @@ async function loadInstanceChatContext(instanceId,container,quiet){
     if(send)send.disabled=true
     const status=container.querySelector('.instance-chat-status')
     if(status)status.textContent='No se pudo identificar la conversación activa: '+String(error)
-    renderInstanceChatHistory(container,instanceId,'')
+    renderInstanceChatHistory(container,instanceId,container.dataset.conversationId||'')
   }finally{
     container.dataset.contextRefreshing='false'
     if(refresh){
@@ -1642,7 +2658,28 @@ async function loadInstanceLaunchHistory(instanceId,container){
       container.appendChild(empty)
       return
     }
+    const openLogsBtn=document.createElement('button')
+    openLogsBtn.type='button'
+    openLogsBtn.className='workspace-entity-badge'
+    openLogsBtn.style.cssText='margin-bottom:6px;display:inline-flex'
+    openLogsBtn.textContent='🔍 Filtrar en Logs del Workspace ('+instanceId+')'
+    openLogsBtn.addEventListener('click',()=>{
+      setWorkspaceLogsEntityFilter('instance:'+instanceId)
+      window.workspaceLayout?.focusComponent?.('workspace-logs')
+    })
+    container.appendChild(openLogsBtn)
     for(const event of result.events){
+      const logKey='inst:'+instanceId+':'+(event.timestamp||'')+':'+(event.stage||event.status||'')
+      workspaceUnifiedLogs.set(logKey,{
+        id:logKey,
+        kind:'instance-history',
+        source:'web-ui',
+        instanceId,
+        status:event.status,
+        event:'instance:'+instanceId+':'+(event.stage||event.status||'event'),
+        timestamp:event.timestamp,
+        details:{...event,instanceId,summary:event.detail},
+      })
       const item=document.createElement('div')
       item.className='instance-launch-event '+event.status
       const date=document.createElement('time')
@@ -1653,8 +2690,177 @@ async function loadInstanceLaunchHistory(instanceId,container){
       item.append(date,detail)
       container.appendChild(item)
     }
+    renderWorkspaceUnifiedLogs()
   }catch(error){
     container.textContent='No se pudo cargar el historial: '+String(error)
+  }
+}
+
+function createInstanceBridgeDiagnosticsPanel(body,instanceId){
+  const details=document.createElement('details')
+  details.dataset.instanceBridgeDiagnostics=''
+  details.style.cssText='margin:4px 0;border:1px solid #30363d;border-radius:6px;padding:4px 8px;background:#0d1117'
+  const summary=document.createElement('summary')
+  summary.style.cssText='cursor:pointer;font-size:11px;font-weight:600;color:#79c0ff;display:flex;align-items:center;justify-content:space-between;gap:6px'
+  const titleSpan=document.createElement('span')
+  titleSpan.dataset.bridgeDiagSummaryLabel=''
+  titleSpan.textContent='🩺 Autodiagnóstico y Autorreparación del Puente'
+  const badgeSpan=document.createElement('span')
+  badgeSpan.dataset.bridgeDiagBadge=''
+  badgeSpan.style.cssText='font-size:9px;padding:1px 6px;border-radius:10px;background:#21262d;color:#8b949e;font-weight:500'
+  badgeSpan.textContent='Inspeccionar 6 componentes'
+  summary.append(titleSpan,badgeSpan)
+
+  const controls=document.createElement('div')
+  controls.style.cssText='display:flex;gap:6px;flex-wrap:wrap;margin:6px 0'
+  const inspectBtn=document.createElement('button')
+  inspectBtn.type='button'
+  inspectBtn.className='workspace-entity-badge'
+  inspectBtn.style.cssText='cursor:pointer;font-size:10px;padding:3px 8px;background:#1f2937;border:1px solid #3b82f6;color:#93c5fd;border-radius:4px'
+  inspectBtn.textContent='🩺 Autodiagnosticar ahora'
+  const healBtn=document.createElement('button')
+  healBtn.type='button'
+  healBtn.className='workspace-entity-badge'
+  healBtn.style.cssText='cursor:pointer;font-size:10px;padding:3px 8px;background:#064e3b;border:1px solid #10b981;color:#a7f3d0;border-radius:4px'
+  healBtn.textContent='🔧 Autorreparar puente (seguro)'
+
+  const content=document.createElement('div')
+  content.dataset.instanceBridgeDiagnosticsContent=''
+  content.style.cssText='max-height:320px;overflow:auto;padding:4px 0;font-size:10px;line-height:1.35'
+
+  inspectBtn.addEventListener('click',e=>{
+    e.preventDefault()
+    details.open=true
+    void loadInstanceBridgeDiagnostics(instanceId,content,badgeSpan,inspectBtn)
+  })
+  healBtn.addEventListener('click',e=>{
+    e.preventDefault()
+    details.open=true
+    void healInstanceBridgeFromWorkspace(instanceId,content,badgeSpan,healBtn)
+  })
+  controls.append(inspectBtn,healBtn)
+  details.append(summary,controls,content)
+  details.addEventListener('toggle',()=>{
+    if(details.open&&!content.dataset.loadedOnce){
+      content.dataset.loadedOnce='true'
+      void loadInstanceBridgeDiagnostics(instanceId,content,badgeSpan,inspectBtn)
+    }
+  })
+  body.appendChild(details)
+}
+
+function renderInstanceBridgeDiagnostics(container,badgeSpan,report,actionsTaken){
+  container.replaceChildren()
+  if(!report){
+    const empty=document.createElement('div')
+    empty.style.color='#8b949e'
+    empty.textContent='Sin datos de autodiagnóstico.'
+    container.appendChild(empty)
+    return
+  }
+  const status=report.overallStatus||'warning'
+  if(badgeSpan){
+    if(status==='ok'){
+      badgeSpan.textContent='SANO (6/6)'
+      badgeSpan.style.background='rgba(16,185,129,0.18)'
+      badgeSpan.style.color='#6ee7b7'
+    }else if(status==='error'){
+      badgeSpan.textContent='BLOQUEO CRÍTICO'
+      badgeSpan.style.background='rgba(244,63,94,0.2)'
+      badgeSpan.style.color='#fda4af'
+    }else{
+      badgeSpan.textContent='ADVERTENCIA'
+      badgeSpan.style.background='rgba(245,158,11,0.2)'
+      badgeSpan.style.color='#fcd34d'
+    }
+  }
+  if(Array.isArray(actionsTaken)&&actionsTaken.length){
+    const healBox=document.createElement('div')
+    healBox.style.cssText='margin-bottom:6px;padding:5px 7px;border-radius:4px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);color:#a7f3d0'
+    healBox.textContent='✓ Autorreparación aplicada: '+actionsTaken.join(' · ')
+    container.appendChild(healBox)
+  }
+  const summaryBox=document.createElement('div')
+  summaryBox.style.cssText='margin-bottom:6px;padding:5px 7px;border-radius:4px;background:#161b22;border:1px solid #30363d;color:#e6edf3'
+  const modeLabel=report.probeMode==='in_page_extension'?'Sonda interna (Extensión)':'Sonda externa CDP (Respaldo sin UI)'
+  summaryBox.textContent='['+modeLabel+'] '+(report.summaryText||'Diagnóstico completado.')
+  container.appendChild(summaryBox)
+
+  if(report.historicalContrast?.contrastConclusion){
+    const histBox=document.createElement('div')
+    histBox.style.cssText='margin-bottom:6px;padding:5px 7px;border-radius:4px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.3);color:#bae6fd'
+    histBox.textContent='📊 Contraste histórico ('+(report.historicalContrast.totalRecordedInstanceLaunches||1)+' lanzamiento(s), '+(report.historicalContrast.healthyLaunchesOnHost||0)+' sano(s)): '+report.historicalContrast.contrastConclusion
+    container.appendChild(histBox)
+  }
+
+  const comps=Array.isArray(report.components)?report.components:[]
+  for(const comp of comps){
+    const card=document.createElement('div')
+    const borderCol=comp.status==='error'?'#f43f5e':comp.status==='warning'?'#f59e0b':'#238636'
+    card.style.cssText='margin-bottom:5px;padding:5px 7px;border-radius:4px;background:#161b22;border-left:3px solid '+borderCol
+    const head=document.createElement('div')
+    head.style.cssText='display:flex;justify-content:space-between;align-items:center;font-weight:600;color:#e6edf3'
+    const nameEl=document.createElement('span')
+    nameEl.textContent=comp.name||comp.id
+    const stEl=document.createElement('span')
+    stEl.style.cssText='font-size:9px;text-transform:uppercase;color:'+borderCol
+    stEl.textContent=comp.status||'ok'
+    head.append(nameEl,stEl)
+    const sumEl=document.createElement('div')
+    sumEl.style.cssText='color:#c9d1d9;margin-top:2px'
+    sumEl.textContent=comp.summary||''
+    card.append(head,sumEl)
+    if(Array.isArray(comp.details)&&comp.details.length){
+      const detList=document.createElement('div')
+      detList.style.cssText='color:#8b949e;font-size:9px;margin-top:3px'
+      for(const line of comp.details){
+        const row=document.createElement('div')
+        row.textContent='• '+line
+        detList.appendChild(row)
+      }
+      card.appendChild(detList)
+    }
+    if(comp.historicalContrast){
+      const hc=document.createElement('div')
+      hc.style.cssText='color:#79c0ff;font-size:9px;margin-top:3px'
+      hc.textContent='↳ Contraste: '+comp.historicalContrast
+      card.appendChild(hc)
+    }
+    container.appendChild(card)
+  }
+}
+
+async function loadInstanceBridgeDiagnostics(instanceId,container,badgeSpan,btn){
+  if(btn){btn.disabled=true;btn.textContent='🩺 Diagnosticando...'}
+  try{
+    const response=await fetch('/api/workspace/instance-bridge-diagnostics?instanceId='+encodeURIComponent(instanceId))
+    const result=await response.json()
+    if(!response.ok)throw new Error(result.error||'No se pudo ejecutar el autodiagnóstico del puente.')
+    renderInstanceBridgeDiagnostics(container,badgeSpan,result,null)
+  }catch(error){
+    container.textContent='Error en autodiagnóstico: '+String(error)
+    container.style.color='#ff6b6b'
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent='🩺 Autodiagnosticar ahora'}
+  }
+}
+
+async function healInstanceBridgeFromWorkspace(instanceId,container,badgeSpan,btn){
+  if(btn){btn.disabled=true;btn.textContent='🔧 Autorreparando...'}
+  try{
+    const response=await fetch('/api/workspace/instance-bridge-heal?instanceId='+encodeURIComponent(instanceId),{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({instanceId,reason:'workspace_card_button'}),
+    })
+    const result=await response.json()
+    if(!response.ok)throw new Error(result.error||'No se pudo autorreparar el puente.')
+    renderInstanceBridgeDiagnostics(container,badgeSpan,result.reportAfter,result.actionsTaken||[])
+  }catch(error){
+    container.textContent='Error en autorreparación: '+String(error)
+    container.style.color='#ff6b6b'
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent='🔧 Autorreparar puente (seguro)'}
   }
 }
 
@@ -1664,6 +2870,10 @@ function initializeInstanceChatPanel(panel,data,agentId){
   if((data.instanceType==='master'||data.instanceType==='local'||data.instanceType==='relay'||data.managedInstance)&&
     !panel.querySelector('[data-instance-launch-history]'))
     createInstanceLaunchHistoryPanel(body,agentId)
+  if((data.instanceType==='master'||data.instanceType==='relay'||data.managedInstance)&&
+    data.instanceType!=='local'&&
+    !panel.querySelector('[data-instance-bridge-diagnostics]'))
+    createInstanceBridgeDiagnosticsPanel(body,agentId)
   const existingChat=panel.querySelector('.instance-chat-panel')
   if(existingChat){
     if(data.status!==undefined||data.instanceActive!==undefined){
@@ -1676,10 +2886,9 @@ function initializeInstanceChatPanel(panel,data,agentId){
         existingChat.dataset.contextReady='false'
         const input=existingChat.querySelector('.instance-chat-input')
         const send=existingChat.querySelector('.instance-chat-send[type="submit"]')
-        const status=existingChat.querySelector('.instance-chat-status')
         if(input)input.disabled=true
         if(send)send.disabled=true
-        if(status)status.textContent='Instancia desconectada. Usa «Abrir» o «Reiniciar» en esta tarjeta para reconectarla; el historial no se enviará a otra conversación.'
+        void loadInstanceChatContext(agentId,existingChat,false)
       }
     }
     return
@@ -1708,16 +2917,54 @@ function initializeInstanceChatPanel(panel,data,agentId){
   section.className='instance-chat instance-chat-panel'
   section.dataset.instanceChatId=agentId
   section.dataset.conversationId=conversationId
+  section.dataset.activeConversationId=''
+  section.dataset.followMode='live'
+  section.dataset.pinnedConversationId=''
   section.dataset.instanceOperational=String(data.status==='ready'&&data.instanceActive!==false)
   section.dataset.contextRefreshing='false'
   const title=document.createElement('div')
   title.className='instance-chat-title'
   title.textContent='Conversación de esta instancia'
+  const navBar=document.createElement('div')
+  navBar.className='instance-chat-nav'
+  navBar.style.cssText='display:flex;gap:4px;align-items:center;flex-wrap:wrap;margin:4px 0'
+  const modeToggle=document.createElement('button')
+  modeToggle.type='button'
+  modeToggle.className='instance-chat-mode-toggle'
+  modeToggle.setAttribute('data-instance-chat-mode-toggle','')
+  modeToggle.style.cssText='font-size:10px;padding:2px 6px;border-radius:4px;background:#0d1117;border:1px solid #238636;color:#7ee787;cursor:pointer'
+  modeToggle.textContent='🔴 Seguir en vivo'
+  modeToggle.addEventListener('click',()=>{
+    const nextPinned=section.dataset.followMode!=='pinned'
+    section.dataset.followMode=nextPinned?'pinned':'live'
+    section.dataset.pinnedConversationId=nextPinned?(section.dataset.conversationId||''):''
+    renderInstanceConversationControls(section,agentId)
+    void loadInstanceChatContext(agentId,section,false)
+  })
+  const convSelect=document.createElement('select')
+  convSelect.className='instance-chat-conv-select'
+  convSelect.setAttribute('data-instance-chat-conv-select','')
+  convSelect.title='Conversaciones reconocidas en esta instancia (en vivo en el navegador, descubiertas en la barra lateral o guardadas en disco)'
+  convSelect.style.cssText='flex:1;min-width:140px;max-width:100%;font-size:10px;padding:2px 5px;border-radius:4px;background:#0d1117;color:#e6edf3;border:1px solid #30363d'
+  convSelect.addEventListener('change',()=>{
+    const chosen=convSelect.value
+    if(!chosen)return
+    const activeId=section.dataset.activeConversationId||''
+    if(activeId&&chosen===activeId&&section.dataset.followMode==='live'){
+      section.dataset.pinnedConversationId=''
+    }else{
+      section.dataset.followMode='pinned'
+      section.dataset.pinnedConversationId=chosen
+    }
+    renderInstanceConversationControls(section,agentId)
+    void loadInstanceChatContext(agentId,section,false)
+  })
   const refreshContext=document.createElement('button')
   refreshContext.className='instance-chat-refresh'
   refreshContext.type='button'
   refreshContext.textContent='Actualizar conversación'
   refreshContext.addEventListener('click',()=>void loadInstanceChatContext(agentId,section))
+  navBar.append(modeToggle,convSelect,refreshContext)
   const history=document.createElement('div')
   history.className='instance-chat-history'
   const status=document.createElement('div')
@@ -1778,8 +3025,9 @@ function initializeInstanceChatPanel(panel,data,agentId){
     event.preventDefault()
     void sendInstanceChatMessage(agentId,section.dataset.conversationId||conversationId,input.value,section)
   })
-  section.append(title,refreshContext,history,form,confirm,status)
+  section.append(title,navBar,history,form,confirm,status)
   body.appendChild(section)
+  renderInstanceConversationControls(section,agentId)
   renderInstanceChatHistory(section,agentId,conversationId)
   void loadInstanceChatContext(agentId,section,false)
   if(!section.closest('.instance-roster-chat-host'))return
@@ -2569,6 +3817,9 @@ async function reviewRelayWithSentinel(agentId,button){
 function updateMasterWorkerPanels(masterSessions){
   for(const master of masterSessions||[]){
     const agentId='master-session:'+master.id
+    const arenaReady=master.platformId==='arena'&&master.canConverse===true
+    const useAiReady=master.platformId==='useai'&&master.canConverse===true
+    const composerReady=arenaReady||useAiReady
     updatePanel({
       agentId,
       name:(master.workspaceWorker?'Worker Master · ':'Master · ')+master.name,
@@ -2578,10 +3829,27 @@ function updateMasterWorkerPanels(masterSessions){
       instanceActive:master.active,
       managedInstance:true,
       platformId:master.platformId,
-      status:master.error?'error':!master.active?'lost':master.authenticationState==='unverified'?'busy':!master.authenticated?'error':'ready',
-      statusText:master.error?'Error de perfil':!master.active?'Desconectada':master.authenticationState==='unverified'?'Sesión no verificada':!master.authenticated?'Requiere iniciar sesión':master.workspaceWorker?'SA · Worker':'Master disponible',
+      status:master.error?'error':!master.active?'lost':composerReady?'ready':master.authenticationState==='unverified'?'busy':!master.authenticated?'error':'ready',
+      statusText:master.error?'Error de perfil':!master.active?'Desconectada':useAiReady?'Use AI listo; autenticación no verificada':arenaReady?'Direct Chat disponible; autenticación no verificada':master.authenticationState==='unverified'?'Sesión no verificada':!master.authenticated?'Requiere iniciar sesión':master.workspaceWorker?'SA · Worker':'Master disponible',
     })
   }
+}
+
+function isMasterConversationUsable(master){
+  return Boolean(master.active&&(
+    master.authenticated===true||
+    ((master.platformId==='arena'||master.platformId==='useai')&&master.canConverse===true)
+  ))
+}
+
+function getMasterCompactStatus(master){
+  if(!master.active)return 'cerrada'
+  if(master.platformId==='useai'&&master.canConverse===true)
+    return 'Use AI listo; autenticación no verificada'
+  if(master.platformId==='arena'&&master.canConverse===true)
+    return 'Direct Chat disponible; autenticación no verificada'
+  if(master.authenticationState==='unverified')return 'sesion no verificada'
+  return master.authenticated?'autenticada':'requiere iniciar sesion'
 }
 
 function toggleOrchestratorLogs(panel, forceOpen) {
@@ -4354,13 +5622,29 @@ function updateDestinationOptions(data) {
     option.disabled = agentStatus !== 'ready'
     destination.appendChild(option)
   }
+  window.lastMasterSessions = Array.isArray(data.masterSessions) ? data.masterSessions : []
   for (const master of data.masterSessions || []) {
     const option = document.createElement('option')
     option.value = master.workspaceWorker ? 'relay:master-session:' + master.id : 'master:' + master.id
     if (master.workspaceWorker) option.dataset.relay = 'true'
     else option.dataset.master = 'true'
-    option.textContent = (master.workspaceWorker ? 'Worker Master: ' : 'Master: ') + master.name + ' (' + master.platformId + ')' + (master.error ? ' -- error de perfil' : master.active && master.authenticated ? '' : master.authenticationState === 'unverified' ? ' -- sesion no verificada' : ' -- no lista')
-    option.disabled = !master.active || !master.authenticated || Boolean(master.error)
+    const canConverse = isMasterConversationUsable(master)
+    const statusLabel = master.error
+      ? ' -- error de perfil'
+      : canConverse && !master.authenticated
+        ? master.platformId === 'useai'
+          ? ' -- composer disponible; autenticación no verificada'
+          : master.platformId === 'arena'
+            ? ' -- Direct Chat disponible; autenticación no verificada'
+            : ''
+        : master.active && master.authenticated
+          ? ''
+          : master.authenticationState === 'unverified'
+            ? ' -- sesión no verificada'
+            : ' -- no lista'
+    option.textContent = (master.workspaceWorker ? 'Worker Master: ' : 'Master: ') +
+      master.name + ' (' + master.platformId + ')' + statusLabel
+    option.disabled = !canConverse || Boolean(master.error)
     destination.appendChild(option)
   }
   // Separate local instances from IDE participants
@@ -4499,11 +5783,13 @@ function renderInstanceRoster(data) {
       instanceType: 'master',
       platformId: master.platformId,
       sessionMode: 'authenticated',
-      status: master.active ? (master.authenticationState === 'unverified' ? 'sesion no verificada' : master.authenticated ? 'autenticada' : 'requiere iniciar sesion') : 'cerrada',
+      status: isMasterConversationUsable(master) ? 'ready' : master.active ? 'busy' : 'cerrada',
+      statusLabel: getMasterCompactStatus(master),
       detail: master.debugPort ? ':' + master.debugPort : '',
       workspaceWorker: master.workspaceWorker,
       active: master.active,
       authenticated: master.authenticated,
+      canConverse: master.canConverse === true,
       authenticationState: master.authenticationState,
       debugPort: master.debugPort,
     })),
@@ -4521,6 +5807,9 @@ function renderInstanceRoster(data) {
       pid: li.pid,
     })),
   ]
+  if (webInstances.some(instance => instance.instanceType === 'master' && instance.active)) {
+    window.openmcpWorkspaceRevealComponent?.('instance-roster')
+  }
   const roster = $('instance-roster')
   const previousCardState = new Map(Array.from(roster.children).map(card => [
     card.dataset.rosterKey,
@@ -4599,16 +5888,16 @@ function renderInstanceRoster(data) {
       instance.instanceType === 'local'
         ? localStatusClass
         : (instance.status === 'ready' && check && !sentinelIssue) ||
-          (instance.instanceType === 'master' && instance.active && instance.authenticated)
+        (instance.instanceType === 'master' && isMasterConversationUsable(instance))
             ? 'ok'
             : instance.status === 'cerrada' || instance.status === 'stopped' ? 'offline' : 'busy'
     )
     status.dataset.runnerStatus = instance.status
     status.textContent = instance.instanceType === 'local'
       ? localStatusLabel
-      : instance.status + (instance.instanceType === 'master'
-        ? ''
-        : !check ? ' · Sentinel sin medir' : sentinelIssue ? ' · revisar' : '')
+      : instance.instanceType === 'master'
+      ? instance.statusLabel
+      : instance.status + (!check ? ' · Sentinel sin medir' : sentinelIssue ? ' · revisar' : '')
     const facts = document.createElement('div')
     facts.className = 'instance-facts'
     if (instance.instanceType === 'master') {
@@ -4634,7 +5923,7 @@ function renderInstanceRoster(data) {
         : instance.platformId === 'claude-code'
           ? 'Control directo via CLI; las respuestas se capturan en Workspace.'
           : 'Entrega por MCP: requiere un unico participante IDE conectado que reclame y complete la tarea. El chat privado de la aplicacion no se refleja automaticamente.'
-      facts.textContent = (instance.workspaceWorker ? 'Worker configurado' : 'Aplicacion local reconocida; no registrada como worker') +
+      facts.textContent = (instance.workspaceWorker ? 'Worker configurado' : 'Aplicación local reconocida; no registrada como worker') +
         ' · Presencia Workspace: ' + presenceLabel +
         ' · ' + instance.detail +
         (instance.isLocalCoordinator ? ' · Coordinador de Workspace · ' + (localCoordinatorSettings?.model || 'modelo no verificado') : '') +
@@ -4707,13 +5996,13 @@ function renderInstanceRoster(data) {
         host.appendChild(hostBody)
       }
       const chatStatus=instance.instanceType==='master'
-        ?instance.active&&instance.authenticated?'ready':'offline'
+        ?isMasterConversationUsable(instance)?'ready':'offline'
         :instance.status
       initializeInstanceChatPanel(host,{
         instanceType:instance.instanceType==='master'?'master':'relay',
         managedInstance:true,
         status:chatStatus,
-        instanceActive:instance.instanceType==='master'?instance.active&&instance.authenticated:true,
+        instanceActive:instance.instanceType==='master'?isMasterConversationUsable(instance):true,
         platformId:instance.platformId,
       },contextInstanceId)
       card.appendChild(host)
@@ -4922,10 +6211,13 @@ function launchMenu(intent) {
 }
 const launch = launchMenu
 
+window.createErrorResolutionControl = createErrorResolutionControl
+
 function loadWorkspaceStatus() {
   fetch('/api/status').then(r => r.json()).then(data => {
     if (!data) return
     updateDestinationOptions(data)
+    document.querySelectorAll('[data-error-resolution-select]').forEach(select => populateErrorResolutionSelect(select))
   }).catch(() => {})
 }
 
@@ -4971,10 +6263,26 @@ function bootWorkspace() {
   initProjectDocs()
   initViewSwitcher()
   setSentinelState('loading')
-  window.addEventListener('workspace-launch-history-updated', () => { void loadOrchestratorLaunchLogs() })
-  window.addEventListener('workspace-report-created', event => addWorkspaceReport(event.detail))
+  window.addEventListener('workspace-launch-history-updated', () => { void loadOrchestratorLaunchLogs(); void loadWorkspaceUnifiedLogs() })
+  window.addEventListener('workspace-report-created', event => {
+    addWorkspaceReport(event.detail)
+    if (event.detail?.id) {
+      addLiveWorkspaceLog({
+        id: 'report:' + event.detail.id,
+        source: 'workspace',
+        event: 'canvas:report-created',
+        timestamp: Date.now(),
+        details: {
+          reportId: event.detail.id,
+          componentId: event.detail.componentId,
+          summary: 'Reporte creado: ' + (event.detail.target || event.detail.componentId) + ' — ' + (event.detail.description || ''),
+        },
+      })
+    }
+  })
   connect()
   loadCanvas()
+  void loadWorkspaceUnifiedLogs()
   loadSentinelChatHistory()
   loadWorkspaceStatus()
   void loadWorkspaceMcpJoinRequests()

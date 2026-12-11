@@ -1,13 +1,19 @@
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
+import { isValidSAVersionId, resolveSAExtensionVersion, SA_VERSION_DEFAULT } from '../SAExtensionCatalog.js'
 
 export interface MasterSessionSource {
   id: string
   name: string
   profileDir: string
   debugPort: number
-  platformId: 'chatgpt' | 'claude' | 'zai' | 'chatx' | 'kimi' | 'arena'
+  platformId: 'chatgpt' | 'claude' | 'zai' | 'chatx' | 'kimi' | 'arena' | 'useai' | 'qwen' | 'deepseek' | 'gemini' | 'grok' | 'perplexity'
+  /**
+   * Frozen SuperAssistant build (SAExtensionCatalog id) this source's Chrome must run. Absent means
+   * the historical behaviour (the global build). Applied at launch by MasterSessionController.
+   */
+  extensionVersion?: string
 }
 
 interface MasterSessionRegistry {
@@ -55,7 +61,10 @@ function validateRegistry(value: unknown): MasterSessionRegistry {
       typeof source.profileDir !== 'string' ||
       typeof source.debugPort !== 'number' ||
       (platformId !== 'chatgpt' && platformId !== 'claude' && platformId !== 'zai' &&
-        platformId !== 'chatx' && platformId !== 'kimi' && platformId !== 'arena') ||
+        platformId !== 'chatx' && platformId !== 'kimi' && platformId !== 'arena' &&
+        platformId !== 'useai' &&
+        platformId !== 'qwen' && platformId !== 'deepseek' && platformId !== 'gemini' &&
+        platformId !== 'grok' && platformId !== 'perplexity') ||
       !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(source.id) ||
       !source.name.trim() ||
       path.isAbsolute(source.profileDir) ||
@@ -67,6 +76,18 @@ function validateRegistry(value: unknown): MasterSessionRegistry {
       ports.has(source.debugPort)
     ) {
       throw new Error('Master Session registry contains an invalid or duplicate source.')
+    }
+    // Format only: whether the version still exists in the catalog is checked when it is chosen and
+    // again at launch, so a version removed later does not make every source unreadable.
+    if (source.extensionVersion !== undefined) {
+      if (source.extensionVersion === SA_VERSION_DEFAULT) {
+        delete source.extensionVersion
+      } else if (!isValidSAVersionId(source.extensionVersion)) {
+        throw new Error(
+          `Master Session source "${source.id}" has an invalid extensionVersion ` +
+          `${JSON.stringify(source.extensionVersion)}: use a frozen SuperAssistant version id or remove the field.`,
+        )
+      }
     }
     source.platformId = platformId
     ids.add(source.id)
@@ -117,6 +138,16 @@ export function findMasterSessionSourceByName(name: string): MasterSessionSource
   )
 }
 
+/**
+ * Find a Master Session source by platformId.
+ * Returns the first matching source, or undefined if none registered.
+ */
+export function findMasterSessionSourceByPlatform(
+  platformId: MasterSessionSource['platformId'],
+): MasterSessionSource | undefined {
+  return listMasterSessionSources().find(source => source.platformId === platformId)
+}
+
 export function createMasterSessionSource(
   name: string,
   platformId: MasterSessionSource['platformId'] = 'chatgpt',
@@ -141,9 +172,23 @@ export function createMasterSessionSource(
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
   if (!baseId) throw new Error('The Master Session name must contain at least one letter or number.')
+  const dataDir = getDataDir()
   let id = baseId
   let suffix = 2
-  while (sources.some(source => source.id === id)) {
+  while (true) {
+    const candidateProfileDir = path.join('master-sessions', id)
+    const candidateProfilePath = path.resolve(dataDir, candidateProfileDir)
+    const profilePathRegistered = sources.some(source =>
+      path.resolve(dataDir, source.profileDir).toLocaleLowerCase() ===
+        candidateProfilePath.toLocaleLowerCase(),
+    )
+    if (
+      !sources.some(source => source.id === id) &&
+      !profilePathRegistered &&
+      !fs.existsSync(candidateProfilePath)
+    ) {
+      break
+    }
     id = `${baseId}-${suffix++}`
   }
 
@@ -152,7 +197,6 @@ export function createMasterSessionSource(
   if (debugPort > 9499) throw new Error('The Master Session debug-port range is full.')
 
   const source: MasterSessionSource = { id, name: normalizedName, profileDir, debugPort, platformId }
-  const dataDir = getDataDir()
   fs.mkdirSync(path.join(dataDir, profileDir, 'Default'), { recursive: true })
   saveRegistry({ version: 1, sources: [...sources, source] })
   return source
@@ -175,7 +219,10 @@ export function getOrCreateMasterSessionSource(
   return { source: createMasterSessionSource(name, platformId), created: true }
 }
 
-export function removeMasterSessionSource(sourceId: string): MasterSessionSource {
+export function removeMasterSessionSource(
+  sourceId: string,
+  options: { purgeProfile?: boolean } = {},
+): MasterSessionSource {
   if (sourceId === DEFAULT_SOURCE.id) {
     throw new Error(`The default Master Session "${sourceId}" cannot be removed.`)
   }
@@ -187,9 +234,63 @@ export function removeMasterSessionSource(sourceId: string): MasterSessionSource
   }
 
   saveRegistry({ version: 1, sources: sources.filter(candidate => candidate.id !== sourceId) })
+
+  // Clean up the Chrome profile directory to avoid stale credentials on re-registration
+  if (options.purgeProfile !== false) {
+    const profilePath = path.join(getDataDir(), source.profileDir)
+    if (fs.existsSync(profilePath)) {
+      fs.rmSync(profilePath, { recursive: true, force: true })
+    }
+  }
+
   return source
 }
 
 export function getMasterSessionProfilePath(source: MasterSessionSource): string {
   return path.join(getDataDir(), source.profileDir)
+}
+
+/**
+ * Wipe Chrome profile data for a registered source without removing it from the registry.
+ * The source keeps its id, name, port and platformId but launches with a fresh profile.
+ */
+export function resetMasterSessionProfile(sourceId: string): MasterSessionSource {
+  const source = getMasterSessionSource(sourceId)
+  const profilePath = path.join(getDataDir(), source.profileDir)
+  if (fs.existsSync(profilePath)) {
+    fs.rmSync(profilePath, { recursive: true, force: true })
+  }
+  fs.mkdirSync(path.join(profilePath, 'Default'), { recursive: true })
+  return source
+}
+
+/**
+ * Pin a source to a frozen SuperAssistant build (SAExtensionCatalog id), or clear the pin with
+ * undefined / null / "" / "default" (the historical behaviour: the global build). The version must
+ * exist in the catalog NOW, so a typo fails here and not at the next launch; a version removed later
+ * still fails explicitly at launch, never as a silent fallback to another build. It takes effect the
+ * next time the source's Chrome is launched.
+ */
+export function setMasterSessionExtensionVersion(
+  sourceId: string,
+  extensionVersion: string | null | undefined,
+): MasterSessionSource {
+  const sources = listMasterSessionSources()
+  const index = sources.findIndex(candidate => candidate.id === sourceId)
+  if (index < 0) {
+    throw new Error(`Unknown Master Session source "${sourceId}". Choose a registered account source.`)
+  }
+  const requested = extensionVersion?.trim() ?? ''
+  const updated: MasterSessionSource = { ...sources[index]! }
+  if (!requested || requested === SA_VERSION_DEFAULT) {
+    delete updated.extensionVersion
+  } else {
+    resolveSAExtensionVersion(requested)
+    updated.extensionVersion = requested
+  }
+  saveRegistry({
+    version: 1,
+    sources: sources.map((candidate, position) => position === index ? updated : candidate),
+  })
+  return updated
 }
